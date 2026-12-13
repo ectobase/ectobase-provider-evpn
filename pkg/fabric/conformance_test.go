@@ -34,12 +34,7 @@ func realBackend(t *testing.T) (*Backend, *CRDStore, *speaker.Speaker) {
 	backendAddr := bgptest.Loopback(t)
 	_, rrAddr := bgptest.RR(t, backendAddr)
 	start := func(local string) *speaker.Speaker {
-		sp, err := speaker.Start(context.Background(), speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(sp.Close)
-		return sp
+		return bgptest.Speaker(t, speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
 	}
 	b, err := New(context.Background(), Config{Store: store, Originator: start(backendAddr)})
 	if err != nil {

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package speaker is a fabric speaker: a GoBGP server that peers iBGP with
-// the route reflectors over L2VPN-EVPN, with graceful restart. The backend
-// originates its routes through Sync; a host agent only receives, through
-// Routes, Synced and Watch.
+// the route reflectors over L2VPN-EVPN, with graceful restart. Start
+// starts it without sessions and Connect adds the reflectors. The backend
+// originates its routes through Sync, before it connects; a host agent only
+// receives, through Routes, Synced and Watch.
 package speaker
 
 import (
@@ -67,6 +68,8 @@ type Speaker struct {
 	s           *server.BgpServer
 	receiveOnly bool
 	asn         uint32
+	// peers are the route reflectors Connect adds.
+	peers []*api.Peer
 
 	mu sync.Mutex
 	// announced are the routes it originates, by key, with the uuid GoBGP
@@ -79,7 +82,12 @@ type announced struct {
 	uuid  uuid.UUID
 }
 
-// Start starts a speaker and adds its route reflectors as peers.
+// Start starts a speaker without any session: Sync may give it its routes
+// before Connect adds the route reflectors as peers. A restarted backend
+// must originate all its routes before it connects: a reflector keeps the
+// previous backend's routes only until the new one's End-of-RIB, which
+// GoBGP sends as soon as the session is up and the reflector's End-of-RIB
+// arrived, with whatever routes the speaker has then.
 func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 	if cfg.RouterID == "" || len(cfg.RRs) == 0 {
 		return nil, fmt.Errorf("speaker: RouterID and RRs are required")
@@ -96,32 +104,40 @@ func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
-	s := server.NewBgpServer(server.LoggerOption(cfg.Log, nil))
-	go s.Serve()
-	if err := s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{Asn: cfg.ASN, RouterId: cfg.RouterID, ListenPort: -1}}); err != nil {
-		s.Stop()
-		return nil, fmt.Errorf("speaker: starting BGP: %w", err)
-	}
+	var peers []*api.Peer
 	for _, addr := range cfg.RRs {
 		host, port, err := splitHostPort(addr)
 		if err != nil {
-			s.Stop()
 			return nil, err
 		}
-		peer := &api.Peer{
+		peers = append(peers, &api.Peer{
 			Conf:            &api.PeerConf{NeighborAddress: host, PeerAsn: cfg.ASN},
 			Transport:       &api.Transport{LocalAddress: cfg.LocalAddress, RemotePort: port},
 			AfiSafis:        rr.AfiSafis(),
 			GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: cfg.GracefulRestartTime, LocalRestarting: cfg.Restarting},
 			Timers:          &api.Timers{Config: &api.TimersConfig{ConnectRetry: 1, HoldTime: cfg.HoldTime, KeepaliveInterval: cfg.KeepaliveInterval}},
 			ApplyPolicy:     applyPolicy(cfg),
-		}
-		if err := s.AddPeer(ctx, &api.AddPeerRequest{Peer: peer}); err != nil {
-			s.Stop()
-			return nil, fmt.Errorf("speaker: route reflector %s: %w", addr, err)
+		})
+	}
+	s := server.NewBgpServer(server.LoggerOption(cfg.Log, nil))
+	go s.Serve()
+	if err := s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{Asn: cfg.ASN, RouterId: cfg.RouterID, ListenPort: -1}}); err != nil {
+		s.Stop()
+		return nil, fmt.Errorf("speaker: starting BGP: %w", err)
+	}
+	return &Speaker{s: s, asn: cfg.ASN, receiveOnly: cfg.ReceiveOnly, peers: peers, announced: map[string]announced{}}, nil
+}
+
+// Connect adds the route reflectors as peers: the sessions come up, and
+// the speaker sends its routes and its End-of-RIB. Call it once, after the
+// first Sync of a speaker that originates.
+func (sp *Speaker) Connect(ctx context.Context) error {
+	for _, p := range sp.peers {
+		if err := sp.s.AddPeer(ctx, &api.AddPeerRequest{Peer: p}); err != nil {
+			return fmt.Errorf("speaker: route reflector %s: %w", p.GetConf().GetNeighborAddress(), err)
 		}
 	}
-	return &Speaker{s: s, asn: cfg.ASN, receiveOnly: cfg.ReceiveOnly, announced: map[string]announced{}}, nil
+	return nil
 }
 
 // applyPolicy is the policy of a speaker's sessions: reject everything

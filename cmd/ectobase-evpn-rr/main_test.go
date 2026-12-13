@@ -71,13 +71,8 @@ func TestRestartKeepsTheFabric(t *testing.T) {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	backendAddr := bgptest.Loopback(t)
 	first := startRR(t, port, backendAddr)
-	start := func(local string, restarting bool) *speaker.Speaker {
-		sp, err := speaker.Start(context.Background(), speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, GracefulRestartTime: 60, Restarting: restarting})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(sp.Close)
-		return sp
+	start := func(local string, restarting bool, rs ...routes.Route) *speaker.Speaker {
+		return bgptest.Speaker(t, speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, GracefulRestartTime: 60, Restarting: restarting}, rs...)
 	}
 	backend, host := start(backendAddr, false), start(bgptest.Loopback(t), false)
 	r := routes.Route{Kind: routes.MACIP, VNI: 7, Node: "192.0.2.1", MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", LocalPref: routes.PrefActive, Epoch: 1}
@@ -130,10 +125,7 @@ func TestRestartKeepsTheFabric(t *testing.T) {
 	backend.Close()              // the backend goes too
 	startRR(t, port, backendAddr)
 	time.Sleep(8 * time.Second) // the agent reconnects; the backend stays away
-	backend = start(backendAddr, true)
-	if err := backend.Sync(context.Background(), want); err != nil {
-		t.Fatal(err)
-	}
+	backend = start(backendAddr, true, want...)
 	wait("synced again", func([]routes.Route) bool { return true })
 	time.Sleep(3 * time.Second)
 	close(stop)

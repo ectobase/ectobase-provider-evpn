@@ -16,7 +16,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
 // next is the last loopback address handed out: 127.0.0.<next>.
@@ -74,4 +76,24 @@ func RRWithAS(t testing.TB, asn uint32, originators ...string) (*rr.RR, string) 
 	}
 	t.Cleanup(r.Stop)
 	return r, net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
+}
+
+// Speaker starts a speaker of cfg, syncs routes (if any) and connects it;
+// it is closed when the test ends.
+func Speaker(t testing.TB, cfg speaker.Config, routes ...routes.Route) *speaker.Speaker {
+	t.Helper()
+	sp, err := speaker.Start(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sp.Close)
+	if len(routes) > 0 {
+		if err := sp.Sync(context.Background(), routes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sp.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return sp
 }

@@ -181,6 +181,11 @@ func (l *leader) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Only now, with every route in, the sessions: the End-of-RIB that
+	// ends the reflectors' wait for this backend follows its routes.
+	if err := sp.Connect(ctx); err != nil {
+		return err
+	}
 	go b.Run(ctx)
 	conn, stop, err := serve(b, o.RuntimeEndpoint)
 	if err != nil {

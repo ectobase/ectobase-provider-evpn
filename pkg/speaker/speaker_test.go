@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,16 +17,16 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
+// startWith starts and connects a speaker of cfg, closed when the test
+// ends.
+func startWith(t *testing.T, cfg speaker.Config) *speaker.Speaker {
+	t.Helper()
+	return bgptest.Speaker(t, cfg)
+}
+
 func start(t *testing.T, rrAddr, local string) *speaker.Speaker {
 	t.Helper()
-	sp, err := speaker.Start(context.Background(), speaker.Config{
-		RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(sp.Close)
-	return sp
+	return startWith(t, speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
 }
 
 // eventually waits until the receiver's routes are want.
@@ -131,14 +132,9 @@ func TestFourOctetAS(t *testing.T) {
 	b := bgptest.Loopback(t)
 	_, addr := bgptest.RRWithAS(t, asn, b)
 	startAS := func(local string) *speaker.Speaker {
-		sp, err := speaker.Start(context.Background(), speaker.Config{
+		return startWith(t, speaker.Config{
 			ASN: asn, RouterID: local, LocalAddress: local, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(sp.Close)
-		return sp
 	}
 	backend, host := startAS(b), startAS(bgptest.Loopback(t))
 	r := macip("192.0.2.1", 1, routes.PrefActive)
@@ -201,11 +197,9 @@ func TestOriginateOnlyImportsNothing(t *testing.T) {
 	old, b := bgptest.Loopback(t), bgptest.Loopback(t)
 	_, addr := bgptest.RR(t, old, b)
 	oldLeader, host := start(t, addr, old), start(t, addr, bgptest.Loopback(t))
-	backend, err := speaker.Start(context.Background(), speaker.Config{
+	backend := startWith(t, speaker.Config{
 		RouterID: b, LocalAddress: b, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, OriginateOnly: true,
 	})
-	must(t, err)
-	t.Cleanup(backend.Close)
 	ctx := context.Background()
 
 	src, dst := macip("192.0.2.1", 1, routes.PrefActive), macip("192.0.2.2", 2, routes.PrefTarget)
@@ -225,9 +219,7 @@ func TestOriginateOnlyImportsNothing(t *testing.T) {
 func TestReceiveOnlyOriginatesNothing(t *testing.T) {
 	_, addr := bgptest.RR(t, bgptest.Loopback(t))
 	a := bgptest.Loopback(t)
-	sp, err := speaker.Start(context.Background(), speaker.Config{RouterID: a, LocalAddress: a, RRs: []string{addr}, ReceiveOnly: true})
-	must(t, err)
-	t.Cleanup(sp.Close)
+	sp := startWith(t, speaker.Config{RouterID: a, LocalAddress: a, RRs: []string{addr}, ReceiveOnly: true})
 	if err := sp.Sync(context.Background(), []routes.Route{imet("192.0.2.1")}); err == nil || len(sp.Announced()) != 0 {
 		t.Fatalf("a receive-only speaker's Sync: %v, announced %+v", err, sp.Announced())
 	}
@@ -268,4 +260,63 @@ func TestAbandonKeepsTheRoutes(t *testing.T) {
 	eventually(t, host2, want)
 	backend2.Close()
 	eventually(t, host2, nil)
+}
+
+// TestARestartedBackendNeverEmptiesTheFabric: a backend restarts (the
+// first one abandoned, as a crash or a lost leadership leaves it) and its
+// successor's first Sync is slow (it lists its state from the apiserver
+// first). The reflector keeps the old routes until the new backend's
+// End-of-RIB, so that End-of-RIB must come only with the routes in: a host
+// whose speaker is synced never misses one.
+func TestARestartedBackendNeverEmptiesTheFabric(t *testing.T) {
+	b := bgptest.Loopback(t)
+	r, addr := bgptest.RR(t, b)
+	backend, host := start(t, addr, b), start(t, addr, bgptest.Loopback(t))
+	ctx := context.Background()
+	want := routes.Fabric([]routes.Route{macip("192.0.2.1", 1, routes.PrefActive), macip("192.0.2.2", 2, routes.PrefTarget)})
+	must(t, backend.Sync(ctx, want))
+	eventually(t, host, want)
+
+	var bad, samples atomic.Int64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			if ok, err := host.Synced(ctx); err != nil || !ok {
+				continue
+			}
+			samples.Add(1)
+			if got, err := host.Routes(ctx); err == nil && !reflect.DeepEqual(got, want) {
+				bad.Add(1)
+			}
+		}
+	}()
+	backend.Abandon()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if n, err := r.Established(ctx); err == nil && n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the reflector never saw the backend's session drop")
+		}
+	}
+	next, err := speaker.Start(ctx, speaker.Config{RouterID: b, LocalAddress: b, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, Restarting: true, OriginateOnly: true})
+	must(t, err)
+	t.Cleanup(next.Close)
+	time.Sleep(3 * time.Second) // the slow first sync
+	must(t, next.Sync(ctx, want))
+	must(t, next.Connect(ctx))
+	time.Sleep(5 * time.Second)
+	close(stop)
+	<-sampled
+	if bad.Load() > 0 {
+		t.Fatalf("%d of %d samples synced with routes missing", bad.Load(), samples.Load())
+	}
+	t.Logf("%d samples synced, none with routes missing", samples.Load())
 }

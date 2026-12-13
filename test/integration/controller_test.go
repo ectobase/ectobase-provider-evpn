@@ -144,9 +144,7 @@ func TestControllerDrivesTheFabric(t *testing.T) {
 		}
 	})
 	recvAddr := bgptest.Loopback(t)
-	host, err := speaker.Start(ctx, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
-	must(t, err)
-	t.Cleanup(host.Close)
+	host := bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
 
 	must(t, c.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: nsObj, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
 	eventually(t, "blue Ready", func() bool {
