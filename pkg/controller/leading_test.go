@@ -34,7 +34,7 @@ func (f *fakeLock) Update(context.Context, resourcelock.LeaderElectionRecord) er
 func TestLeadingNeedsARecentRenewal(t *testing.T) {
 	now := time.Unix(1000, 0)
 	inner := &fakeLock{}
-	l := &renewLock{Interface: inner, renewDeadline: 10 * time.Second, now: func() time.Time { return now }}
+	l := &renewLock{Interface: inner, renewDeadline: 10 * time.Second, now: func() time.Time { return now }, wall: func() time.Time { return now }}
 	if l.leading() == nil {
 		t.Fatal("leading before the Lease was ever taken")
 	}
@@ -71,5 +71,43 @@ func TestLeadingNeedsARecentRenewal(t *testing.T) {
 	_ = l.Update(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: ""}) // released
 	if l.leading() == nil {
 		t.Fatal("leading after the Lease was released")
+	}
+}
+
+// TestLeadingNoticesASuspend: a VM suspended past the renew deadline
+// wakes with its monotonic clock where it stopped (CLOCK_MONOTONIC stands
+// still while suspended) but its wall clock past it: the process does not
+// lead. A wall clock set back does not make it lead longer than its
+// monotonic clock allows.
+func TestLeadingNoticesASuspend(t *testing.T) {
+	mono, wall := time.Unix(1000, 0), time.Unix(5000, 0)
+	l := &renewLock{Interface: &fakeLock{}, renewDeadline: 10 * time.Second,
+		now: func() time.Time { return mono }, wall: func() time.Time { return wall }}
+	ctx := context.Background()
+	if err := l.Create(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "me"}); err != nil {
+		t.Fatal(err)
+	}
+	mono, wall = mono.Add(time.Second), wall.Add(time.Second)
+	if err := l.leading(); err != nil {
+		t.Fatalf("1 s after taking the Lease: %v", err)
+	}
+	wall = wall.Add(time.Minute) // suspended for a minute
+	if l.leading() == nil {
+		t.Fatal("leading after a minute's suspend that the monotonic clock did not see")
+	}
+	if err := l.Update(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "me"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.leading(); err != nil {
+		t.Fatalf("after a renewal: %v", err)
+	}
+	wall = wall.Add(-time.Hour) // set back
+	mono = mono.Add(9 * time.Second)
+	if err := l.leading(); err != nil {
+		t.Fatalf("9 s after the renewal, the wall clock set back: %v", err)
+	}
+	mono = mono.Add(2 * time.Second)
+	if l.leading() == nil {
+		t.Fatal("leading 11 s after the renewal by the monotonic clock, the wall clock set back")
 	}
 }
