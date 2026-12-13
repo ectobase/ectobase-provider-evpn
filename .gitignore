@@ -1,0 +1,4 @@
+/bin/
+*.coverprofile
+result
+result-*
