@@ -191,3 +191,81 @@ func TestSyncContinuesPastARefusedAdd(t *testing.T) {
 	}
 	eventually(t, host, []routes.Route{high, other, imet("192.0.2.1")})
 }
+
+// TestOriginateOnlyImportsNothing: an originate-only speaker (the backend)
+// keeps no other originator's paths, so GoBGP's MAC Mobility check sees
+// only its own: after a failover in the middle of a live migration the new
+// leader adds the source's lower epoch although the old leader's target
+// (a higher epoch of the MAC) is still in the fabric.
+func TestOriginateOnlyImportsNothing(t *testing.T) {
+	old, b := bgptest.Loopback(t), bgptest.Loopback(t)
+	_, addr := bgptest.RR(t, old, b)
+	oldLeader, host := start(t, addr, old), start(t, addr, bgptest.Loopback(t))
+	backend, err := speaker.Start(context.Background(), speaker.Config{
+		RouterID: b, LocalAddress: b, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, OriginateOnly: true,
+	})
+	must(t, err)
+	t.Cleanup(backend.Close)
+	ctx := context.Background()
+
+	src, dst := macip("192.0.2.1", 1, routes.PrefActive), macip("192.0.2.2", 2, routes.PrefTarget)
+	must(t, oldLeader.Sync(ctx, routes.Fabric([]routes.Route{src, dst})))
+	eventually(t, host, routes.Fabric([]routes.Route{src, dst}))
+	must(t, backend.Sync(ctx, routes.Fabric([]routes.Route{src, dst})))
+	if got, err := backend.Routes(ctx); err != nil || len(got) != 4 {
+		t.Fatalf("the originate-only speaker's RIB: %+v, %v; want its own 4 routes only", got, err)
+	}
+	oldLeader.Abandon()
+	time.Sleep(time.Second)
+	eventually(t, host, routes.Fabric([]routes.Route{src, dst}))
+}
+
+// TestReceiveOnlyOriginatesNothing: a receive-only speaker (a host agent's)
+// refuses to originate.
+func TestReceiveOnlyOriginatesNothing(t *testing.T) {
+	_, addr := bgptest.RR(t, bgptest.Loopback(t))
+	a := bgptest.Loopback(t)
+	sp, err := speaker.Start(context.Background(), speaker.Config{RouterID: a, LocalAddress: a, RRs: []string{addr}, ReceiveOnly: true})
+	must(t, err)
+	t.Cleanup(sp.Close)
+	if err := sp.Sync(context.Background(), []routes.Route{imet("192.0.2.1")}); err == nil || len(sp.Announced()) != 0 {
+		t.Fatalf("a receive-only speaker's Sync: %v, announced %+v", err, sp.Announced())
+	}
+	if _, err := speaker.Start(context.Background(), speaker.Config{RouterID: a, RRs: []string{addr}, ReceiveOnly: true, OriginateOnly: true}); err == nil {
+		t.Fatal("a speaker both receive-only and originate-only was started")
+	}
+}
+
+// TestAbandonKeepsTheRoutes: Abandon drops the sessions without a
+// NOTIFICATION, as a process exit does: the reflector keeps the routes for
+// the graceful-restart time. Close tells it, and it drops them at once.
+func TestAbandonKeepsTheRoutes(t *testing.T) {
+	b := bgptest.Loopback(t)
+	r, addr := bgptest.RR(t, b)
+	backend, host := start(t, addr, b), start(t, addr, bgptest.Loopback(t))
+	ctx := context.Background()
+	want := routes.Fabric([]routes.Route{macip("192.0.2.1", 1, routes.PrefActive)})
+	must(t, backend.Sync(ctx, want))
+	eventually(t, host, want)
+	backend.Abandon()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if n, err := r.Established(ctx); err == nil && n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the reflector never saw the abandoned session drop")
+		}
+	}
+	time.Sleep(2 * time.Second)
+	if got, _ := host.Routes(ctx); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after Abandon the fabric has %+v, want the routes kept: %+v", got, want)
+	}
+
+	b2 := bgptest.Loopback(t)
+	_, addr2 := bgptest.RR(t, b2)
+	backend2, host2 := start(t, addr2, b2), start(t, addr2, bgptest.Loopback(t))
+	must(t, backend2.Sync(ctx, want))
+	eventually(t, host2, want)
+	backend2.Close()
+	eventually(t, host2, nil)
+}

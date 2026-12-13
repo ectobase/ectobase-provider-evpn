@@ -49,6 +49,14 @@ type Config struct {
 	// restart or a leader change); it marks its sessions restarting, so the
 	// reflectors keep its routes until its End-of-RIB.
 	Restarting bool
+	// OriginateOnly: it imports nothing its peers send (an import policy
+	// that rejects every route), so its RIB holds only its own routes: the
+	// backend's. GoBGP's MAC Mobility check (Sync) then never compares a
+	// route with another originator's, such as the previous leader's.
+	OriginateOnly bool
+	// ReceiveOnly: it originates nothing (an export policy that rejects
+	// every route, and Sync refuses): a host agent's.
+	ReceiveOnly bool
 	// HoldTime and KeepaliveInterval (seconds); 0: GoBGP's 90 and 30.
 	HoldTime, KeepaliveInterval uint64
 	Log                         *slog.Logger
@@ -56,8 +64,9 @@ type Config struct {
 
 // Speaker is a running fabric speaker.
 type Speaker struct {
-	s   *server.BgpServer
-	asn uint32
+	s           *server.BgpServer
+	receiveOnly bool
+	asn         uint32
 
 	mu sync.Mutex
 	// announced are the routes it originates, by key, with the uuid GoBGP
@@ -74,6 +83,9 @@ type announced struct {
 func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 	if cfg.RouterID == "" || len(cfg.RRs) == 0 {
 		return nil, fmt.Errorf("speaker: RouterID and RRs are required")
+	}
+	if cfg.OriginateOnly && cfg.ReceiveOnly {
+		return nil, fmt.Errorf("speaker: OriginateOnly and ReceiveOnly exclude each other")
 	}
 	if cfg.ASN == 0 {
 		cfg.ASN = rr.DefaultASN
@@ -102,13 +114,27 @@ func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 			AfiSafis:        rr.AfiSafis(),
 			GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: cfg.GracefulRestartTime, LocalRestarting: cfg.Restarting},
 			Timers:          &api.Timers{Config: &api.TimersConfig{ConnectRetry: 1, HoldTime: cfg.HoldTime, KeepaliveInterval: cfg.KeepaliveInterval}},
+			ApplyPolicy:     applyPolicy(cfg),
 		}
 		if err := s.AddPeer(ctx, &api.AddPeerRequest{Peer: peer}); err != nil {
 			s.Stop()
 			return nil, fmt.Errorf("speaker: route reflector %s: %w", addr, err)
 		}
 	}
-	return &Speaker{s: s, asn: cfg.ASN, announced: map[string]announced{}}, nil
+	return &Speaker{s: s, asn: cfg.ASN, receiveOnly: cfg.ReceiveOnly, announced: map[string]announced{}}, nil
+}
+
+// applyPolicy is the policy of a speaker's sessions: reject everything
+// received (OriginateOnly) or everything sent (ReceiveOnly); nil: accept.
+func applyPolicy(cfg Config) *api.ApplyPolicy {
+	reject := &api.PolicyAssignment{DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT}
+	switch {
+	case cfg.OriginateOnly:
+		return &api.ApplyPolicy{ImportPolicy: reject}
+	case cfg.ReceiveOnly:
+		return &api.ApplyPolicy{ExportPolicy: reject}
+	}
+	return nil
 }
 
 func splitHostPort(addr string) (string, uint32, error) {
@@ -141,6 +167,9 @@ func splitHostPort(addr string) (string, uint32, error) {
 // the error returned names every refused route. Announced tells what the
 // speaker holds.
 func (sp *Speaker) Sync(ctx context.Context, desired []routes.Route) error {
+	if sp.receiveOnly {
+		return errors.New("speaker: a receive-only speaker originates nothing")
+	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	want := make(map[string]routes.Route, len(desired))
@@ -240,9 +269,19 @@ func (sp *Speaker) Watch(ctx context.Context, fn func()) error {
 	}, server.WatchBestPath(false), server.WatchPeer())
 }
 
+// Abandon stops the speaker as a process exit would: its sessions drop
+// without a NOTIFICATION, and its peers keep its routes for the
+// graceful-restart time it advertised (until a restarted speaker sends its
+// End-of-RIB). The controller abandons its speaker when it loses its
+// leadership.
+func (sp *Speaker) Abandon() {
+	_ = sp.s.StopBgp(context.Background(), &api.StopBgpRequest{AllowGracefulRestart: true})
+	sp.s.Stop()
+}
+
 // Close stops the speaker. It sends its peers a NOTIFICATION: they drop
 // its routes at once. A process that wants them kept for the restart time
-// exits without calling Close.
+// abandons it (Abandon) or exits without calling Close.
 func (sp *Speaker) Close() {
 	_ = sp.s.StopBgp(context.Background(), &api.StopBgpRequest{})
 	sp.s.Stop()
