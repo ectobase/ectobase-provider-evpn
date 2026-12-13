@@ -68,3 +68,32 @@ func TestCRDStoreAmbiguousWrite(t *testing.T) {
 	must(t, commit(b, "a3", 3, active, nodeB))
 	expectRoutes(t, rec, route(nodeB, 3, routes.PrefActive))
 }
+
+// TestADeposedLeaderCannotWrite: once the next leader (a higher leader
+// token) wrote a subject, the previous one's writes of it are refused, and
+// it learns the subject as stored.
+func TestADeposedLeaderCannotWrite(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ns := kubetest.Namespace(t, c)
+	oldRec, newRec := &recorder{}, &recorder{}
+	old, err := New(context.Background(), Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 1}, Originator: oldRec})
+	must(t, err)
+	must(t, commit(old, "a1", 1, active, nodeA))
+	next, err := New(context.Background(), Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 2}, Originator: newRec})
+	must(t, err)
+	_, err = next.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	must(t, err)
+	expectRoutes(t, newRec)
+	if err := commit(old, "a2", 2, target, nodeB); status.Code(err) != codes.Unavailable {
+		t.Fatalf("the deposed leader's Commit: %v, want Unavailable", err)
+	}
+	expectRoutes(t, oldRec)
+	if err := commit(old, "a2", 2, target, nodeB); status.Code(err) != codes.Unavailable {
+		t.Fatalf("the deposed leader's retried Commit: %v, want Unavailable", err)
+	}
+	stored, err := (&CRDStore{Client: c, Namespace: ns}).Get(context.Background(), "m1/eth0")
+	must(t, err)
+	if _, ok := stored.Attachments["a2"]; ok || stored.Tracker.FencedUpTo != 1 {
+		t.Fatalf("stored %+v: the deposed leader wrote", stored)
+	}
+}

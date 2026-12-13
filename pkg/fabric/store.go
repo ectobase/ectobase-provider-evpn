@@ -183,6 +183,11 @@ func (m *MemoryStore) Put(_ context.Context, s *Subject) (*Subject, error) {
 type CRDStore struct {
 	Client    client.Client
 	Namespace string
+	// LeaderToken is written into every FabricSubject: the leader's fencing
+	// token (the leader-election Lease's leaseTransitions when it became the
+	// leader). The apiserver refuses a write with a token below the stored
+	// one, so a deposed leader cannot undo its successor's writes.
+	LeaderToken int64
 }
 
 // ObjectName is the FabricSubject name of the subject key: fs- and the
@@ -225,6 +230,7 @@ func (c *CRDStore) Put(ctx context.Context, s *Subject) (*Subject, error) {
 	if err != nil {
 		return nil, err
 	}
+	obj.Spec.LeaderToken = c.LeaderToken
 	if s.version == "" {
 		err = c.Client.Create(ctx, obj)
 	} else {
