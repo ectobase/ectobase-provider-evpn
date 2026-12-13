@@ -9,11 +9,14 @@ import (
 
 // NetworkSpec is a tenant's L2 network.
 type NetworkSpec struct {
-	// CIDR is the network's IPv4 prefix, from which every interface gets its
-	// address. Networks are separate L2 domains, so their CIDRs may overlap.
+	// CIDR is the network's IPv4 prefix (a network address, /16 to /30),
+	// from which every interface gets its address. Networks are separate L2
+	// domains, so their CIDRs may overlap.
 	// Immutable.
 	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 4",message="cidr must be an IPv4 CIDR"
 	// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || cidr(self).prefixLength() <= 30",message="cidr must have room for an interface: a prefix of /30 or shorter"
+	// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || cidr(self).prefixLength() >= 16",message="cidr must be a prefix of /16 or longer"
+	// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || cidr(self) == cidr(self).masked()",message="cidr must be a network address: its host bits zero"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="cidr is immutable"
 	CIDR string `json:"cidr"`
 	// MTU of the network's interfaces. Default: the fabric MTU minus the
@@ -25,10 +28,14 @@ type NetworkSpec struct {
 }
 
 // NetworkStatus is what the provider allocated for a Network.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.vni) || (has(self.vni) && self.vni == oldSelf.vni)",message="vni is set once"
 type NetworkStatus struct {
 	// VNI is the network's VXLAN network identifier, from the operator's
 	// range (the controller's --vni-range).
 	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:validation:XValidation:rule="oldSelf == 0 || self == oldSelf",message="vni is set once"
 	VNI int32 `json:"vni,omitempty"`
 	// MTU is the MTU in effect: spec.mtu, or the default.
 	// +optional
@@ -43,6 +50,9 @@ type NetworkStatus struct {
 // Network is a tenant L2 network over the EVPN fabric. A Machine interface
 // attaches to it with attachment {className: evpn, ref: {apiGroup:
 // evpn.ectobase.dev, kind: Network, name}}, from the same namespace.
+// Its name has at most 200 characters, leaving room for the names the
+// provider derives from it.
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 200",message="a Network's name has at most 200 characters"
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="CIDR",type=string,JSONPath=`.spec.cidr`

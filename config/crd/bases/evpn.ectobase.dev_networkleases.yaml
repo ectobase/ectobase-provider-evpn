@@ -31,6 +31,10 @@ spec:
           NetworkLease is the provider's IPAM record of one machine interface. It
           is named <machine UID>.<interface>, owned by its Network, and labelled
           evpn.ectobase.dev/network=<network>.
+
+          Only the provider writes NetworkLeases: tenants must not be allowed to
+          create or change them (RBAC), or they could take another interface's
+          address.
         properties:
           apiVersion:
             description: |-
@@ -63,20 +67,35 @@ spec:
                 type: array
                 x-kubernetes-list-type: set
               interface:
+                minLength: 1
                 type: string
               ip:
                 description: IP is the interface's IPv4 address in the Network's CIDR.
+                maxLength: 15
                 type: string
+                x-kubernetes-validations:
+                - message: ip must be a canonical IPv4 address
+                  rule: isIP(self) && ip.isCanonical(self) && ip(self).family() ==
+                    4
               mac:
-                description: MAC is the interface's MAC address.
+                description: 'MAC is the interface''s MAC address: unicast, lower
+                  case, with colons.'
+                pattern: ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$
                 type: string
+                x-kubernetes-validations:
+                - message: mac must be a unicast address
+                  rule: self.matches('^.[02468ace]')
               machineID:
                 description: |-
                   MachineID and Interface are the network subject: the Machine UID and
                   the interface name.
+                minLength: 1
                 type: string
               network:
                 description: Network is the Network's name, in the lease's namespace.
+                maxLength: 253
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
             required:
             - interface

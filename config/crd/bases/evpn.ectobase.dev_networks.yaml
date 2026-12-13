@@ -31,6 +31,8 @@ spec:
           Network is a tenant L2 network over the EVPN fabric. A Machine interface
           attaches to it with attachment {className: evpn, ref: {apiGroup:
           evpn.ectobase.dev, kind: Network, name}}, from the same namespace.
+          Its name has at most 200 characters, leaving room for the names the
+          provider derives from it.
         properties:
           apiVersion:
             description: |-
@@ -54,8 +56,9 @@ spec:
             properties:
               cidr:
                 description: |-
-                  CIDR is the network's IPv4 prefix, from which every interface gets its
-                  address. Networks are separate L2 domains, so their CIDRs may overlap.
+                  CIDR is the network's IPv4 prefix (a network address, /16 to /30),
+                  from which every interface gets its address. Networks are separate L2
+                  domains, so their CIDRs may overlap.
                   Immutable.
                 type: string
                 x-kubernetes-validations:
@@ -64,6 +67,10 @@ spec:
                 - message: 'cidr must have room for an interface: a prefix of /30
                     or shorter'
                   rule: '!isCIDR(self) || cidr(self).prefixLength() <= 30'
+                - message: cidr must be a prefix of /16 or longer
+                  rule: '!isCIDR(self) || cidr(self).prefixLength() >= 16'
+                - message: 'cidr must be a network address: its host bits zero'
+                  rule: '!isCIDR(self) || cidr(self) == cidr(self).masked()'
                 - message: cidr is immutable
                   rule: self == oldSelf
               mtu:
@@ -149,11 +156,22 @@ spec:
                   VNI is the network's VXLAN network identifier, from the operator's
                   range (the controller's --vni-range).
                 format: int32
+                maximum: 65535
+                minimum: 1
                 type: integer
+                x-kubernetes-validations:
+                - message: vni is set once
+                  rule: oldSelf == 0 || self == oldSelf
             type: object
+            x-kubernetes-validations:
+            - message: vni is set once
+              rule: '!has(oldSelf.vni) || (has(self.vni) && self.vni == oldSelf.vni)'
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: a Network's name has at most 200 characters
+          rule: self.metadata.name.size() <= 200
     served: true
     storage: true
     subresources:

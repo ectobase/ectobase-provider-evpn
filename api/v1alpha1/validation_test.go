@@ -38,6 +38,8 @@ func TestNetworkValidation(t *testing.T) {
 		{"ipv6", "fd00::/64", 0, "cidr must be an IPv4 CIDR"},
 		{"not-a-cidr", "10.0.0.1", 0, "cidr must be an IPv4 CIDR"},
 		{"too-small", "10.0.0.0/31", 0, "a prefix of /30 or shorter"},
+		{"too-large", "10.0.0.0/15", 0, "a prefix of /16 or longer"},
+		{"not-masked", "10.0.0.1/24", 0, "cidr must be a network address"},
 		{"tiny-mtu", "10.0.0.0/24", 100, "spec.mtu"},
 	} {
 		err := c.Create(ctx, network(ns, tc.name, tc.cidr, tc.mtu))
@@ -52,6 +54,68 @@ func TestNetworkValidation(t *testing.T) {
 	n.Spec.CIDR = "10.20.0.0/24"
 	if err := c.Update(ctx, n); err == nil || !strings.Contains(err.Error(), "cidr is immutable") {
 		t.Fatalf("changing the cidr: %v", err)
+	}
+	if err := c.Create(ctx, network(ns, strings.Repeat("n", 201), "10.10.0.0/24", 0)); err == nil || !strings.Contains(err.Error(), "at most 200") {
+		t.Fatalf("a 201-character name: %v", err)
+	}
+}
+
+// TestNetworkVNIIsSetOnce: status.vni is 1..65535, and once set it stays.
+func TestNetworkVNIIsSetOnce(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ns := kubetest.Namespace(t, c)
+	ctx := context.Background()
+	n := network(ns, "blue", "10.10.0.0/24", 0)
+	if err := c.Create(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []int32{-1, 65536} {
+		m := n.DeepCopy()
+		m.Status.VNI = bad
+		if err := c.Status().Update(ctx, m); err == nil || !strings.Contains(err.Error(), "status.vni") {
+			t.Errorf("vni %d: %v", bad, err)
+		}
+	}
+	n.Status.VNI = 300
+	if err := c.Status().Update(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.VNI = 301
+	if err := c.Status().Update(ctx, n); err == nil || !strings.Contains(err.Error(), "vni is set once") {
+		t.Fatalf("changing the vni: %v", err)
+	}
+	n.Status.VNI = 0
+	if err := c.Status().Update(ctx, n); err == nil || !strings.Contains(err.Error(), "vni is set once") {
+		t.Fatalf("removing the vni: %v", err)
+	}
+}
+
+// TestNetworkLeaseFormats: mac is a canonical unicast MAC, ip a canonical
+// IPv4 address, network a Network name.
+func TestNetworkLeaseFormats(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ns := kubetest.Namespace(t, c)
+	for name, tc := range map[string]struct {
+		mutate func(*evpnv1alpha1.NetworkLeaseSpec)
+		want   string
+	}{
+		"upper-case mac": {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.MAC = "02:EC:00:00:00:01" }, "spec.mac"},
+		"dashed mac":     {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.MAC = "02-ec-00-00-00-01" }, "spec.mac"},
+		"multicast mac":  {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.MAC = "03:ec:00:00:00:01" }, "unicast"},
+		"ipv6":           {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.IP = "fd00::2" }, "ip must be"},
+		"not an ip":      {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.IP = "10.10.0.300" }, "ip must be"},
+		"bad network":    {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.Network = "Blue_1" }, "spec.network"},
+		"no machine":     {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.MachineID = "" }, "spec.machineID"},
+		"no interface":   {func(s *evpnv1alpha1.NetworkLeaseSpec) { s.Interface = "" }, "spec.interface"},
+	} {
+		l := &evpnv1alpha1.NetworkLease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "m.eth0"},
+			Spec:       evpnv1alpha1.NetworkLeaseSpec{Network: "blue", MachineID: "m", Interface: "eth0", MAC: "02:ec:00:00:00:01", IP: "10.10.0.2", Grants: []string{"g1"}},
+		}
+		tc.mutate(&l.Spec)
+		if err := c.Create(context.Background(), l); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want an error with %q", name, err, tc.want)
+		}
 	}
 }
 
@@ -88,7 +152,10 @@ func TestFabricSubjectKeepsTheTracker(t *testing.T) {
 		}
 	}
 	tr.Release("m/eth0", "a0")
-	st, _ := tr.Snapshot("m/eth0")
+	st, ok := tr.Snapshot("m/eth0")
+	if !ok || len(st.ReleasedIDs) != 1 || st.ReleasedIDs[0] != "a0" || st.FencedUpTo != 1 || st.Target != 2 {
+		t.Fatalf("Snapshot = %+v, %v: want a0 released, fenced up to 1, target 2", st, ok)
+	}
 	raw, _ := json.Marshal(st)
 	fs := &evpnv1alpha1.FabricSubject{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fs-1"},
