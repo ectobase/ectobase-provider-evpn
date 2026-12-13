@@ -93,7 +93,9 @@ spec:
             description: NetworkStatus is what the provider allocated for a Network.
             properties:
               conditions:
-                description: 'Conditions: Ready once the network has its VNI.'
+                description: |-
+                  Conditions: Ready once the network has its VNI; MTUCapped when
+                  spec.mtu was above the fabric MTU minus 50.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -155,7 +157,7 @@ spec:
               mtu:
                 description: |-
                   MTU is the MTU in effect: spec.mtu (capped at the fabric MTU minus
-                  50), or the default; set once.
+                  50, which the condition MTUCapped reports), or the default; set once.
                 format: int32
                 type: integer
               vni:

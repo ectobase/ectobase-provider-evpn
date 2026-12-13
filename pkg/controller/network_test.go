@@ -224,16 +224,29 @@ func TestNetworksAcrossReplicasGetDistinctVNIs(t *testing.T) {
 }
 
 // TestNetworkMTUIsCappedByTheFabric: a Network's MTU is at most the fabric
-// MTU minus the VXLAN overhead, whatever spec.mtu asks.
+// MTU minus the VXLAN overhead, whatever spec.mtu asks, and a capped one
+// says so (re-review m5): the condition MTUCapped, reason FabricMTU. One
+// within the cap has no such condition.
 func TestNetworkMTUIsCappedByTheFabric(t *testing.T) {
 	c := runNetworks(t, VNIRange{First: 800, Last: 899})
 	ns := kubetest.Namespace(t, c)
-	n := &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "jumbo"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24", MTU: 9000}}
-	if err := c.Create(context.Background(), n); err != nil {
-		t.Fatal(err)
+	for name, mtu := range map[string]int32{"jumbo": 9000, "small": 1400} {
+		n := &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24", MTU: mtu}}
+		if err := c.Create(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := waitNetwork(t, c, ns, "jumbo", "Ready", ready); got.Status.MTU != 1450 {
+	got := waitNetwork(t, c, ns, "jumbo", "Ready", ready)
+	if got.Status.MTU != 1450 {
 		t.Fatalf("MTU %d, want the fabric's 1500 minus 50", got.Status.MTU)
+	}
+	capped := meta.FindStatusCondition(got.Status.Conditions, evpnv1alpha1.ConditionMTUCapped)
+	if capped == nil || capped.Status != metav1.ConditionTrue || capped.Reason != evpnv1alpha1.ReasonFabricMTU {
+		t.Fatalf("conditions %+v: want MTUCapped True, FabricMTU", got.Status.Conditions)
+	}
+	small := waitNetwork(t, c, ns, "small", "Ready", ready)
+	if small.Status.MTU != 1400 || meta.FindStatusCondition(small.Status.Conditions, evpnv1alpha1.ConditionMTUCapped) != nil {
+		t.Fatalf("small: MTU %d, conditions %+v: want 1400, not capped", small.Status.MTU, small.Status.Conditions)
 	}
 }
 

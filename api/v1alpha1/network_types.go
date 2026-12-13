@@ -40,10 +40,11 @@ type NetworkStatus struct {
 	// +kubebuilder:validation:XValidation:rule="oldSelf == 0 || self == oldSelf",message="vni is set once"
 	VNI int32 `json:"vni,omitempty"`
 	// MTU is the MTU in effect: spec.mtu (capped at the fabric MTU minus
-	// 50), or the default; set once.
+	// 50, which the condition MTUCapped reports), or the default; set once.
 	// +optional
 	MTU int32 `json:"mtu,omitempty"`
-	// Conditions: Ready once the network has its VNI.
+	// Conditions: Ready once the network has its VNI; MTUCapped when
+	// spec.mtu was above the fabric MTU minus 50.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

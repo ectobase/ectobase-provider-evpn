@@ -51,6 +51,11 @@ const (
 	ReasonVNIRangeExhausted = "VNIRangeExhausted"
 	// ReasonVNIConflict: the Network's VNI is claimed by another Network.
 	ReasonVNIConflict = "VNIConflict"
+	// ConditionMTUCapped: spec.mtu is above the fabric MTU minus 50, and
+	// status.mtu has the cap instead. Absent when it is not capped.
+	ConditionMTUCapped = "MTUCapped"
+	// ReasonFabricMTU: the cap is the controller's --fabric-mtu minus 50.
+	ReasonFabricMTU = "FabricMTU"
 )
 
 func addKnownTypes(s *runtime.Scheme) error {

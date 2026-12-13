@@ -86,6 +86,13 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			want.Status.MTU = n.Spec.MTU
 		}
 	}
+	if n.Spec.MTU > want.Status.MTU {
+		meta.SetStatusCondition(&want.Status.Conditions, metav1.Condition{Type: evpnv1alpha1.ConditionMTUCapped, Status: metav1.ConditionTrue,
+			Reason: evpnv1alpha1.ReasonFabricMTU, ObservedGeneration: n.Generation,
+			Message: fmt.Sprintf("spec.mtu %d is above the fabric MTU minus %d: the interfaces get %d", n.Spec.MTU, VXLANOverhead, want.Status.MTU)})
+	} else {
+		meta.RemoveStatusCondition(&want.Status.Conditions, evpnv1alpha1.ConditionMTUCapped)
+	}
 	var requeue time.Duration
 	held := true
 	if want.Status.VNI != 0 {
