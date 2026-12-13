@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"syscall"
 	"testing"
@@ -42,7 +43,14 @@ func TestFlags(t *testing.T) {
 	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=9", "--keepalive=3"}); err != nil || c.HoldTime != 9 || c.KeepaliveInterval != 3 {
 		t.Fatalf("timers: %d, %d, %v", c.HoldTime, c.KeepaliveInterval, err)
 	}
-	for _, bad := range [][]string{{"--clients=10.0.0.0/8", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8"}, {"--router-id=10.255.0.1", "--clients=nope", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=x"}, {"--what"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=0"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4294967296"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=2"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=9", "--keepalive=4"}} {
+	pw := filepath.Join(t.TempDir(), "pw")
+	if err := os.WriteFile(pw, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=" + pw, "--ttl-security-hops=2"}); err != nil || c.Password != "s3cret" || c.TTLSecurityHops != 2 {
+		t.Fatalf("auth: %q, %d, %v", c.Password, c.TTLSecurityHops, err)
+	}
+	for _, bad := range [][]string{{"--clients=10.0.0.0/8", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8"}, {"--router-id=10.255.0.1", "--clients=nope", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=x"}, {"--what"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=0"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4294967296"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=2"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=9", "--keepalive=4"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=/nonexistent"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--ttl-security-hops=255"}} {
 		if _, _, err := parseFlags(bad); err == nil {
 			t.Errorf("%v accepted", bad)
 		}

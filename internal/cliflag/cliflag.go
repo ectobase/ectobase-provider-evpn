@@ -7,6 +7,7 @@ package cliflag
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 )
 
@@ -36,4 +37,21 @@ func Prefixes(s []string) ([]netip.Prefix, error) {
 		out = append(out, p.Masked())
 	}
 	return out, nil
+}
+
+// PasswordFile reads a BGP session password (TCP-MD5) from path: one line,
+// 1 to 80 bytes (the kernel's limit). An empty path is no password.
+func PasswordFile(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	pw := strings.TrimRight(string(b), "\r\n")
+	if len(pw) == 0 || len(pw) > 80 {
+		return "", fmt.Errorf("%s: a password has 1 to 80 bytes", path)
+	}
+	return pw, nil
 }

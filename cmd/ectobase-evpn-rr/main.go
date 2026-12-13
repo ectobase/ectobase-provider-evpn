@@ -31,7 +31,8 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	fs.SetOutput(io.Discard)
 	var c rr.Config
 	var listen, clients, originators cliflag.Strings
-	var asn, grt, deferral, hold, keepalive uint
+	var asn, grt, deferral, hold, keepalive, ttlHops uint
+	var passwordFile string
 	var port int
 	var level slog.Level
 	fs.StringVar(&c.RouterID, "router-id", "", "BGP identifier and cluster id (an IPv4 address). Required.")
@@ -44,6 +45,8 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	fs.UintVar(&deferral, "deferral-time", rr.DefaultDeferralTime, "Seconds to wait at most, after a start, for the originators' End-of-RIB.")
 	fs.UintVar(&hold, "hold-time", 0, "BGP hold time in seconds: 0 (GoBGP's 90) or at least 3.")
 	fs.UintVar(&keepalive, "keepalive", 0, "BGP keepalive interval in seconds, at most a third of the hold time; 0: a third of it.")
+	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of every session (one line); every agent and controller needs the same. Default: none.")
+	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: accept sessions only from peers at most this many hops away (1: directly connected), which must use it too; 0: off.")
 	fs.TextVar(&level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	if err := fs.Parse(args); err != nil {
 		return rr.Config{}, 0, err
@@ -63,6 +66,14 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	if hold != 0 && keepalive > hold/3 || hold == 0 && keepalive != 0 {
 		return rr.Config{}, 0, fmt.Errorf("--keepalive %d: want at most a third of --hold-time %d", keepalive, hold)
 	}
+	if ttlHops > 254 {
+		return rr.Config{}, 0, fmt.Errorf("--ttl-security-hops %d: want 0..254", ttlHops)
+	}
+	pw, err := cliflag.PasswordFile(passwordFile)
+	if err != nil {
+		return rr.Config{}, 0, fmt.Errorf("--bgp-password-file: %w", err)
+	}
+	c.Password, c.TTLSecurityHops = pw, uint8(ttlHops)
 	for _, o := range originators {
 		a, err := netip.ParseAddr(o)
 		if err != nil {
@@ -83,7 +94,7 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 func runMain(args []string) int {
 	c, level, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30] [--hold-time=90] [--keepalive=30]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30] [--hold-time=90] [--keepalive=30] [--bgp-password-file=PATH] [--ttl-security-hops=N]")
 		return 0
 	}
 	if err != nil {
