@@ -31,7 +31,7 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	fs.SetOutput(io.Discard)
 	var c rr.Config
 	var listen, clients, originators cliflag.Strings
-	var asn, grt, deferral uint
+	var asn, grt, deferral, hold, keepalive uint
 	var port int
 	var level slog.Level
 	fs.StringVar(&c.RouterID, "router-id", "", "BGP identifier and cluster id (an IPv4 address). Required.")
@@ -42,6 +42,8 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	fs.UintVar(&asn, "asn", rr.DefaultASN, "The fabric's AS.")
 	fs.UintVar(&grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds.")
 	fs.UintVar(&deferral, "deferral-time", rr.DefaultDeferralTime, "Seconds to wait at most, after a start, for the originators' End-of-RIB.")
+	fs.UintVar(&hold, "hold-time", 0, "BGP hold time in seconds: 0 (GoBGP's 90) or at least 3.")
+	fs.UintVar(&keepalive, "keepalive", 0, "BGP keepalive interval in seconds, at most a third of the hold time; 0: a third of it.")
 	fs.TextVar(&level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	if err := fs.Parse(args); err != nil {
 		return rr.Config{}, 0, err
@@ -51,6 +53,15 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	}
 	if asn == 0 || asn > math.MaxUint32 {
 		return rr.Config{}, 0, fmt.Errorf("--asn %d: not an AS number (1..%d)", asn, uint64(math.MaxUint32))
+	}
+	if hold != 0 && hold < 3 || hold > 65535 {
+		return rr.Config{}, 0, fmt.Errorf("--hold-time %d: want 0 or 3..65535", hold)
+	}
+	if keepalive == 0 {
+		keepalive = hold / 3
+	}
+	if hold != 0 && keepalive > hold/3 || hold == 0 && keepalive != 0 {
+		return rr.Config{}, 0, fmt.Errorf("--keepalive %d: want at most a third of --hold-time %d", keepalive, hold)
 	}
 	for _, o := range originators {
 		a, err := netip.ParseAddr(o)
@@ -65,13 +76,14 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	}
 	c.ListenAddresses, c.Port, c.Clients = listen, int32(port), prefixes
 	c.ASN, c.GracefulRestartTime, c.DeferralTime = uint32(asn), uint32(grt), uint32(deferral)
+	c.HoldTime, c.KeepaliveInterval = uint64(hold), uint64(keepalive)
 	return c, level, nil
 }
 
 func runMain(args []string) int {
 	c, level, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30] [--hold-time=90] [--keepalive=30]")
 		return 0
 	}
 	if err != nil {

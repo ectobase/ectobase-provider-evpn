@@ -39,7 +39,10 @@ func TestFlags(t *testing.T) {
 	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4200000001"}); err != nil || c.ASN != 4200000001 {
 		t.Fatalf("a four-octet AS: %d, %v", c.ASN, err)
 	}
-	for _, bad := range [][]string{{"--clients=10.0.0.0/8", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8"}, {"--router-id=10.255.0.1", "--clients=nope", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=x"}, {"--what"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=0"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4294967296"}} {
+	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=9", "--keepalive=3"}); err != nil || c.HoldTime != 9 || c.KeepaliveInterval != 3 {
+		t.Fatalf("timers: %d, %d, %v", c.HoldTime, c.KeepaliveInterval, err)
+	}
+	for _, bad := range [][]string{{"--clients=10.0.0.0/8", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8"}, {"--router-id=10.255.0.1", "--clients=nope", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=x"}, {"--what"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=0"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4294967296"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=2"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=9", "--keepalive=4"}} {
 		if _, _, err := parseFlags(bad); err == nil {
 			t.Errorf("%v accepted", bad)
 		}
