@@ -357,3 +357,22 @@ func TestAnotherWriterIsReadAndTheVerbReapplied(t *testing.T) {
 	must(t, err)
 	expectRoutes(t, rec, route(nodeB, 2, routes.PrefActive))
 }
+
+// TestUnfenceNeverBringsAFencedHolderBack: Unfence lifts the watermark for
+// new holders only: the holders a Fence revoked stay withdrawn, and their
+// Commit stays FENCED.
+func TestUnfenceNeverBringsAFencedHolderBack(t *testing.T) {
+	b, _, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	must(t, err)
+	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
+	must(t, err)
+	expectRoutes(t, rec)
+	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
+		t.Fatalf("the fenced holder's Commit after Unfence: %v, want FENCED", err)
+	}
+	expectRoutes(t, rec)
+	must(t, commit(b, "a2", 2, active, nodeB))
+	expectRoutes(t, rec, route(nodeB, 2, routes.PrefActive))
+}

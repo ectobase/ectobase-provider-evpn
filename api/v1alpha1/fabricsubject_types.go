@@ -35,6 +35,11 @@ type FabricAttachment struct {
 	// is never originated again, and its Commit is FENCED.
 	// +optional
 	Suppressed bool `json:"suppressed,omitempty"`
+	// Fenced: a Fence revoked it (its epoch was at or below the watermark).
+	// It is never originated again, an Unfence included, and its Commit is
+	// FENCED.
+	// +optional
+	Fenced bool `json:"fenced,omitempty"`
 }
 
 // FabricSubjectSpec is the backend's durable state of one network subject.

@@ -340,6 +340,9 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 		if a, ok := s.Attachments[id]; ok && a.Suppressed {
 			return eristatus.Fenced("attachment %s: its node %s was fenced by address", id, a.Node)
 		}
+		if a, ok := s.Attachments[id]; ok && a.Fenced {
+			return eristatus.Fenced("attachment %s at epoch %d was fenced", id, a.Epoch)
+		}
 		if err := t.Acquire(s.Key(), id, req.GetEpoch(), mode); err != nil {
 			return err
 		}
@@ -413,7 +416,18 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 		return nil, err
 	}
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
-		return t.Fence(s.Key(), req.GetUpToEpoch())
+		if err := t.Fence(s.Key(), req.GetUpToEpoch()); err != nil {
+			return err
+		}
+		// Revoked for good: an Unfence lowers the watermark, and must not
+		// bring them back.
+		for id, a := range s.Attachments {
+			if a.Epoch <= req.GetUpToEpoch() && !a.Released && !a.Fenced {
+				a.Fenced = true
+				s.Attachments[id] = a
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -463,7 +477,8 @@ func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 	return b.enforce(ctx, routeKeys(fenced...))
 }
 
-// Unfence lifts the subject's fence; suppressed attachments stay so.
+// Unfence lifts the subject's fence for new holders; fenced and
+// suppressed attachments stay so.
 func (b *Backend) Unfence(ctx context.Context, req *networkruntimev1alpha1.UnfenceRequest) (*networkruntimev1alpha1.UnfenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {

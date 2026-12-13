@@ -66,6 +66,12 @@ spec:
                       description: Epoch it was committed at.
                       format: int64
                       type: integer
+                    fenced:
+                      description: |-
+                        Fenced: a Fence revoked it (its epoch was at or below the watermark).
+                        It is never originated again, an Unfence included, and its Commit is
+                        FENCED.
+                      type: boolean
                     id:
                       description: 'ID is the ERI attachment_id: the central NetworkAttachment''s
                         UID.'

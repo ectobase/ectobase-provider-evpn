@@ -90,7 +90,7 @@ func same(a, b *Subject) bool {
 	for id, x := range a.Attachments {
 		y, ok := b.Attachments[id]
 		if !ok || x.Epoch != y.Epoch || x.Node != y.Node || x.MAC != y.MAC || x.IP != y.IP || x.VNI != y.VNI ||
-			string(x.Context) != string(y.Context) || x.Released != y.Released || x.Suppressed != y.Suppressed {
+			string(x.Context) != string(y.Context) || x.Released != y.Released || x.Suppressed != y.Suppressed || x.Fenced != y.Fenced {
 			return false
 		}
 	}
@@ -104,7 +104,7 @@ func (s *Subject) routes() []routes.Route {
 	}
 	atts := make(map[string]routes.Attachment, len(s.Attachments))
 	for id, a := range s.Attachments {
-		atts[id] = routes.Attachment{ID: id, Epoch: a.Epoch, Node: a.Node, MAC: a.MAC, IP: a.IP, VNI: uint32(a.VNI), Released: a.Released, Suppressed: a.Suppressed}
+		atts[id] = routes.Attachment{ID: id, Epoch: a.Epoch, Node: a.Node, MAC: a.MAC, IP: a.IP, VNI: uint32(a.VNI), Released: a.Released, Suppressed: a.Suppressed || a.Fenced}
 	}
 	return routes.ForSubject(*s.Tracker, atts)
 }
