@@ -320,3 +320,26 @@ func TestARestartedBackendNeverEmptiesTheFabric(t *testing.T) {
 	}
 	t.Logf("%d samples synced, none with routes missing", samples.Load())
 }
+
+// TestUpdateTouchesOnlyItsKeys: Update originates and withdraws the routes
+// of the keys it is given and leaves every other route as it is; Holds
+// answers per key.
+func TestUpdateTouchesOnlyItsKeys(t *testing.T) {
+	b := bgptest.Loopback(t)
+	_, addr := bgptest.RR(t, b)
+	backend, host := start(t, addr, b), start(t, addr, bgptest.Loopback(t))
+	ctx := context.Background()
+	src := macip("192.0.2.1", 1, routes.PrefActive)
+	must(t, backend.Sync(ctx, routes.Fabric([]routes.Route{src})))
+	dst := macip("192.0.2.2", 2, routes.PrefTarget)
+	must(t, backend.Update(ctx, []routes.Route{dst, imet("192.0.2.2")}, nil))
+	eventually(t, host, []routes.Route{src, dst, imet("192.0.2.1"), imet("192.0.2.2")})
+	if got, ok := backend.Holds(dst.Key()); !ok || got != dst {
+		t.Fatalf("Holds(%s) = %+v, %v", dst.Key(), got, ok)
+	}
+	must(t, backend.Update(ctx, nil, []string{src.Key(), imet("192.0.2.1").Key()}))
+	eventually(t, host, []routes.Route{dst, imet("192.0.2.2")})
+	if _, ok := backend.Holds(src.Key()); ok {
+		t.Fatalf("Holds(%s) after its withdrawal", src.Key())
+	}
+}

@@ -191,18 +191,44 @@ func splitHostPort(addr string) (string, uint32, error) {
 // the error returned names every refused route. Announced tells what the
 // speaker holds.
 func (sp *Speaker) Sync(ctx context.Context, desired []routes.Route) error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.apply(desired, slices.Sorted(maps.Keys(sp.announced)))
+}
+
+// Update is Sync for some routes only: it originates desired (added or
+// changed, as Sync does) and withdraws the routes of the keys in
+// withdraw that desired has not. Every other route stays as it is.
+func (sp *Speaker) Update(ctx context.Context, desired []routes.Route, withdraw []string) error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.apply(desired, slices.Sorted(slices.Values(withdraw)))
+}
+
+// Holds returns the route of key the speaker originates.
+func (sp *Speaker) Holds(key string) (routes.Route, bool) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	a, ok := sp.announced[key]
+	return a.route, ok
+}
+
+// apply withdraws the announced routes of the keys in stale that desired
+// has not, then adds desired. Called with mu held.
+func (sp *Speaker) apply(desired []routes.Route, stale []string) error {
 	if sp.receiveOnly {
 		return errors.New("speaker: a receive-only speaker originates nothing")
 	}
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	want := make(map[string]routes.Route, len(desired))
 	for _, r := range desired {
 		want[r.Key()] = r
 	}
 	var errs []error
-	for _, k := range slices.Sorted(maps.Keys(sp.announced)) {
+	for _, k := range stale {
 		if _, ok := want[k]; ok {
+			continue
+		}
+		if _, ok := sp.announced[k]; !ok {
 			continue
 		}
 		if err := sp.s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{sp.announced[k].uuid}}); err != nil {

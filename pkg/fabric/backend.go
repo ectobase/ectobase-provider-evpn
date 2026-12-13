@@ -54,8 +54,11 @@ type Originator interface {
 	// Sync originates desired, as far as it can, and reports what it
 	// could not.
 	Sync(ctx context.Context, desired []routes.Route) error
-	// Announced returns the routes it originates.
-	Announced() []routes.Route
+	// Update originates desired and withdraws the routes of the keys in
+	// withdraw that desired has not; every other route stays as it is.
+	Update(ctx context.Context, desired []routes.Route, withdraw []string) error
+	// Holds returns the route of key it originates.
+	Holds(key string) (routes.Route, bool)
 }
 
 // Config configures a Backend.
@@ -79,10 +82,11 @@ type Backend struct {
 	identity identity.Server
 	cfg      Config
 
-	// mu serializes every call: it guards subjects, stale, the store and
-	// the originator.
-	mu       sync.Mutex
-	subjects map[string]*Subject
+	// mu serializes every call: it guards x, stale, the store and the
+	// originator.
+	mu sync.Mutex
+	// x holds the subjects and what they originate.
+	x *index
 	// stale are the keys of subjects to read again before their next use: a
 	// write of theirs failed.
 	stale map[string]bool
@@ -111,7 +115,7 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 	}
 	b := &Backend{
 		cfg:      cfg,
-		subjects: map[string]*Subject{},
+		x:        newIndex(),
 		stale:    map[string]bool{},
 		deposed:  make(chan struct{}),
 		identity: identity.Server{Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName}},
@@ -164,11 +168,11 @@ func (b *Backend) load(ctx context.Context) error {
 		b.failed(err)
 		return err
 	}
-	subjects := make(map[string]*Subject, len(all))
+	x := newIndex()
 	for _, s := range all {
-		subjects[s.Key()] = s
+		x.set(s.Key(), s)
 	}
-	b.subjects, b.stale = subjects, map[string]bool{}
+	b.x, b.stale = x, map[string]bool{}
 	if err := b.sync(ctx); err != nil {
 		b.cfg.Log.Error("originating the stored routes", "error", err)
 	}
@@ -195,16 +199,21 @@ func (b *Backend) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			b.mu.Lock()
-			if err := b.leading(); err != nil {
-				b.cfg.Log.Warn("not resyncing", "error", err)
-			} else if err := b.load(ctx); err != nil {
-				b.cfg.Log.Error("reading the subjects again", "error", err)
-				if err := b.sync(ctx); err != nil {
-					b.cfg.Log.Error("syncing the fabric's routes", "error", err)
-				}
-			}
-			b.mu.Unlock()
+			b.resync(ctx)
+		}
+	}
+}
+
+// resync is one pass of Run.
+func (b *Backend) resync(ctx context.Context) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.leading(); err != nil {
+		b.cfg.Log.Warn("not resyncing", "error", err)
+	} else if err := b.load(ctx); err != nil {
+		b.cfg.Log.Error("reading the subjects again", "error", err)
+		if err := b.sync(ctx); err != nil {
+			b.cfg.Log.Error("syncing the fabric's routes", "error", err)
 		}
 	}
 }
@@ -213,20 +222,12 @@ func (b *Backend) Run(ctx context.Context) {
 func (b *Backend) Routes() []routes.Route {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.desired()
-}
-
-func (b *Backend) desired() []routes.Route {
-	var macip []routes.Route
-	for _, s := range b.subjects {
-		macip = append(macip, s.routes()...)
-	}
-	return routes.Fabric(macip)
+	return b.x.all()
 }
 
 // sync originates the routes of every subject. Called with mu held.
 func (b *Backend) sync(ctx context.Context) error {
-	return b.cfg.Originator.Sync(ctx, b.desired())
+	return b.cfg.Originator.Sync(ctx, b.x.all())
 }
 
 // subjectKey validates a request's subject.
@@ -260,7 +261,7 @@ func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		cur, known := b.subjects[key]
+		cur, known := b.x.subjects[key]
 		if !known {
 			cur = &Subject{MachineID: machineID, Interface: iface}
 		}
@@ -282,7 +283,7 @@ func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*
 				return status.Errorf(codes.Unavailable, "storing subject %s: %v", key, err)
 			}
 		}
-		return b.enforce(ctx, routeKeys(cur, next))
+		return b.enforce(ctx, keysOf(cur, next))
 	}
 }
 
@@ -296,7 +297,7 @@ func (b *Backend) store(ctx context.Context, s *Subject) error {
 		b.failed(err)
 		return err
 	}
-	b.subjects[s.Key()] = stored
+	b.x.set(s.Key(), stored)
 	return nil
 }
 
@@ -310,28 +311,12 @@ func (b *Backend) refresh(ctx context.Context, key string) error {
 		b.stale[key] = true
 		return err
 	}
-	if s == nil {
-		delete(b.subjects, key)
-	} else {
-		b.subjects[key] = s
-	}
+	changed := b.x.set(key, s)
 	delete(b.stale, key)
-	if err := b.sync(ctx); err != nil {
+	if err := b.update(ctx, changed); err != nil {
 		b.cfg.Log.Error("syncing the fabric's routes", "error", err)
 	}
 	return nil
-}
-
-// routeKeys returns the keys of the MAC/IP routes the attachments of ss
-// may have.
-func routeKeys(ss ...*Subject) []string {
-	var keys []string
-	for _, s := range ss {
-		for _, a := range s.Attachments {
-			keys = append(keys, routes.Route{Kind: routes.MACIP, VNI: uint32(a.VNI), Node: a.Node, MAC: a.MAC, IP: a.IP}.Key())
-		}
-	}
-	return keys
 }
 
 // enforce makes sure the speaker holds exactly the desired routes of keys,
@@ -341,7 +326,7 @@ func (b *Backend) enforce(ctx context.Context, keys []string) error {
 	if b.holds(keys) {
 		return nil
 	}
-	err := b.sync(ctx)
+	err := b.update(ctx, keys)
 	if b.holds(keys) {
 		return nil
 	}
@@ -351,21 +336,29 @@ func (b *Backend) enforce(ctx context.Context, keys []string) error {
 // holds reports whether the speaker originates exactly the desired routes
 // of keys. Called with mu held.
 func (b *Backend) holds(keys []string) bool {
-	want, have := map[string]routes.Route{}, map[string]routes.Route{}
-	for _, r := range b.desired() {
-		want[r.Key()] = r
-	}
-	for _, r := range b.cfg.Originator.Announced() {
-		have[r.Key()] = r
-	}
 	for _, k := range keys {
-		w, wok := want[k]
-		h, hok := have[k]
+		w, wok := b.x.desired[k]
+		h, hok := b.cfg.Originator.Holds(k)
 		if wok != hok || w != h {
 			return false
 		}
 	}
 	return true
+}
+
+// update originates the desired routes of keys and withdraws the others.
+// Called with mu held.
+func (b *Backend) update(ctx context.Context, keys []string) error {
+	var desired []routes.Route
+	var withdraw []string
+	for _, k := range keys {
+		if r, ok := b.x.desired[k]; ok {
+			desired = append(desired, r)
+		} else {
+			withdraw = append(withdraw, k)
+		}
+	}
+	return b.cfg.Originator.Update(ctx, desired, withdraw)
 }
 
 func grantMode(m corev1alpha1.GrantMode) (subject.Mode, error) {
@@ -442,17 +435,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 // a's MAC on a's VNI (a live attachment: neither withdrawn, fenced,
 // suppressed nor superseded), "" if none. Called with mu held.
 func (b *Backend) macUser(key string, a evpnv1alpha1.FabricAttachment) string {
-	for k, s := range b.subjects {
-		if k == key {
-			continue
-		}
-		for _, r := range s.routes() {
-			if r.VNI == uint32(a.VNI) && r.MAC == a.MAC {
-				return k
-			}
-		}
-	}
-	return ""
+	return b.x.user(key, uint32(a.VNI), a.MAC)
 }
 
 // Withdraw withdraws an attachment's route. Like every cleanup verb it
@@ -551,7 +534,7 @@ func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 		return status.Errorf(codes.Unavailable, "%v", err)
 	}
 	var fenced []*Subject
-	for _, cur := range b.subjects {
+	for _, cur := range b.x.subjects {
 		next := cur.clone()
 		for id, a := range next.Attachments {
 			if nodes[a.Node] {
@@ -571,7 +554,7 @@ func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 		}
 		b.cfg.Log.Info("fenced a node by address: its attachments are suppressed", "subject", next.Key())
 	}
-	return b.enforce(ctx, routeKeys(fenced...))
+	return b.enforce(ctx, keysOf(fenced...))
 }
 
 // Unfence lifts the subject's fence for new holders; fenced and

@@ -37,7 +37,32 @@ type recorder struct {
 func (r *recorder) Sync(_ context.Context, desired []routes.Route) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	next := map[string]routes.Route{}
+	return r.apply(map[string]routes.Route{}, desired)
+}
+
+func (r *recorder) Update(_ context.Context, desired []routes.Route, withdraw []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next := maps.Clone(r.held)
+	if next == nil {
+		next = map[string]routes.Route{}
+	}
+	for _, k := range withdraw {
+		delete(next, k)
+	}
+	return r.apply(next, desired)
+}
+
+func (r *recorder) Holds(key string) (routes.Route, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	x, ok := r.held[key]
+	return x, ok
+}
+
+// apply holds next with desired, but for the stuck keys. Called with mu
+// held.
+func (r *recorder) apply(next map[string]routes.Route, desired []routes.Route) error {
 	for _, d := range desired {
 		next[d.Key()] = d
 	}
