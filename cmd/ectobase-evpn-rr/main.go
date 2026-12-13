@@ -1,0 +1,88 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Command ectobase-evpn-rr is the fabric's route reflector (pkg/rr). On
+// SIGTERM or SIGINT it exits without stopping its speaker: its clients see
+// the sessions drop without a NOTIFICATION and keep its routes for the
+// graceful-restart time, so a restart blackholes nothing.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/netip"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/ectobase/ectobase-provider-evpn/internal/cliflag"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
+)
+
+func main() { os.Exit(runMain(os.Args[1:])) }
+
+func parseFlags(args []string) (rr.Config, slog.Level, error) {
+	fs := flag.NewFlagSet("ectobase-evpn-rr", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var c rr.Config
+	var listen, clients, originators cliflag.Strings
+	var asn, grt, deferral uint
+	var port int
+	var level slog.Level
+	fs.StringVar(&c.RouterID, "router-id", "", "BGP identifier and cluster id (an IPv4 address). Required.")
+	fs.Var(&listen, "listen-address", "Address to accept sessions on; repeatable. Default: all.")
+	fs.IntVar(&port, "port", rr.DefaultPort, "BGP port.")
+	fs.Var(&clients, "clients", "CIDR prefix the agents connect from; repeatable. Required.")
+	fs.Var(&originators, "originator", "Address a backend (each controller replica's --bgp-local-address) connects from; repeatable. Required: after a start the reflector waits for their End-of-RIB.")
+	fs.UintVar(&asn, "asn", rr.DefaultASN, "The fabric's AS.")
+	fs.UintVar(&grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds.")
+	fs.UintVar(&deferral, "deferral-time", rr.DefaultDeferralTime, "Seconds to wait at most, after a start, for the originators' End-of-RIB.")
+	fs.TextVar(&level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	if err := fs.Parse(args); err != nil {
+		return rr.Config{}, 0, err
+	}
+	if c.RouterID == "" || len(clients) == 0 || len(originators) == 0 {
+		return rr.Config{}, 0, errors.New("--router-id, --clients and --originator are required")
+	}
+	for _, o := range originators {
+		a, err := netip.ParseAddr(o)
+		if err != nil {
+			return rr.Config{}, 0, fmt.Errorf("--originator %q: not an IP address", o)
+		}
+		c.Originators = append(c.Originators, a)
+	}
+	prefixes, err := cliflag.Prefixes(clients)
+	if err != nil {
+		return rr.Config{}, 0, fmt.Errorf("--clients: %w", err)
+	}
+	c.ListenAddresses, c.Port, c.Clients = listen, int32(port), prefixes
+	c.ASN, c.GracefulRestartTime, c.DeferralTime = uint32(asn), uint32(grt), uint32(deferral)
+	return c, level, nil
+}
+
+func runMain(args []string) int {
+	c, level, err := parseFlags(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	c.Log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if _, err := rr.Start(ctx, c); err != nil {
+		c.Log.Error("starting the route reflector", "error", err)
+		return 1
+	}
+	c.Log.Info("reflecting", "routerID", c.RouterID, "port", c.Port, "clients", c.Clients)
+	<-ctx.Done()
+	// No Stop: the sessions drop without a NOTIFICATION (graceful restart).
+	return 0
+}
