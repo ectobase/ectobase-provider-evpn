@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+	"github.com/ectobase/ectobase/pkg/poollet"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
@@ -170,4 +172,30 @@ func TestADeletedNetworkWaitsForItsMachines(t *testing.T) {
 		}
 	}
 	expectNothingLeased(t, c, ns, "m1", "eth0")
+}
+
+// TestADeletedNetworkStillTakesItsMachinesNewGrants (final review I4): a
+// Machine on a Network being deleted can still be recovered or migrated:
+// Prepare takes a new grant of a subject leased on the Network already,
+// and refuses only new subjects.
+func TestADeletedNetworkStillTakesItsMachinesNewGrants(t *testing.T) {
+	h, _, c, ns := collecting(t, VNIRange{First: 540, Last: 549})
+	n := newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	waitNetwork(t, c, ns, "blue", "Ready", ready)
+	e1 := machineGrant(ns, "blue", "m1", "eth0", 1)
+	before := prepare(t, h, e1)
+	if err := h.Release(context.Background(), e1); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	waitNetwork(t, c, ns, "blue", "being deleted", func(n *evpnv1alpha1.Network) bool { return !n.DeletionTimestamp.IsZero() })
+	if after := prepare(t, h, machineGrant(ns, "blue", "m1", "eth0", 2)); after != before {
+		t.Fatalf("the recovered epoch's context %+v, want %+v", after, before)
+	}
+	if _, err := h.Prepare(context.Background(), machineGrant(ns, "blue", "m2", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
+		t.Fatalf("a new subject on a Network being deleted: %v, want ErrInvalid", err)
+	}
+	expectNothingLeased(t, c, ns, "m2", "eth0")
 }

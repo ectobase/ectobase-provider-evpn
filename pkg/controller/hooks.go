@@ -63,7 +63,8 @@ func subject(g *runtimev1alpha1.NetworkAttachment) (string, string, error) {
 
 // network returns the Ready Network a grant attaches to. A ref that names
 // no Network is invalid; a Network missing or without its VNI yet is
-// retried.
+// retried. It may be being deleted: Prepare then takes new grants of the
+// subjects leased on it only.
 func (h *Hooks) network(ctx context.Context, g *runtimev1alpha1.NetworkAttachment) (*evpnv1alpha1.Network, netip.Prefix, error) {
 	ref := g.Spec.BackendRef
 	if ref == nil || ref.APIGroup != evpnv1alpha1.Group || ref.Kind != evpnv1alpha1.KindNetwork || ref.Name == "" {
@@ -72,9 +73,6 @@ func (h *Hooks) network(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	n := &evpnv1alpha1.Network{}
 	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: ref.Name}, n); err != nil {
 		return nil, netip.Prefix{}, fmt.Errorf("network %s: %w", ref.Name, err)
-	}
-	if !n.DeletionTimestamp.IsZero() {
-		return nil, netip.Prefix{}, fmt.Errorf("%w: network %s is being deleted", poollet.ErrInvalid, n.Name)
 	}
 	if n.Status.VNI == 0 || n.Status.MTU == 0 || !meta.IsStatusConditionTrue(n.Status.Conditions, evpnv1alpha1.ConditionReady) {
 		return nil, netip.Prefix{}, fmt.Errorf("network %s is not ready: no VNI yet, or not its own", n.Name)
@@ -103,6 +101,11 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	}
 	lease := &evpnv1alpha1.NetworkLease{}
 	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease)
+	if apierrors.IsNotFound(err) && !n.DeletionTimestamp.IsZero() {
+		// A Network being deleted takes no new subject; one leased on it
+		// already (a recovery, a migration) gets its new grant.
+		return nil, fmt.Errorf("%w: network %s is being deleted", poollet.ErrInvalid, n.Name)
+	}
 	if apierrors.IsNotFound(err) {
 		var created bool
 		if lease, created, err = h.allocate(ctx, n, cidr, machineID, iface, g); err == nil && created {
