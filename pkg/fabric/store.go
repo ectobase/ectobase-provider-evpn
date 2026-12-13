@@ -142,6 +142,9 @@ type Store interface {
 	// is conditional on the version s was read at: ErrConflict if not;
 	// ErrDeposed if a newer leader wrote it.
 	Put(ctx context.Context, s *Subject) (*Subject, error)
+	// Delete deletes s, conditional on the version it was read at:
+	// ErrConflict if not. A subject gone already is no error.
+	Delete(ctx context.Context, s *Subject) error
 }
 
 // MemoryStore is a Store in memory, for tests.
@@ -500,4 +503,29 @@ func (c *CRDStore) Changed(ctx context.Context, known map[string]string) ([]*Sub
 		}
 	}
 	return changed, gone, errors.Join(errs...)
+}
+
+func (m *MemoryStore) Delete(_ context.Context, s *Subject) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old, ok := m.subjects[s.Key()]
+	if !ok {
+		return nil
+	}
+	if old.version != s.version {
+		return fmt.Errorf("subject %s: %w", s.Key(), ErrConflict)
+	}
+	delete(m.subjects, s.Key())
+	return nil
+}
+
+// Delete deletes the FabricSubject at the version s was read at: one a
+// newer leader stamped meanwhile (another version) is ErrConflict.
+func (c *CRDStore) Delete(ctx context.Context, s *Subject) error {
+	obj := &evpnv1alpha1.FabricSubject{ObjectMeta: metav1.ObjectMeta{Namespace: c.Namespace, Name: ObjectName(s.Key())}}
+	err := c.Client.Delete(ctx, obj, client.Preconditions{ResourceVersion: &s.version})
+	if apierrors.IsConflict(err) {
+		return fmt.Errorf("subject %s: %w: %w", s.Key(), ErrConflict, err)
+	}
+	return client.IgnoreNotFound(err)
 }

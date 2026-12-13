@@ -239,7 +239,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
-		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s"})
+		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s"})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -346,6 +346,13 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		running()
 		var leases evpnv1alpha1.NetworkLeaseList
 		return c.List(ctx, &leases, client.InNamespace(ns)) == nil && len(leases.Items) == 0
+	})
+	// Its Machine is gone (it never existed) and its attachment withdrawn:
+	// the backend deletes its FabricSubject.
+	eventually(t, "the FabricSubject of the gone Machine deleted", func() bool {
+		running()
+		var subjects evpnv1alpha1.FabricSubjectList
+		return c.List(ctx, &subjects, client.InNamespace(ns)) == nil && len(subjects.Items) == 0
 	})
 	// The leader held the Lease in --namespace.
 	lease := &coordinationv1.Lease{}

@@ -78,6 +78,7 @@ func parseFlags(args []string) (*config, error) {
 	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&o.RuntimeEndpoint, "runtime-endpoint", controller.DefaultRuntimeEndpoint, "Unix socket of the in-process NetworkRuntime backend.")
 	fs.DurationVar(&o.ResyncInterval, "resync-interval", 10*time.Second, "How often grants are committed again and the routes synced.")
+	fs.DurationVar(&o.CollectInterval, "collect-interval", controller.DefaultCollectInterval, "How often leases without grants and the backend's subjects are checked against the Machines, and those of gone Machines deleted.")
 	fs.BoolVar(&leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkpoollet.")
 	fs.StringVar(&o.MetricsBindAddress, "metrics-bind-address", "0", "Metrics address; 0 disables them.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")

@@ -75,6 +75,12 @@ type Config struct {
 	// process that was paused past its lease's renewal refuses to write or
 	// originate before its leader election noticed.
 	Leading func() error
+	// Machines, when set, returns the UIDs of every Machine that exists, read
+	// live: a subject whose Machine is not among them and whose attachments
+	// are all withdrawn is deleted from the store every GCInterval (default
+	// 5 min). A Machine UID is never used again.
+	Machines   func(ctx context.Context) (map[string]bool, error)
+	GCInterval time.Duration
 }
 
 // Backend is the NetworkRuntime server.
@@ -110,6 +116,9 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 	}
 	if cfg.ResyncInterval <= 0 {
 		cfg.ResyncInterval = 10 * time.Second
+	}
+	if cfg.GCInterval <= 0 {
+		cfg.GCInterval = 5 * time.Minute
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
@@ -207,12 +216,16 @@ func (b *Backend) Register(s *grpc.Server) {
 func (b *Backend) Run(ctx context.Context) {
 	t := time.NewTicker(b.cfg.ResyncInterval)
 	defer t.Stop()
+	gc := time.NewTicker(b.cfg.GCInterval)
+	defer gc.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			b.resync(ctx)
+		case <-gc.C:
+			b.collect(ctx)
 		}
 	}
 }
@@ -612,4 +625,62 @@ func (b *Backend) Unfence(ctx context.Context, req *networkruntimev1alpha1.Unfen
 		return nil, err
 	}
 	return &networkruntimev1alpha1.UnfenceResponse{}, nil
+}
+
+// collectable reports whether s holds nothing live: every attachment is
+// withdrawn.
+func collectable(s *Subject) bool {
+	for _, a := range s.Attachments {
+		if !a.Released {
+			return false
+		}
+	}
+	return true
+}
+
+// collect deletes the stored subjects whose Machine is gone
+// (Config.Machines) and whose attachments are all withdrawn. The Machines
+// are listed without holding mu; each delete is conditional on the version
+// the subject had when it was found collectable, so one that changed
+// meanwhile stays.
+func (b *Backend) collect(ctx context.Context) {
+	if b.cfg.Machines == nil {
+		return
+	}
+	b.mu.Lock()
+	candidates := map[string]*Subject{}
+	if b.leading() == nil {
+		for k, s := range b.x.subjects {
+			if !b.stale[k] && collectable(s) {
+				candidates[k] = s
+			}
+		}
+	}
+	b.mu.Unlock()
+	if len(candidates) == 0 {
+		return
+	}
+	machines, err := b.cfg.Machines(ctx)
+	if err != nil {
+		b.cfg.Log.Error("listing the Machines to collect the subjects of gone ones", "error", err)
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.leading(); err != nil {
+		return
+	}
+	for k, s := range candidates {
+		if machines[s.MachineID] || b.x.subjects[k] != s {
+			continue
+		}
+		if err := b.cfg.Store.Delete(ctx, s); err != nil {
+			b.failed(err)
+			b.stale[k] = true
+			b.cfg.Log.Error("deleting the subject of a gone Machine", "subject", k, "error", err)
+			continue
+		}
+		b.x.set(k, nil)
+		b.cfg.Log.Info("deleted the subject of a gone Machine: its attachments were all withdrawn", "subject", k)
+	}
 }

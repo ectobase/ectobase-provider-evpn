@@ -147,7 +147,7 @@ func runController(t *testing.T, ns string, leaderElection bool) *controllerRun 
 			Config: central.Config, VNIs: controller.VNIRange{First: 1000, Last: 1099},
 			Namespace: ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
 			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}},
-			ResyncInterval: time.Second, LeaseCollectInterval: time.Second, DisableLeaderElection: !leaderElection,
+			ResyncInterval: time.Second, CollectInterval: time.Second, DisableLeaderElection: !leaderElection,
 		})
 	}()
 	run.stop = func() {

@@ -91,9 +91,10 @@ type Options struct {
 	RuntimeEndpoint string
 	// ResyncInterval of the networkpoollet and the backend. Default 10 s.
 	ResyncInterval time.Duration
-	// LeaseCollectInterval is how often a Network with leases without grants
-	// looks at their Machines again. Default DefaultCollectInterval.
-	LeaseCollectInterval time.Duration
+	// CollectInterval is how often a Network with leases without grants
+	// looks at their Machines again, and how often the backend deletes the
+	// FabricSubjects of gone Machines. Default DefaultCollectInterval.
+	CollectInterval time.Duration
 	// DisableLeaderElection turns leader election off (tests).
 	DisableLeaderElection bool
 	// MetricsBindAddress; "0" or empty disables metrics.
@@ -128,6 +129,9 @@ func (o *Options) complete() error {
 	}
 	if o.ResyncInterval <= 0 {
 		o.ResyncInterval = 10 * time.Second
+	}
+	if o.CollectInterval <= 0 {
+		o.CollectInterval = DefaultCollectInterval
 	}
 	if o.MetricsBindAddress == "" {
 		o.MetricsBindAddress = "0"
@@ -203,7 +207,7 @@ func Run(ctx context.Context, o Options) error {
 	// serializes a collection with the Prepares and Releases of this replica.
 	l.hooks = &Hooks{Client: direct, Reader: direct, Fabric: o.Fabric, Machines: MachineReader{Reader: direct}}
 	if err := (&NetworkReconciler{Client: mgr.GetClient(), Reader: direct, VNIs: o.VNIs, FabricMTU: o.FabricMTU,
-		Hooks: l.hooks, CollectInterval: o.LeaseCollectInterval}).SetupWithManager(mgr); err != nil {
+		Hooks: l.hooks, CollectInterval: o.CollectInterval}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err := mgr.Add(l); err != nil {
@@ -301,7 +305,8 @@ func (l *leader) Start(ctx context.Context) error {
 	b, err := fabric.New(ctx, fabric.Config{
 		Store:      &fabric.CRDStore{Client: l.direct, Cache: subjects, Namespace: o.Namespace, LeaderToken: token},
 		Originator: sp, ResyncInterval: o.ResyncInterval, Log: o.Log.With("component", "backend"),
-		Leading: l.leading,
+		Leading:  l.leading,
+		Machines: l.machineUIDs, GCInterval: o.CollectInterval,
 	})
 	if err != nil {
 		return err
@@ -402,4 +407,22 @@ func subjectCache(ctx context.Context, o Options) (cache.Cache, error) {
 		return nil, fmt.Errorf("controller: the FabricSubject informer did not sync within a minute (may it list and watch fabricsubjects?): %w", context.Cause(wait))
 	}
 	return c, nil
+}
+
+// machineUIDs lists every Machine of central, live and by pages, and
+// returns their UIDs.
+func (l *leader) machineUIDs(ctx context.Context) (map[string]bool, error) {
+	uids := map[string]bool{}
+	var list computev1alpha1.MachineList
+	for {
+		if err := l.direct.List(ctx, &list, client.Limit(500), client.Continue(list.Continue)); err != nil {
+			return nil, err
+		}
+		for _, m := range list.Items {
+			uids[string(m.UID)] = true
+		}
+		if list.Continue == "" {
+			return uids, nil
+		}
+	}
 }
