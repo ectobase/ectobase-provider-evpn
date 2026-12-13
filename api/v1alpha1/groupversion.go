@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package v1alpha1 is the evpn.ectobase.dev/v1alpha1 API: the tenant's
-// Network, and the provider's own records, NetworkLease and FabricSubject.
+// Network, and the provider's own records: NetworkLease and
+// NetworkAddressClaim (IPAM) and FabricSubject (the backend).
 // Central's kube-apiserver serves them as CRDs (config/crd).
 // +kubebuilder:object:generate=true
 // +groupName=evpn.ectobase.dev
@@ -31,6 +32,8 @@ const (
 	KindNetwork = "Network"
 	// LabelNetwork carries a NetworkLease's Network name.
 	LabelNetwork = "evpn.ectobase.dev/network"
+	// LabelSubject carries a NetworkAddressClaim's SubjectLabel.
+	LabelSubject = "evpn.ectobase.dev/subject"
 	// LabelFabric selects the MachinePools whose hosts run the evpn agent:
 	// evpn.ectobase.dev/fabric=<fabric>.
 	LabelFabric = "evpn.ectobase.dev/fabric"
@@ -48,6 +51,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 	s.AddKnownTypes(GroupVersion,
 		&Network{}, &NetworkList{},
 		&NetworkLease{}, &NetworkLeaseList{},
+		&NetworkAddressClaim{}, &NetworkAddressClaimList{},
 		&FabricSubject{}, &FabricSubjectList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)

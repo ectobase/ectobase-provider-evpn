@@ -190,3 +190,55 @@ func jsonEqual(a, b any) bool {
 	y, _ := json.Marshal(b)
 	return string(x) == string(y)
 }
+
+// TestNetworkAddressClaimIsTheAddress: a claim's name is derived from its
+// network and address (so the apiserver keeps one claim per address), its
+// address has its kind's format, and its spec never changes.
+func TestNetworkAddressClaimIsTheAddress(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ns := kubetest.Namespace(t, c)
+	ctx := context.Background()
+	if got := evpnv1alpha1.ClaimName("blue", evpnv1alpha1.AddressMAC, "02:ec:00:00:00:01"); got != "blue.mac.02-ec-00-00-00-01" {
+		t.Fatalf("ClaimName of a MAC = %s", got)
+	}
+	if got := evpnv1alpha1.ClaimName("blue", evpnv1alpha1.AddressIP, "10.10.0.2"); got != "blue.10.10.0.2" {
+		t.Fatalf("ClaimName of an IP = %s", got)
+	}
+	claim := func(name string, kind evpnv1alpha1.AddressKind, addr string) *evpnv1alpha1.NetworkAddressClaim {
+		return &evpnv1alpha1.NetworkAddressClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+			Spec:       evpnv1alpha1.NetworkAddressClaimSpec{Network: "blue", Kind: kind, Address: addr, MachineID: "m", Interface: "eth0"},
+		}
+	}
+	for name, tc := range map[string]struct {
+		claim *evpnv1alpha1.NetworkAddressClaim
+		want  string
+	}{
+		"another name":   {claim("blue.10.10.0.3", evpnv1alpha1.AddressIP, "10.10.0.2"), "name must be"},
+		"mac by ip name": {claim("blue.02-ec-00-00-00-01", evpnv1alpha1.AddressMAC, "02:ec:00:00:00:01"), "name must be"},
+		"ipv6":           {claim("blue.fd00..2", evpnv1alpha1.AddressIP, "fd00::2"), "address must be"},
+		"upper-case mac": {claim("blue.mac.02-EC-00-00-00-01", evpnv1alpha1.AddressMAC, "02:EC:00:00:00:01"), "address must be"},
+		"multicast mac":  {claim("blue.mac.03-ec-00-00-00-01", evpnv1alpha1.AddressMAC, "03:ec:00:00:00:01"), "address must be"},
+		"unknown kind":   {claim("blue.10.10.0.2", "IPv6", "10.10.0.2"), "spec.kind"},
+		"no machine id": {func() *evpnv1alpha1.NetworkAddressClaim {
+			c := claim("blue.10.10.0.2", evpnv1alpha1.AddressIP, "10.10.0.2")
+			c.Spec.MachineID = ""
+			return c
+		}(), "spec.machineID"},
+	} {
+		if err := c.Create(ctx, tc.claim); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want an error with %q", name, err, tc.want)
+		}
+	}
+	ip := claim("blue.10.10.0.2", evpnv1alpha1.AddressIP, "10.10.0.2")
+	if err := c.Create(ctx, ip); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, claim("blue.mac.02-ec-00-00-00-01", evpnv1alpha1.AddressMAC, "02:ec:00:00:00:01")); err != nil {
+		t.Fatal(err)
+	}
+	ip.Spec.MachineID = "m2"
+	if err := c.Update(ctx, ip); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("taking over a claim: %v", err)
+	}
+}

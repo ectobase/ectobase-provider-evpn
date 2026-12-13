@@ -1,0 +1,123 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: networkaddressclaims.evpn.ectobase.dev
+spec:
+  group: evpn.ectobase.dev
+  names:
+    kind: NetworkAddressClaim
+    listKind: NetworkAddressClaimList
+    plural: networkaddressclaims
+    singular: networkaddressclaim
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.network
+      name: Network
+      type: string
+    - jsonPath: .spec.kind
+      name: Kind
+      type: string
+    - jsonPath: .spec.address
+      name: Address
+      type: string
+    - jsonPath: .spec.machineID
+      name: Machine
+      type: string
+    - jsonPath: .spec.interface
+      name: Interface
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NetworkAddressClaim reserves one IP or MAC of a Network for one network
+          subject. It is named ClaimName(network, kind, address), which the
+          apiserver enforces, so two subjects can never claim one address: the
+          second Create is AlreadyExists, whichever controller replica makes it.
+          Prepare claims a subject's IP and MAC before it writes its NetworkLease;
+          Release deletes them after the lease. Claims are owned by their Network
+          and labelled evpn.ectobase.dev/network=<network> and
+          evpn.ectobase.dev/subject=SubjectLabel(machine UID, interface).
+
+          Only the provider writes claims: tenants must not be allowed to create,
+          change or delete them (RBAC), or they could take or free another
+          interface's address.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              NetworkAddressClaimSpec is one address of a Network and the network
+              subject holding it.
+            properties:
+              address:
+                description: |-
+                  Address is the claimed IPv4 address or MAC, canonical (a MAC lower
+                  case, with colons).
+                maxLength: 17
+                type: string
+              interface:
+                minLength: 1
+                type: string
+              kind:
+                description: Kind is IP or MAC.
+                enum:
+                - IP
+                - MAC
+                type: string
+              machineID:
+                description: |-
+                  MachineID and Interface are the network subject that holds the
+                  address: the Machine UID and the interface name.
+                minLength: 1
+                type: string
+              network:
+                description: Network is the Network's name, in the claim's namespace.
+                maxLength: 200
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                type: string
+            required:
+            - address
+            - interface
+            - kind
+            - machineID
+            - network
+            type: object
+            x-kubernetes-validations:
+            - message: a claim is immutable
+              rule: self == oldSelf
+            - message: address must be a canonical IPv4 address (kind IP) or a canonical
+                unicast MAC (kind MAC)
+              rule: 'self.kind == ''IP'' ? (isIP(self.address) && ip.isCanonical(self.address)
+                && ip(self.address).family() == 4) : self.address.matches(''^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'')'
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: name must be <network>.<ip> or <network>.mac.<mac with dashes>
+          rule: 'self.metadata.name == self.spec.network + ''.'' + (self.spec.kind
+            == ''IP'' ? self.spec.address : ''mac.'' + self.spec.address.replace('':'',
+            ''-''))'
+    served: true
+    storage: true
+    subresources: {}
