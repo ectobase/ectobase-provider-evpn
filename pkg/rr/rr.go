@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package rr is the fabric's route reflector: a GoBGP speaker with the
-// L2VPN-EVPN family that reflects every client's routes to every other
-// client, with no policy. Every peer in its client ranges is a
-// route-reflector client (dynamic neighbours); the backends that originate
-// the routes (Config.Originators) are static, passive neighbours. Graceful
-// restart is on both ways:
+// L2VPN-EVPN family that reflects the originators' routes to every peer.
+// Every peer in its client ranges is a route-reflector client (dynamic
+// neighbours) whose own routes are rejected: hosts originate nothing. The
+// backends that originate the routes (Config.Originators) are static,
+// passive neighbours. Sessions can be authenticated (TCP-MD5,
+// Config.Password) and limited to nearby peers (GTSM,
+// Config.TTLSecurityHops). Graceful restart is on both ways:
 //   - as a helper, it keeps a restarting client's routes for the client's
 //     restart time;
 //   - it starts as a restarting speaker itself (LocalRestarting, with a
@@ -51,6 +53,15 @@ func AfiSafis() []*api.AfiSafi {
 	}}
 }
 
+// TTLSecurity is the GTSM configuration of hops (nil: off): accept packets
+// with a TTL of at least 256 minus hops.
+func TTLSecurity(hops uint8) *api.TtlSecurity {
+	if hops == 0 {
+		return nil
+	}
+	return &api.TtlSecurity{Enabled: true, TtlMin: 256 - uint32(hops)}
+}
+
 // Config configures a route reflector.
 type Config struct {
 	// ASN is the fabric's AS (iBGP). Default DefaultASN.
@@ -74,6 +85,13 @@ type Config struct {
 	// its clients' End-of-RIB before it sends them routes. Default
 	// DefaultDeferralTime.
 	DeferralTime uint32
+	// Password, when set, authenticates every session with TCP-MD5 (RFC
+	// 2385): the reflector and every speaker need the same one.
+	Password string
+	// TTLSecurityHops, when not 0, turns on GTSM (RFC 5082): it sends with
+	// TTL 255 and takes only packets that crossed at most this many hops
+	// (1: directly connected). Its peers must use it too.
+	TTLSecurityHops uint8
 	// HoldTime and KeepaliveInterval (seconds); 0: GoBGP's 90 and 30.
 	HoldTime, KeepaliveInterval uint64
 	Log                         *slog.Logger
@@ -112,7 +130,11 @@ func Start(ctx context.Context, cfg Config) (*RR, error) {
 		return nil, fmt.Errorf("rr: starting BGP: %w", err)
 	}
 	pg := &api.PeerGroup{
-		Conf:           &api.PeerGroupConf{PeerGroupName: peerGroup, PeerAsn: cfg.ASN},
+		Conf: &api.PeerGroupConf{PeerGroupName: peerGroup, PeerAsn: cfg.ASN, AuthPassword: cfg.Password},
+		// Clients (the hosts) originate nothing: whatever one sends is
+		// rejected, so a compromised host cannot inject a route.
+		ApplyPolicy:    &api.ApplyPolicy{ImportPolicy: &api.PolicyAssignment{DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT}},
+		TtlSecurity:    TTLSecurity(cfg.TTLSecurityHops),
 		RouteReflector: &api.RouteReflector{RouteReflectorClient: true, RouteReflectorClusterId: cfg.RouterID},
 		AfiSafis:       AfiSafis(),
 		GracefulRestart: &api.GracefulRestart{
@@ -129,7 +151,8 @@ func Start(ctx context.Context, cfg Config) (*RR, error) {
 	}
 	for _, a := range cfg.Originators {
 		peer := &api.Peer{
-			Conf:            &api.PeerConf{NeighborAddress: a.String(), PeerAsn: cfg.ASN},
+			Conf:            &api.PeerConf{NeighborAddress: a.String(), PeerAsn: cfg.ASN, AuthPassword: cfg.Password},
+			TtlSecurity:     pg.TtlSecurity,
 			Transport:       &api.Transport{PassiveMode: true},
 			RouteReflector:  pg.RouteReflector,
 			AfiSafis:        AfiSafis(),

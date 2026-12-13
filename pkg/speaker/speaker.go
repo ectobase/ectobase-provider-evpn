@@ -58,6 +58,13 @@ type Config struct {
 	// ReceiveOnly: it originates nothing (an export policy that rejects
 	// every route, and Sync refuses): a host agent's.
 	ReceiveOnly bool
+	// Password, when set, authenticates every session with TCP-MD5 (RFC
+	// 2385): the reflector and every speaker need the same one.
+	Password string
+	// TTLSecurityHops, when not 0, turns on GTSM (RFC 5082): it sends with
+	// TTL 255 and takes only packets that crossed at most this many hops
+	// (1: directly connected). Its peers must use it too.
+	TTLSecurityHops uint8
 	// HoldTime and KeepaliveInterval (seconds); 0: GoBGP's 90 and 30.
 	HoldTime, KeepaliveInterval uint64
 	Log                         *slog.Logger
@@ -111,7 +118,8 @@ func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 			return nil, err
 		}
 		peers = append(peers, &api.Peer{
-			Conf:            &api.PeerConf{NeighborAddress: host, PeerAsn: cfg.ASN},
+			Conf:            &api.PeerConf{NeighborAddress: host, PeerAsn: cfg.ASN, AuthPassword: cfg.Password},
+			TtlSecurity:     rr.TTLSecurity(cfg.TTLSecurityHops),
 			Transport:       &api.Transport{LocalAddress: cfg.LocalAddress, RemotePort: port},
 			AfiSafis:        rr.AfiSafis(),
 			GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: cfg.GracefulRestartTime, LocalRestarting: cfg.Restarting},
