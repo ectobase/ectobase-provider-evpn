@@ -18,11 +18,12 @@
 #   status patched (its own enforcer entry); Machines read (get, past the
 #   cache);
 # - events, for the manager's leader-election events.
-# In --namespace only (Role): the FabricSubjects (the backend's state) and
-# the leader-election Lease.
+# In --namespace only (Role): the FabricSubjects (the backend's state), the
+# FabricEpoch (the leader-token counter; deleted, the next leader creates
+# it again above every stored token) and the leader-election Lease.
 #
 # Tenants must get none of networkleases, networkaddressclaims,
-# networkvniclaims and fabricsubjects: they are the provider's.
+# networkvniclaims, fabricsubjects and fabricepochs: they are the provider's.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -90,6 +91,9 @@ rules:
   - apiGroups: ["evpn.ectobase.dev"]
     resources: ["fabricsubjects"]
     verbs: ["get", "list", "create", "update"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["fabricepochs"]
+    verbs: ["get", "create", "update"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update"]

@@ -60,9 +60,10 @@ type FabricSubjectSpec struct {
 	// +listMapKey=id
 	Attachments []FabricAttachment `json:"attachments,omitempty"`
 	// LeaderToken is the fencing token of the controller replica that wrote
-	// the subject last: the leader-election Lease's leaseTransitions when it
-	// became the leader. It never lowers, so a deposed leader's write is
-	// refused once its successor wrote.
+	// or claimed the subject last: the FabricEpoch it drew when it became
+	// the leader. It never lowers, so a deposed leader's write is refused
+	// once its successor claimed the subject (which it does for every
+	// subject before it serves).
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	LeaderToken int64 `json:"leaderToken,omitempty"`

@@ -22,7 +22,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
-	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -180,8 +179,9 @@ func Run(ctx context.Context, o Options) error {
 		if err != nil {
 			return err
 		}
-		l.lock = lock
-		mo.LeaderElection, mo.LeaderElectionResourceLockInterface = true, lock
+		l.lock = newRenewLock(lock)
+		mo.LeaderElection, mo.LeaderElectionResourceLockInterface = true, l.lock
+		mo.LeaseDuration, mo.RenewDeadline, mo.RetryPeriod = ptr.To(LeaseDuration), ptr.To(RenewDeadline), ptr.To(RetryPeriod)
 	}
 	mgr, err := ctrl.NewManager(o.Config, mo)
 	if err != nil {
@@ -232,7 +232,7 @@ type leader struct {
 	o      Options
 	direct client.Client
 	// lock is the leader-election Lease; nil without leader election.
-	lock resourcelock.Interface
+	lock *renewLock
 	// started is set when Start begins; done is closed when it returned.
 	started atomic.Bool
 	done    chan struct{}
@@ -240,33 +240,36 @@ type leader struct {
 
 func (l *leader) NeedLeaderElection() bool { return true }
 
-// token is the leader's fencing token: the Lease's leaseTransitions, which
-// the election raised when this process took it over. It fails when the
-// Lease is not this process's (any more). It reads the Lease itself:
-// the lock is the elector's, and its Get, which caches the Lease it read,
-// is not safe to call beside the elector's.
-func (l *leader) token(ctx context.Context) (int64, error) {
+// leading reports whether this process may act as the leader: its last
+// renewal of the Lease is recent enough (renewLock). Always, without
+// leader election.
+func (l *leader) leading() error {
 	if l.lock == nil {
-		return 0, nil
+		return nil
 	}
-	lease := &coordinationv1.Lease{}
-	if err := l.direct.Get(ctx, client.ObjectKey{Namespace: l.o.Namespace, Name: LeaderElectionID}, lease); err != nil {
-		return 0, fmt.Errorf("controller: reading the leader-election Lease: %w", err)
-	}
-	if holder := ptr.Deref(lease.Spec.HolderIdentity, ""); holder != l.lock.Identity() {
-		return 0, fmt.Errorf("controller: the leader-election Lease is %q's, not this process's", holder)
-	}
-	return int64(ptr.Deref(lease.Spec.LeaseTransitions, 0)), nil
+	return l.lock.leading()
 }
+
+// errDeposed ends the leader's part when it may not lead any more.
+var errDeposed = errors.New("controller: deposed")
 
 func (l *leader) Start(ctx context.Context) error {
 	l.started.Store(true)
 	defer close(l.done)
 	o := l.o
-	token, err := l.token(ctx)
-	if err != nil {
+	if err := l.leading(); err != nil {
 		return err
 	}
+	// The fencing token: one more than the last leader's (FabricEpoch),
+	// not the Lease's leaseTransitions, which restart at 0 when the Lease
+	// is deleted.
+	token, err := fabric.NextLeaderToken(ctx, l.direct, o.Namespace)
+	if err != nil {
+		return fmt.Errorf("controller: drawing the leader token: %w", err)
+	}
+	o.Log.Info("leading", "leaderToken", token)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	sp, err := speaker.Start(ctx, o.Speaker)
 	if err != nil {
 		return err
@@ -274,9 +277,13 @@ func (l *leader) Start(ctx context.Context) error {
 	// However the leader's part ends, the speaker goes without a
 	// NOTIFICATION: the reflectors keep its routes for the next leader.
 	defer sp.Abandon()
+	// New stamps every FabricSubject with the token before the speaker
+	// connects and the backend serves: from then on the previous leader's
+	// writes of them are refused.
 	b, err := fabric.New(ctx, fabric.Config{
 		Store:      &fabric.CRDStore{Client: l.direct, Namespace: o.Namespace, LeaderToken: token},
 		Originator: sp, ResyncInterval: o.ResyncInterval, Log: o.Log.With("component", "backend"),
+		Leading: l.leading,
 	})
 	if err != nil {
 		return err
@@ -287,12 +294,33 @@ func (l *leader) Start(ctx context.Context) error {
 		return err
 	}
 	go b.Run(ctx)
+	// Deposed (a newer leader's token refused a write) or no recent
+	// renewal: the leader's part stops, and its speaker goes, without
+	// waiting for the elector.
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-b.Deposed():
+				cancel(fmt.Errorf("%w: a newer leader wrote the FabricSubjects", errDeposed))
+				return
+			case <-t.C:
+				if err := l.leading(); err != nil {
+					cancel(fmt.Errorf("%w: %w", errDeposed, err))
+					return
+				}
+			}
+		}
+	}()
 	conn, stop, err := serve(b, o.RuntimeEndpoint)
 	if err != nil {
 		return err
 	}
 	defer stop()
-	return networkpoollet.Run(ctx, networkpoollet.Options{
+	err = networkpoollet.Run(ctx, networkpoollet.Options{
 		Class:                 o.Class,
 		Hooks:                 &Hooks{Client: l.direct, Reader: l.direct, Fabric: o.Fabric},
 		Config:                o.Config,
@@ -301,6 +329,11 @@ func (l *leader) Start(ctx context.Context) error {
 		DisableLeaderElection: true,
 		MetricsBindAddress:    "0",
 	})
+	if cause := context.Cause(ctx); errors.Is(cause, errDeposed) {
+		o.Log.Error("stopping the leader's part", "reason", "Deposed", "error", cause)
+		return cause
+	}
+	return err
 }
 
 // serve serves b on the unix socket endpoint, mode 0600, and returns a

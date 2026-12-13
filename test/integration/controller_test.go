@@ -20,6 +20,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -129,6 +130,8 @@ type controllerRun struct {
 	// stopped is closed when Run returned; err is what it returned.
 	stopped chan struct{}
 	err     error
+	// stop cancels Run and waits for it.
+	stop func()
 }
 
 // runController runs the controller in namespace ns until the test ends.
@@ -147,10 +150,11 @@ func runController(t *testing.T, ns string, leaderElection bool) *controllerRun 
 			ResyncInterval: time.Second, DisableLeaderElection: !leaderElection,
 		})
 	}()
-	t.Cleanup(func() {
+	run.stop = func() {
 		cancel()
 		<-run.stopped
-	})
+	}
+	t.Cleanup(run.stop)
 	recvAddr := bgptest.Loopback(t)
 	run.host = bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
 	return run
@@ -181,22 +185,17 @@ func statusOf(run *controllerRun) error {
 }
 
 // TestControllerDrivesTheFabricAsLeader: with leader election, after a
-// previous leader (the Lease's leaseTransitions 4): the flow of
-// driveTheFabric, the FabricSubjects written with the leader token 5;
-// then the Lease is taken away, and Run stops the speaker itself (its
-// session to the reflector drops) and returns.
+// previous leader (the Lease's leaseTransitions 4, the FabricEpoch 9):
+// the flow of driveTheFabric, the FabricSubjects written with the leader
+// token 10 (the FabricEpoch's next, not the Lease's); then the Lease is
+// taken away, and Run stops the speaker itself (its session to the
+// reflector drops) and returns.
 func TestControllerDrivesTheFabricAsLeader(t *testing.T) {
 	c := central.Client
 	ctx := context.Background()
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
-	lease := &coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "ectobase-evpn-controller.evpn.ectobase.dev"},
-		Spec: coordinationv1.LeaseSpec{
-			HolderIdentity: ptr.To("previous"), LeaseDurationSeconds: ptr.To[int32](1), LeaseTransitions: ptr.To[int32](4),
-			AcquireTime: &metav1.MicroTime{Time: time.Now().Add(-time.Hour)}, RenewTime: &metav1.MicroTime{Time: time.Now().Add(-time.Hour)},
-		},
-	}
-	must(t, c.Create(ctx, lease))
+	lease := previousLeader(t, ns)
+	must(t, c.Create(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: evpnv1alpha1.FabricEpochName}, Spec: evpnv1alpha1.FabricEpochSpec{Epoch: 9}}))
 	run := runController(t, ns, true)
 	driveTheFabric(t, run)
 	var subjects evpnv1alpha1.FabricSubjectList
@@ -205,8 +204,8 @@ func TestControllerDrivesTheFabricAsLeader(t *testing.T) {
 		t.Fatal("no FabricSubject")
 	}
 	for _, s := range subjects.Items {
-		if s.Spec.LeaderToken != 5 {
-			t.Fatalf("FabricSubject %s has leader token %d, want 5", s.Name, s.Spec.LeaderToken)
+		if s.Spec.LeaderToken != 10 {
+			t.Fatalf("FabricSubject %s has leader token %d, want 10", s.Name, s.Spec.LeaderToken)
 		}
 	}
 	if n, err := run.rr.Established(ctx); err != nil || n != 2 {
@@ -291,14 +290,34 @@ func driveTheFabric(t *testing.T, run *controllerRun) {
 	waitRoutes(t, host, routes.Fabric([]routes.Route{macip("192.0.2.2", 2, routes.PrefActive)}))
 
 	// The host at 192.0.2.2 is lost: the Fence of epoch 2, with its address.
+	fenceHost(t, nsObj, "web", 2, "192.0.2.2", host)
+
+	// The grants go: withdrawn, and the lease with the last.
+	for _, na := range []*runtimev1alpha1.NetworkAttachment{e1, e2} {
+		must(t, c.Delete(ctx, na))
+	}
+	eventually(t, "the lease released", func() bool {
+		var leases evpnv1alpha1.NetworkLeaseList
+		return c.List(ctx, &leases, client.InNamespace(nsObj)) == nil && len(leases.Items) == 0
+	})
+}
+
+// fenceHost fences machine's grants up to epoch, with the lost host's
+// address, waits until evpn enforced the Fence and checks that host's
+// speaker has no route 2 s later: the backend reports a Fence only once
+// its speaker holds no route of it.
+func fenceHost(t *testing.T, ns, machine string, epoch int64, addr string, host *speaker.Speaker) {
+	t.Helper()
+	c := central.Client
+	ctx := context.Background()
 	f := &runtimev1alpha1.Fence{
-		ObjectMeta: metav1.ObjectMeta{Namespace: nsObj, Name: "web.e2", Labels: map[string]string{
-			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelEpoch: "2"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d", machine, epoch), Labels: map[string]string{
+			runtimev1alpha1.LabelMachineUID: "m-" + machine, runtimev1alpha1.LabelMachine: machine, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch)}},
 		Spec: runtimev1alpha1.FenceSpec{
-			MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: 2, Reason: runtimev1alpha1.FenceReasonHostLost,
-			Network: &runtimev1alpha1.FenceNetwork{MachineUID: "m-web", UpToEpoch: 2, Interfaces: []string{"eth0"},
+			MachineRef: runtimev1alpha1.MachineReference{Name: machine, UID: types.UID("m-" + machine)}, Epoch: epoch, Reason: runtimev1alpha1.FenceReasonHostLost,
+			Network: &runtimev1alpha1.FenceNetwork{MachineUID: types.UID("m-" + machine), UpToEpoch: epoch, Interfaces: []string{"eth0"},
 				Classes: []runtimev1alpha1.FenceNetworkClass{{Class: "evpn", Interfaces: []string{"eth0"}}}},
-			Enforcers: []string{"evpn"}, HostAddresses: []string{"192.0.2.2"},
+			Enforcers: []string{"evpn"}, HostAddresses: []string{addr},
 		},
 	}
 	must(t, c.Create(ctx, f))
@@ -309,8 +328,6 @@ func driveTheFabric(t *testing.T, run *controllerRun) {
 		e := runtimev1alpha1.EnforcerStatus(f, "evpn")
 		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 	})
-	// Enforced means withdrawn: the backend reports a Fence only once its
-	// speaker holds no route of it, so the receiver has none moments later.
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		if got, err := host.Routes(ctx); err == nil && len(got) == 0 {
 			break
@@ -320,13 +337,49 @@ func driveTheFabric(t *testing.T, run *controllerRun) {
 			t.Fatalf("2 s after the Fence was enforced the fabric still has %+v", got)
 		}
 	}
+}
 
-	// The grants go: withdrawn, and the lease with the last.
-	for _, na := range []*runtimev1alpha1.NetworkAttachment{e1, e2} {
-		must(t, c.Delete(ctx, na))
+// previousLeader creates the leader-election Lease of ns as a previous
+// leader left it, expired, after 4 transitions.
+func previousLeader(t *testing.T, ns string) *coordinationv1.Lease {
+	t.Helper()
+	lease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: controller.LeaderElectionID},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity: ptr.To("previous"), LeaseDurationSeconds: ptr.To[int32](1), LeaseTransitions: ptr.To[int32](4),
+			AcquireTime: &metav1.MicroTime{Time: time.Now().Add(-time.Hour)}, RenewTime: &metav1.MicroTime{Time: time.Now().Add(-time.Hour)},
+		},
 	}
-	eventually(t, "the lease released", func() bool {
-		var leases evpnv1alpha1.NetworkLeaseList
-		return c.List(ctx, &leases, client.InNamespace(nsObj)) == nil && len(leases.Items) == 0
-	})
+	must(t, central.Client.Create(context.Background(), lease))
+	return lease
+}
+
+// TestALeaderAfterTheLeaseWasDeleted (re-review I2): a leader wrote the
+// FabricSubjects; the operator deletes the leader-election Lease (its
+// leaseTransitions start at 0 again) and the FabricEpoch. The next leader
+// still writes: it restores the route and enforces a Fence.
+func TestALeaderAfterTheLeaseWasDeleted(t *testing.T) {
+	c := central.Client
+	ctx := context.Background()
+	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
+	lease := previousLeader(t, ns)
+	first := runController(t, ns, true)
+	must(t, c.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
+	e1 := grant(t, ns, "web", 1, runtimev1alpha1.GrantModeActive)
+	ctx1 := readyContext(t, e1)
+	bind(t, e1, "192.0.2.1", ctx1.MAC)
+	want := routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: ctx1.VNI, Node: "192.0.2.1", MAC: ctx1.MAC, IP: ctx1.IP, LocalPref: routes.PrefActive, Epoch: 1}})
+	waitRoutes(t, first.host, want)
+	first.stop()
+
+	must(t, c.Delete(ctx, lease))
+	if err := c.Delete(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: evpnv1alpha1.FabricEpochName}}); client.IgnoreNotFound(err) != nil {
+		t.Fatal(err)
+	}
+	second := runController(t, ns, true)
+	waitRoutes(t, second.host, want)
+	fenceHost(t, ns, "web", 1, "192.0.2.1", second.host)
+	if err := statusOf(second); err != nil {
+		t.Fatalf("the controller: %v", err)
+	}
 }
