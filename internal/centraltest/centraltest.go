@@ -4,10 +4,11 @@
 // Package centraltest runs central for tests: a kube-apiserver and etcd
 // (envtest, KUBEBUILDER_ASSETS) with the provider's CRDs, and core's
 // aggregated apiserver (ectobase-apiserver) behind them, serving every
-// *.ectobase.dev group. The aggregated apiserver is built from core's
-// module, or, when ECTOBASE_APISERVER_BINARY names one, that binary runs
-// (the NixOS VM test, which has no Go toolchain). apiserver-kit's envtest
-// does the same, but only builds.
+// *.ectobase.dev group. The aggregated apiserver is built in core's own
+// module directory (with core's go.mod and go.sum, so the build leaves
+// this module's go.sum alone), or, when ECTOBASE_APISERVER_BINARY names
+// one, that binary runs (the NixOS VM test, which has no Go toolchain).
+// apiserver-kit's envtest does the same, but only builds.
 package centraltest
 
 import (
@@ -15,10 +16,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/ironcore-dev/controller-utils/buildutils"
 	utilsenvtest "github.com/ironcore-dev/ironcore/utils/envtest"
 	utilapiserver "github.com/ironcore-dev/ironcore/utils/envtest/apiserver"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -105,12 +107,13 @@ func Start(out io.Writer) (*Central, error) {
 		CertDir:     ext.APIServiceInstallOptions.LocalServingCertDir,
 		Stdout:      out, Stderr: out,
 	}
-	if bin := os.Getenv(EnvAPIServerBinary); bin != "" {
-		opts.Command = []string{bin}
-	} else {
-		opts.MainPath = "github.com/ectobase/ectobase/cmd/ectobase-apiserver"
-		opts.BuildOptions = []buildutils.BuildOption{buildutils.ModModeMod}
+	command, removeBinary, err := apiServerCommand()
+	if err != nil {
+		return nil, fmt.Errorf("%w (stopping: %v)", err, stopEnv())
 	}
+	opts.Command = command
+	stopOnlyEnv := stopEnv
+	stopEnv = func() error { defer removeBinary(); return stopOnlyEnv() }
 	apiServer, err := utilapiserver.New(cfg, opts)
 	if err != nil {
 		return nil, fmt.Errorf("%w (stopping: %v)", err, stopEnv())
@@ -129,4 +132,32 @@ func Start(out io.Writer) (*Central, error) {
 		return nil, fmt.Errorf("%w (stopping: %v)", err, stop())
 	}
 	return &Central{Client: c, Config: cfg, stop: stop}, nil
+}
+
+// apiServerCommand returns the aggregated apiserver's command: the binary
+// EnvAPIServerBinary names, or core's ectobase-apiserver built in core's
+// own module directory (the replace target of github.com/ectobase/ectobase)
+// into a temporary directory, which remove deletes.
+func apiServerCommand() (command []string, remove func(), err error) {
+	if bin := os.Getenv(EnvAPIServerBinary); bin != "" {
+		return []string{bin}, func() {}, nil
+	}
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/ectobase/ectobase").Output()
+	if err != nil {
+		return nil, nil, fmt.Errorf("finding core's module directory: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "ectobase-apiserver-")
+	if err != nil {
+		return nil, nil, err
+	}
+	remove = func() { _ = os.RemoveAll(dir) }
+	bin := filepath.Join(dir, "ectobase-apiserver")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/ectobase-apiserver")
+	build.Dir = strings.TrimSpace(string(out))
+	build.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=readonly")
+	if out, err := build.CombinedOutput(); err != nil {
+		remove()
+		return nil, nil, fmt.Errorf("building core's ectobase-apiserver in %s: %w: %s", build.Dir, err, out)
+	}
+	return []string{bin}, remove, nil
 }
