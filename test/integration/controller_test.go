@@ -1,0 +1,212 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package integration runs ectobase-evpn-controller's Run against central
+// (core's aggregated apiserver and the evpn CRDs) and an in-process route
+// reflector, with core's networkpoollet inside it: a grant is prepared,
+// committed once bound, promoted at switch-over, and fenced, and the
+// fabric's routes follow.
+package integration
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"reflect"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
+
+	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
+)
+
+var central *centraltest.Central
+
+func TestMain(m *testing.M) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		fmt.Fprintln(os.Stderr, "KUBEBUILDER_ASSETS is not set: run the tests with make test")
+		os.Exit(1)
+	}
+	var err error
+	if central, err = centraltest.Start(os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, "starting central:", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	if err := central.Stop(); err != nil {
+		fmt.Fprintln(os.Stderr, "stopping central:", err)
+	}
+	os.Exit(code)
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(60 * time.Second); !cond(); time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// grant creates, as the instance controller and the scheduler would, the
+// placed NetworkAttachment <machine>.e<epoch>.eth0 of Machine m-<machine>
+// on the Network blue.
+func grant(t *testing.T, ns, machine string, epoch int64, mode runtimev1alpha1.GrantMode) *runtimev1alpha1.NetworkAttachment {
+	t.Helper()
+	na := &runtimev1alpha1.NetworkAttachment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d.eth0", machine, epoch), Labels: map[string]string{
+			runtimev1alpha1.LabelProvider: "evpn", runtimev1alpha1.LabelMachine: machine,
+			runtimev1alpha1.LabelMachineUID: "m-" + machine, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
+		}},
+		Spec: runtimev1alpha1.NetworkAttachmentSpec{
+			ClassName: "evpn", InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), Interface: "eth0", Epoch: epoch, Mode: mode,
+			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
+			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
+		},
+	}
+	must(t, central.Client.Create(context.Background(), na))
+	return na
+}
+
+// readyContext waits until na is Ready and returns its context.
+func readyContext(t *testing.T, na *runtimev1alpha1.NetworkAttachment) evpncontext.Context {
+	t.Helper()
+	eventually(t, na.Name+" Ready", func() bool {
+		return central.Client.Get(context.Background(), client.ObjectKeyFromObject(na), na) == nil && na.Status.Phase == runtimev1alpha1.GrantPhaseReady
+	})
+	c, err := evpncontext.Decode(na.Status.Context)
+	must(t, err)
+	return c
+}
+
+// bind reports na's binding as the broker reflects it.
+func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, node, mac string) {
+	t.Helper()
+	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).
+		WithStatus(runtimeac.NetworkAttachmentStatus().WithBinding(runtimeac.NetworkBinding().WithNode(node).WithMac(mac).WithEpoch(na.Spec.Epoch)))
+	must(t, central.Client.Status().Apply(context.Background(), obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership))
+}
+
+func waitRoutes(t *testing.T, sp *speaker.Speaker, want []routes.Route) {
+	t.Helper()
+	want = routes.Sorted(want)
+	var got []routes.Route
+	eventually(t, fmt.Sprintf("the fabric's routes %+v (last %+v)", want, got), func() bool {
+		got, _ = sp.Routes(context.Background())
+		return reflect.DeepEqual(got, want)
+	})
+}
+
+// TestControllerDrivesTheFabric: a Network gets its VNI; a grant on it is
+// prepared with a lease, committed once bound (its route reaches the
+// fabric), a migration target is committed at the target preference and
+// promoted at switch-over, and a Fence of the old epoch with the lost
+// host's address leaves no route of that host.
+func TestControllerDrivesTheFabric(t *testing.T) {
+	c := central.Client
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	local := bgptest.Loopback(t)
+	_, rrAddr := bgptest.RR(t, local)
+	nsObj := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
+	done := make(chan error, 1)
+	go func() {
+		done <- controller.Run(ctx, controller.Options{
+			Config: central.Config, VNIs: controller.VNIRange{First: 1000, Last: 1099},
+			Namespace: nsObj, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
+			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3},
+			ResyncInterval: time.Second, DisableLeaderElection: true,
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("the controller: %v", err)
+		}
+	})
+	recvAddr := bgptest.Loopback(t)
+	host, err := speaker.Start(ctx, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
+	must(t, err)
+	t.Cleanup(host.Close)
+
+	must(t, c.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: nsObj, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
+	eventually(t, "blue Ready", func() bool {
+		n := &evpnv1alpha1.Network{}
+		return c.Get(ctx, client.ObjectKey{Namespace: nsObj, Name: "blue"}, n) == nil && meta.IsStatusConditionTrue(n.Status.Conditions, evpnv1alpha1.ConditionReady)
+	})
+
+	e1 := grant(t, nsObj, "web", 1, runtimev1alpha1.GrantModeActive)
+	ctx1 := readyContext(t, e1)
+	if ctx1.IP != "10.10.0.2" || ctx1.VNI < 1000 || ctx1.MTU != 1450 {
+		t.Fatalf("context %+v", ctx1)
+	}
+	bind(t, e1, "192.0.2.1", ctx1.MAC)
+	macip := func(node string, epoch, pref uint32) routes.Route {
+		return routes.Route{Kind: routes.MACIP, VNI: ctx1.VNI, Node: node, MAC: ctx1.MAC, IP: ctx1.IP, LocalPref: pref, Epoch: epoch}
+	}
+	waitRoutes(t, host, routes.Fabric([]routes.Route{macip("192.0.2.1", 1, routes.PrefActive)}))
+
+	// A live migration to 192.0.2.2: the target has the same lease.
+	e2 := grant(t, nsObj, "web", 2, runtimev1alpha1.GrantModeMigrationTarget)
+	if ctx2 := readyContext(t, e2); ctx2 != ctx1 {
+		t.Fatalf("the target's context %+v, want the source's %+v", ctx2, ctx1)
+	}
+	bind(t, e2, "192.0.2.2", ctx1.MAC)
+	waitRoutes(t, host, routes.Fabric([]routes.Route{macip("192.0.2.1", 1, routes.PrefActive), macip("192.0.2.2", 2, routes.PrefTarget)}))
+	// The switch-over: the lifecycle controller turns the target Active.
+	eventually(t, "the switch-over", func() bool {
+		must(t, c.Get(ctx, client.ObjectKeyFromObject(e2), e2))
+		e2.Spec.Mode = runtimev1alpha1.GrantModeActive
+		return c.Update(ctx, e2) == nil
+	})
+	waitRoutes(t, host, routes.Fabric([]routes.Route{macip("192.0.2.2", 2, routes.PrefActive)}))
+
+	// The host at 192.0.2.2 is lost: the Fence of epoch 2, with its address.
+	f := &runtimev1alpha1.Fence{
+		ObjectMeta: metav1.ObjectMeta{Namespace: nsObj, Name: "web.e2", Labels: map[string]string{
+			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelEpoch: "2"}},
+		Spec: runtimev1alpha1.FenceSpec{
+			MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: 2, Reason: runtimev1alpha1.FenceReasonHostLost,
+			Network: &runtimev1alpha1.FenceNetwork{MachineUID: "m-web", UpToEpoch: 2, Interfaces: []string{"eth0"},
+				Classes: []runtimev1alpha1.FenceNetworkClass{{Class: "evpn", Interfaces: []string{"eth0"}}}},
+			Enforcers: []string{"evpn"}, HostAddresses: []string{"192.0.2.2"},
+		},
+	}
+	must(t, c.Create(ctx, f))
+	eventually(t, "the Fence Enforced by evpn", func() bool {
+		if c.Get(ctx, client.ObjectKeyFromObject(f), f) != nil {
+			return false
+		}
+		e := runtimev1alpha1.EnforcerStatus(f, "evpn")
+		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
+	})
+	waitRoutes(t, host, nil)
+
+	// The grants go: withdrawn, and the lease with the last.
+	for _, na := range []*runtimev1alpha1.NetworkAttachment{e1, e2} {
+		must(t, c.Delete(ctx, na))
+	}
+	eventually(t, "the lease released", func() bool {
+		var leases evpnv1alpha1.NetworkLeaseList
+		return c.List(ctx, &leases, client.InNamespace(nsObj)) == nil && len(leases.Items) == 0
+	})
+}
