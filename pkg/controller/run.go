@@ -22,6 +22,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -241,19 +242,21 @@ func (l *leader) NeedLeaderElection() bool { return true }
 
 // token is the leader's fencing token: the Lease's leaseTransitions, which
 // the election raised when this process took it over. It fails when the
-// Lease is not this process's (any more).
+// Lease is not this process's (any more). It reads the Lease itself:
+// the lock is the elector's, and its Get, which caches the Lease it read,
+// is not safe to call beside the elector's.
 func (l *leader) token(ctx context.Context) (int64, error) {
 	if l.lock == nil {
 		return 0, nil
 	}
-	rec, _, err := l.lock.Get(ctx)
-	if err != nil {
+	lease := &coordinationv1.Lease{}
+	if err := l.direct.Get(ctx, client.ObjectKey{Namespace: l.o.Namespace, Name: LeaderElectionID}, lease); err != nil {
 		return 0, fmt.Errorf("controller: reading the leader-election Lease: %w", err)
 	}
-	if rec.HolderIdentity != l.lock.Identity() {
-		return 0, fmt.Errorf("controller: the leader-election Lease is %q's, not this process's", rec.HolderIdentity)
+	if holder := ptr.Deref(lease.Spec.HolderIdentity, ""); holder != l.lock.Identity() {
+		return 0, fmt.Errorf("controller: the leader-election Lease is %q's, not this process's", holder)
 	}
-	return int64(rec.LeaderTransitions), nil
+	return int64(ptr.Deref(lease.Spec.LeaseTransitions, 0)), nil
 }
 
 func (l *leader) Start(ctx context.Context) error {
