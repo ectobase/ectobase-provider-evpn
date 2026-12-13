@@ -146,18 +146,9 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 	if err := sp.Connect(ctx); err != nil {
 		return err
 	}
-	// The NetworkNode is served only once the agent watches the fabric:
-	// Agent.Run registers itself with the Node (OnChange) before its Watch,
-	// and an Attach calls it.
-	fabric := &watched{Receiver: sp, ready: make(chan struct{})}
-	agent := &node.Agent{Node: n, Fabric: fabric, Dataplane: dp, VTEP: c.node.VTEP, Log: log}
+	agent := &node.Agent{Node: n, Fabric: sp, Dataplane: dp, VTEP: c.node.VTEP, Log: log}
 	errc := make(chan error, 2)
 	go func() { errc <- agent.Run(ctx) }()
-	select {
-	case <-fabric.ready:
-	case err := <-errc:
-		return err
-	}
 	if err := os.MkdirAll(filepath.Dir(strings.TrimPrefix(c.endpoint, "unix://")), 0o755); err != nil {
 		return err
 	}
@@ -192,15 +183,4 @@ func gracefulStop(srv *grpc.Server, grace time.Duration) {
 		srv.Stop()
 		<-done
 	}
-}
-
-// watched is the agent's fabric; ready is closed once the agent watches it.
-type watched struct {
-	node.Receiver
-	ready chan struct{}
-}
-
-func (w *watched) Watch(ctx context.Context, fn func()) error {
-	defer close(w.ready)
-	return w.Receiver.Watch(ctx, fn)
 }
