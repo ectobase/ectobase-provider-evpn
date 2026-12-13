@@ -45,6 +45,14 @@ const (
 	DefaultNamespace       = "ectobase-evpn-system"
 	DefaultFabricMTU       = 1500
 	DefaultRuntimeEndpoint = "unix:///run/ectobase/evpn-runtime.sock"
+	// The backend speaker's timers (seconds). A lost leader's routes stay at
+	// the reflectors for at most the hold time (when its host dies; a
+	// process exit or a lost lease closes the sessions at once) and then the
+	// graceful-restart time: about the leader-election lease duration (15 s)
+	// and a new leader's start.
+	DefaultGracefulRestartTime = 30
+	DefaultHoldTime            = 9
+	DefaultKeepalive           = 3
 )
 
 // Options configure the controller.
@@ -65,8 +73,8 @@ type Options struct {
 	// Default DefaultNamespace.
 	Namespace string
 	// Speaker configures the backend's speaker; Restarting and OriginateOnly
-	// are set.
-	// RouterID and RRs are required.
+	// are set, and zero timers get the defaults above. RouterID, LocalAddress
+	// and RRs are required.
 	Speaker speaker.Config
 	// RuntimeEndpoint is where the backend is served, for the
 	// networkpoollet. Default DefaultRuntimeEndpoint.
@@ -81,8 +89,8 @@ type Options struct {
 }
 
 func (o *Options) complete() error {
-	if o.Config == nil || o.Speaker.RouterID == "" || len(o.Speaker.RRs) == 0 || o.VNIs.First == 0 {
-		return errors.New("controller: Config, Speaker.RouterID, Speaker.RRs and VNIs are required")
+	if o.Config == nil || o.Speaker.RouterID == "" || o.Speaker.LocalAddress == "" || len(o.Speaker.RRs) == 0 || o.VNIs.First == 0 {
+		return errors.New("controller: Config, Speaker.RouterID, Speaker.LocalAddress (the reflectors' --originator), Speaker.RRs and VNIs are required")
 	}
 	if o.VNIs.First < 1 || o.VNIs.Last < o.VNIs.First || o.VNIs.Last > 65535 {
 		return fmt.Errorf("controller: VNI range %d-%d is not within 1-65535", o.VNIs.First, o.VNIs.Last)
@@ -115,6 +123,15 @@ func (o *Options) complete() error {
 		o.Log = slog.New(slog.DiscardHandler)
 	}
 	o.Speaker.Restarting, o.Speaker.OriginateOnly = true, true
+	if o.Speaker.GracefulRestartTime == 0 {
+		o.Speaker.GracefulRestartTime = DefaultGracefulRestartTime
+	}
+	if o.Speaker.HoldTime == 0 {
+		o.Speaker.HoldTime = DefaultHoldTime
+	}
+	if o.Speaker.KeepaliveInterval == 0 {
+		o.Speaker.KeepaliveInterval = DefaultKeepalive
+	}
 	if o.Speaker.Log == nil {
 		o.Speaker.Log = o.Log.With("component", "speaker")
 	}

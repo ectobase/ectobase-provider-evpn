@@ -30,3 +30,46 @@ func TestOptionsSpeaker(t *testing.T) {
 		t.Fatalf("speaker %+v: want Restarting and OriginateOnly", o.Speaker)
 	}
 }
+
+// TestOptionsSpeakerTimers: the backend's speaker has short timers by
+// default, so a lost leader's routes go soon (hold 9 s, then the
+// graceful-restart time, 30 s: about a lease duration and a start); set
+// ones stay.
+func TestOptionsSpeakerTimers(t *testing.T) {
+	o := validOptions()
+	if err := o.complete(); err != nil {
+		t.Fatal(err)
+	}
+	if o.Speaker.GracefulRestartTime != DefaultGracefulRestartTime || o.Speaker.HoldTime != DefaultHoldTime || o.Speaker.KeepaliveInterval != DefaultKeepalive {
+		t.Fatalf("speaker timers %+v", o.Speaker)
+	}
+	if DefaultGracefulRestartTime != 30 || DefaultHoldTime != 9 || DefaultKeepalive != 3 {
+		t.Fatalf("defaults %d, %d, %d; want 30, 9, 3", DefaultGracefulRestartTime, DefaultHoldTime, DefaultKeepalive)
+	}
+	o = validOptions()
+	o.Speaker.GracefulRestartTime, o.Speaker.HoldTime, o.Speaker.KeepaliveInterval = 60, 30, 10
+	if err := o.complete(); err != nil {
+		t.Fatal(err)
+	}
+	if o.Speaker.GracefulRestartTime != 60 || o.Speaker.HoldTime != 30 || o.Speaker.KeepaliveInterval != 10 {
+		t.Fatalf("set timers changed: %+v", o.Speaker)
+	}
+}
+
+// TestOptionsRequire: the speaker's local address is required: it is the
+// reflectors' --originator.
+func TestOptionsRequire(t *testing.T) {
+	for name, edit := range map[string]func(*Options){
+		"no config":        func(o *Options) { o.Config = nil },
+		"no router id":     func(o *Options) { o.Speaker.RouterID = "" },
+		"no reflector":     func(o *Options) { o.Speaker.RRs = nil },
+		"no local address": func(o *Options) { o.Speaker.LocalAddress = "" },
+		"no VNIs":          func(o *Options) { o.VNIs = VNIRange{} },
+	} {
+		o := validOptions()
+		edit(&o)
+		if err := o.complete(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
