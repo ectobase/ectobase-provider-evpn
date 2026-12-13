@@ -308,3 +308,52 @@ func TestARetriedVerbChecksTheSpeaker(t *testing.T) {
 	must(t, commit(b, "a3", 3, active, nodeB))
 	expectRoutes(t, rec, r3)
 }
+
+// TestAnAmbiguousPutIsReadBack: a store write that took effect although
+// the backend got an error (a timeout after the commit) is read back: the
+// Fence it stored withdraws the route at once, and later verbs are not
+// refused as conflicts with the backend's own write.
+func TestAnAmbiguousPutIsReadBack(t *testing.T) {
+	b, st, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	st.Lose = errors.New("timeout")
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("Fence whose write was lost: %v, want Unavailable", err)
+	}
+	st.Lose = nil
+	expectRoutes(t, rec)
+	_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	must(t, err)
+	must(t, commit(b, "a3", 3, active, nodeB))
+	expectRoutes(t, rec, route(nodeB, 3, routes.PrefActive))
+
+	// A first Commit (a create) whose write was lost.
+	st.Lose = errors.New("timeout")
+	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
+	otherReq := &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: mac}
+	if _, err := b.Commit(context.Background(), otherReq); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Commit whose write was lost: %v, want Unavailable", err)
+	}
+	st.Lose = nil
+	_, err = b.Commit(context.Background(), otherReq)
+	must(t, err)
+}
+
+// TestAnotherWriterIsReadAndTheVerbReapplied: a write by someone else (the
+// previous leader's last one) makes the backend's copy stale; its next
+// write of the subject conflicts, and the verb is applied once more, to
+// the subject read again.
+func TestAnotherWriterIsReadAndTheVerbReapplied(t *testing.T) {
+	b, st, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	other, err := New(context.Background(), Config{Store: st, Originator: &recorder{}})
+	must(t, err)
+	must(t, commit(other, "a2", 2, target, nodeB))
+	_, err = b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a1", Subject: subj, Epoch: 1})
+	must(t, err)
+	expectRoutes(t, rec, route(nodeB, 2, routes.PrefTarget))
+	_, err = b.Promote(context.Background(), &networkruntimev1alpha1.PromoteRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
+	must(t, err)
+	expectRoutes(t, rec, route(nodeB, 2, routes.PrefActive))
+}

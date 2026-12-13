@@ -66,10 +66,13 @@ type Backend struct {
 	identity identity.Server
 	cfg      Config
 
-	// mu serializes every call: it guards subjects, the store and the
-	// originator.
+	// mu serializes every call: it guards subjects, stale, the store and
+	// the originator.
 	mu       sync.Mutex
 	subjects map[string]*Subject
+	// stale are the keys of subjects to read again before their next use: a
+	// write of theirs failed.
+	stale map[string]bool
 }
 
 // New loads every subject from the store and originates their routes, so a
@@ -89,6 +92,7 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 	b := &Backend{
 		cfg:      cfg,
 		subjects: map[string]*Subject{},
+		stale:    map[string]bool{},
 		identity: identity.Server{Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName}},
 	}
 	all, err := cfg.Store.List(ctx)
@@ -111,7 +115,8 @@ func (b *Backend) Register(s *grpc.Server) {
 }
 
 // Run syncs the routes every ResyncInterval until ctx is done, so a sync
-// that failed after a state change is retried.
+// that failed after a state change is retried, and reads stale subjects
+// again.
 func (b *Backend) Run(ctx context.Context) {
 	t := time.NewTicker(b.cfg.ResyncInterval)
 	defer t.Stop()
@@ -121,6 +126,11 @@ func (b *Backend) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			b.mu.Lock()
+			for key := range b.stale {
+				if err := b.refresh(ctx, key); err != nil {
+					b.cfg.Log.Error("reading a subject again", "subject", key, "error", err)
+				}
+			}
 			if err := b.sync(ctx); err != nil {
 				b.cfg.Log.Error("syncing the fabric's routes", "error", err)
 			}
@@ -162,37 +172,79 @@ func subjectKey(s *corev1alpha1.NetworkSubject) (machineID, iface string, err er
 // or not, the speaker must then hold the subject's routes (enforce), so a
 // retried verb whose routes did not go out the first time is not OK. fn's
 // error is returned as is, and changes nothing.
+//
+// The backend's copy of a subject can be stale: a write whose outcome it
+// never learnt (a timeout after the commit), or someone else's (another
+// leader's). A failed write reads the subject again (refresh); a conflict
+// applies fn once more, to the subject as stored.
 func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*subject.Tracker, *Subject) error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	cur, known := b.subjects[machineID+"/"+iface]
-	if !known {
-		cur = &Subject{MachineID: machineID, Interface: iface}
-	}
-	next := cur.clone()
-	t, err := next.tracker()
-	if err != nil {
-		return status.Errorf(codes.Internal, "subject %s: %v", next.Key(), err)
-	}
-	if err := fn(t, next); err != nil {
-		return err
-	}
-	next.setTracker(t)
-	if !same(cur, next) && (known || !next.empty()) {
-		if err := b.store(ctx, next); err != nil {
-			return err
+	key := machineID + "/" + iface
+	if b.stale[key] {
+		if err := b.refresh(ctx, key); err != nil {
+			return status.Errorf(codes.Unavailable, "reading subject %s: %v", key, err)
 		}
 	}
-	return b.enforce(ctx, routeKeys(cur, next))
+	for attempt := 0; ; attempt++ {
+		cur, known := b.subjects[key]
+		if !known {
+			cur = &Subject{MachineID: machineID, Interface: iface}
+		}
+		next := cur.clone()
+		t, err := next.tracker()
+		if err != nil {
+			return status.Errorf(codes.Internal, "subject %s: %v", key, err)
+		}
+		if err := fn(t, next); err != nil {
+			return err
+		}
+		next.setTracker(t)
+		if !same(cur, next) && (known || !next.empty()) {
+			if err := b.store(ctx, next); err != nil {
+				if attempt == 0 && errors.Is(err, ErrConflict) && b.refresh(ctx, key) == nil {
+					continue
+				}
+				_ = b.refresh(ctx, key)
+				return status.Errorf(codes.Unavailable, "storing subject %s: %v", key, err)
+			}
+		}
+		return b.enforce(ctx, routeKeys(cur, next))
+	}
 }
 
-// store stores s and keeps it. Called with mu held.
+// store stores s and keeps it. A failed write may have taken effect, or
+// lost to someone else's: the subject is stale until read again (refresh).
+// Called with mu held.
 func (b *Backend) store(ctx context.Context, s *Subject) error {
 	stored, err := b.cfg.Store.Put(ctx, s)
 	if err != nil {
-		return status.Errorf(codes.Unavailable, "storing subject %s: %v", s.Key(), err)
+		b.stale[s.Key()] = true
+		return err
 	}
 	b.subjects[s.Key()] = stored
+	return nil
+}
+
+// refresh reads the subject key again, keeps it as stored, and syncs the
+// routes (a Fence whose write took effect withdraws at once). When it
+// cannot read it, the subject stays stale: the next verb on it, and Run,
+// try again. Called with mu held.
+func (b *Backend) refresh(ctx context.Context, key string) error {
+	s, err := b.cfg.Store.Get(ctx, key)
+	if err != nil {
+		b.stale[key] = true
+		return err
+	}
+	if s == nil {
+		delete(b.subjects, key)
+	} else {
+		b.subjects[key] = s
+	}
+	delete(b.stale, key)
+	if err := b.sync(ctx); err != nil {
+		b.cfg.Log.Error("syncing the fabric's routes", "error", err)
+	}
 	return nil
 }
 
@@ -403,7 +455,8 @@ func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 			continue
 		}
 		if err := b.store(ctx, next); err != nil {
-			return err
+			_ = b.refresh(ctx, next.Key())
+			return status.Errorf(codes.Unavailable, "storing subject %s: %v", next.Key(), err)
 		}
 		b.cfg.Log.Info("fenced a node by address: its attachments are suppressed", "subject", next.Key())
 	}

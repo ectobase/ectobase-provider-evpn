@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -108,12 +109,19 @@ func (s *Subject) routes() []routes.Route {
 	return routes.ForSubject(*s.Tracker, atts)
 }
 
+// ErrConflict is a Put of a subject that someone else stored meanwhile
+// (its version is not the one it was read at), or created.
+var ErrConflict = errors.New("stored by someone else")
+
 // Store keeps the backend's subjects durably.
 type Store interface {
+	// Get returns the stored subject of key (machine_id/interface), nil if
+	// there is none.
+	Get(ctx context.Context, key string) (*Subject, error)
 	// List returns every stored subject.
 	List(ctx context.Context) ([]*Subject, error)
 	// Put stores s, created or updated, and returns it as stored. An update
-	// is conditional on the version s was read at.
+	// is conditional on the version s was read at: ErrConflict if not.
 	Put(ctx context.Context, s *Subject) (*Subject, error)
 }
 
@@ -122,12 +130,25 @@ type MemoryStore struct {
 	mu       sync.Mutex
 	subjects map[string]*Subject
 	n        int
-	// Fail, when set, is returned by every Put.
+	// Fail, when set, is returned by every Put, which stores nothing.
 	Fail error
+	// Lose, when set, is returned by every Put after it stored the subject:
+	// a write whose outcome the writer never learnt (a timeout after the
+	// commit).
+	Lose error
 }
 
 // NewMemoryStore returns an empty MemoryStore.
 func NewMemoryStore() *MemoryStore { return &MemoryStore{subjects: map[string]*Subject{}} }
+
+func (m *MemoryStore) Get(_ context.Context, key string) (*Subject, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.subjects[key]; ok {
+		return s.clone(), nil
+	}
+	return nil, nil
+}
 
 func (m *MemoryStore) List(context.Context) ([]*Subject, error) {
 	m.mu.Lock()
@@ -146,12 +167,15 @@ func (m *MemoryStore) Put(_ context.Context, s *Subject) (*Subject, error) {
 		return nil, m.Fail
 	}
 	if old, ok := m.subjects[s.Key()]; ok && old.version != s.version || !ok && s.version != "" {
-		return nil, fmt.Errorf("subject %s: stored at another version", s.Key())
+		return nil, fmt.Errorf("subject %s: %w", s.Key(), ErrConflict)
 	}
 	m.n++
 	out := s.clone()
 	out.version = strconv.Itoa(m.n)
 	m.subjects[s.Key()] = out
+	if m.Lose != nil {
+		return nil, m.Lose
+	}
 	return out.clone(), nil
 }
 
@@ -166,6 +190,18 @@ type CRDStore struct {
 func ObjectName(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return "fs-" + hex.EncodeToString(sum[:16])
+}
+
+func (c *CRDStore) Get(ctx context.Context, key string) (*Subject, error) {
+	obj := &evpnv1alpha1.FabricSubject{}
+	err := c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: ObjectName(key)}, obj)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return fromObject(obj)
 }
 
 func (c *CRDStore) List(ctx context.Context) ([]*Subject, error) {
@@ -197,7 +233,7 @@ func (c *CRDStore) Put(ctx context.Context, s *Subject) (*Subject, error) {
 	}
 	if err != nil {
 		if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
-			return nil, fmt.Errorf("subject %s was stored by someone else (two backends?): %w", s.Key(), err)
+			return nil, fmt.Errorf("subject %s: %w (two backends?): %w", s.Key(), ErrConflict, err)
 		}
 		return nil, err
 	}
