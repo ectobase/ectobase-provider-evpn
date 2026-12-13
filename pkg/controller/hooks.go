@@ -99,7 +99,10 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	lease := &evpnv1alpha1.NetworkLease{}
 	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease)
 	if apierrors.IsNotFound(err) {
-		lease, err = h.allocate(ctx, n, cidr, machineID, iface, string(g.UID))
+		var created bool
+		if lease, created, err = h.allocate(ctx, n, cidr, machineID, iface, string(g.UID)); err == nil && created {
+			err = h.unlessGone(ctx, n, lease)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -125,10 +128,10 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 // (a Prepare that failed before its lease) is its address. When another
 // replica created the subject's lease meanwhile, that lease is returned
 // and the subject's claims that it does not use are dropped.
-func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr netip.Prefix, machineID, iface, grant string) (*evpnv1alpha1.NetworkLease, error) {
+func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr netip.Prefix, machineID, iface, grant string) (lease *evpnv1alpha1.NetworkLease, created bool, err error) {
 	var list evpnv1alpha1.NetworkAddressClaimList
 	if err := h.Reader.List(ctx, &list, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var taken []ipam.Lease
 	var mac, ip string
@@ -139,7 +142,7 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 		case !c.Holds(machineID, iface):
 			a, err := netip.ParseAddr(c.Spec.Address)
 			if err != nil {
-				return nil, fmt.Errorf("claim %s: %w", c.Name, err)
+				return nil, false, fmt.Errorf("claim %s: %w", c.Name, err)
 			}
 			taken = append(taken, ipam.Lease{IP: a})
 		case c.Spec.Kind == evpnv1alpha1.AddressMAC && mac == "":
@@ -151,11 +154,11 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 	for mac == "" || ip == "" {
 		got, err := ipam.Allocate(cidr, machineID+"/"+iface, taken)
 		if err != nil {
-			return nil, fmt.Errorf("network %s: %w", n.Name, err)
+			return nil, false, fmt.Errorf("network %s: %w", n.Name, err)
 		}
 		if mac == "" {
 			if ok, err := h.claim(ctx, n, evpnv1alpha1.AddressMAC, got.MAC, machineID, iface); err != nil {
-				return nil, err
+				return nil, false, err
 			} else if ok {
 				mac = got.MAC
 			} else {
@@ -164,7 +167,7 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 		}
 		if ip == "" {
 			if ok, err := h.claim(ctx, n, evpnv1alpha1.AddressIP, got.IP.String(), machineID, iface); err != nil {
-				return nil, err
+				return nil, false, err
 			} else if ok {
 				ip = got.IP.String()
 			} else {
@@ -172,7 +175,7 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 			}
 		}
 	}
-	lease := &evpnv1alpha1.NetworkLease{
+	lease = &evpnv1alpha1.NetworkLease{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: n.Namespace, Name: LeaseName(machineID, iface),
 			Labels:          map[string]string{evpnv1alpha1.LabelNetwork: n.Name},
@@ -180,16 +183,44 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 		},
 		Spec: evpnv1alpha1.NetworkLeaseSpec{Network: n.Name, MachineID: machineID, Interface: iface, MAC: mac, IP: ip, Grants: []string{grant}},
 	}
+	created = true
 	if err := h.Client.Create(ctx, lease); apierrors.IsAlreadyExists(err) {
 		// Another replica leased the subject meanwhile: its lease wins.
+		created = false
 		if err := h.Reader.Get(ctx, client.ObjectKeyFromObject(lease), lease); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	} else if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Claims the lease does not use: another replica's for this subject.
-	return lease, h.dropClaims(ctx, n.Namespace, machineID, iface, lease)
+	return lease, created, h.dropClaims(ctx, n.Namespace, machineID, iface, lease)
+}
+
+// unlessGone checks, after Prepare created the lease, that its Network is
+// still the one Prepare read: not deleted, not being deleted, not deleted
+// and created again (another UID). The Network's finalizer lets it go
+// once it sees no lease; a lease created after that check would outlive
+// the Network and keep its VNI in a grant's context, which another Network
+// may get. Reading the Network after the lease closes that: either the
+// finalizer saw the lease, or Prepare sees the deletion. Then the lease
+// and the subject's claims go, and the grant is held (ErrInvalid).
+func (h *Hooks) unlessGone(ctx context.Context, n *evpnv1alpha1.Network, lease *evpnv1alpha1.NetworkLease) error {
+	now := &evpnv1alpha1.Network{}
+	err := h.Reader.Get(ctx, client.ObjectKeyFromObject(n), now)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil && now.UID == n.UID && now.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if err := h.Client.Delete(ctx, lease, client.Preconditions{UID: &lease.UID}); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	if err := h.dropClaims(ctx, n.Namespace, lease.Spec.MachineID, lease.Spec.Interface, nil); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: network %s was deleted while the interface was leased on it", poollet.ErrInvalid, n.Name)
 }
 
 // claim creates the claim of an address for the subject, and reports

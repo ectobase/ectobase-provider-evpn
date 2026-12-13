@@ -1,0 +1,105 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/ectobase/ectobase/pkg/poollet"
+
+	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
+)
+
+// beforeLease returns a client that runs fn before it creates a
+// NetworkLease: the moment a Prepare's checks are done and its lease not
+// yet written.
+func beforeLease(t *testing.T, fn func()) client.Client {
+	t.Helper()
+	_, cfg := kubetest.Start(t)
+	direct, err := client.NewWithWatch(cfg, client.Options{Scheme: kubetest.Scheme()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return interceptor.NewClient(direct, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*evpnv1alpha1.NetworkLease); ok {
+				fn()
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+}
+
+// deleteNetwork deletes the Network and waits until it is gone: the
+// finalizer found no lease.
+func deleteNetwork(t *testing.T, c client.Client, n *evpnv1alpha1.Network) {
+	t.Helper()
+	if err := c.Delete(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		err := c.Get(context.Background(), client.ObjectKeyFromObject(n), &evpnv1alpha1.Network{})
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("network %s never went: %v", n.Name, err)
+		}
+	}
+}
+
+// expectNothingLeased checks that the subject has neither a lease nor
+// claims.
+func expectNothingLeased(t *testing.T, c client.Client, ns, machineID, iface string) {
+	t.Helper()
+	err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName(machineID, iface)}, &evpnv1alpha1.NetworkLease{})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("the subject's lease: %v, want none", err)
+	}
+	if claims := claimsOf(t, c, ns, machineID, iface); len(claims) != 0 {
+		t.Fatalf("the subject's claims: %+v, want none", claims)
+	}
+}
+
+// TestPrepareRacingANetworkDeletion: the Network is deleted (its finalizer
+// saw no lease) between Prepare's checks and its lease. Prepare notices,
+// drops the lease and the claims, and holds the grant: its VNI may go to
+// another Network.
+func TestPrepareRacingANetworkDeletion(t *testing.T) {
+	_, c, ns := hooksFor(t)
+	n := newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	waitNetwork(t, c, ns, "blue", "Ready", ready)
+	h := &Hooks{Client: beforeLease(t, func() { deleteNetwork(t, c, n) }), Reader: c, Fabric: "default"}
+	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
+		t.Fatalf("Prepare racing the Network's deletion: %v, want ErrInvalid", err)
+	}
+	expectNothingLeased(t, c, ns, "m1", "eth0")
+}
+
+// TestPrepareRacingANetworkRecreation: the Network is deleted and created
+// again under its name between Prepare's checks and its lease: another
+// Network (another UID, maybe another VNI). Prepare notices, and holds
+// the grant.
+func TestPrepareRacingANetworkRecreation(t *testing.T) {
+	_, c, ns := hooksFor(t)
+	n := newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	waitNetwork(t, c, ns, "blue", "Ready", ready)
+	h := &Hooks{Client: beforeLease(t, func() {
+		deleteNetwork(t, c, n)
+		newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+		waitNetwork(t, c, ns, "blue", "Ready", ready)
+	}), Reader: c, Fabric: "default"}
+	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
+		t.Fatalf("Prepare racing the Network's recreation: %v, want ErrInvalid", err)
+	}
+	expectNothingLeased(t, c, ns, "m1", "eth0")
+}
