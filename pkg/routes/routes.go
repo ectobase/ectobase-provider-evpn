@@ -6,9 +6,10 @@
 // the parse of a received path, which the agent programs.
 //
 // A route's distinguisher is <node>:<vni> (type 1: the VTEP's IPv4 address
-// and the VNI as its 16-bit number), its route target <asn>:<vni>, its
-// next hop the node. A type-2 route carries the attachment's epoch as the
-// sequence number of a MAC Mobility extended community (RFC 7432 §15) and
+// and the VNI as its 16-bit number), its route target <asn>:<vni>
+// (RouteTarget: two-octet AS specific up to AS 65535, four-octet above),
+// its next hop the node. A type-2 route carries the attachment's epoch as
+// the sequence number of a MAC Mobility extended community (RFC 7432 §15) and
 // its preference as LOCAL_PREF: PrefActive, or PrefTarget for a migration
 // target that is not promoted yet.
 package routes
@@ -16,6 +17,7 @@ package routes
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 
@@ -99,13 +101,16 @@ func (r Route) Path(asn uint32) (*apiutil.Path, error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
+	if asn == 0 {
+		return nil, fmt.Errorf("route %s: AS 0", r.Key())
+	}
 	node := netip.MustParseAddr(r.Node)
 	rd, err := bgp.NewRouteDistinguisherIPAddressAS(node, uint16(r.VNI))
 	if err != nil {
 		return nil, err
 	}
 	comms := []bgp.ExtendedCommunityInterface{
-		bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, uint16(asn), r.VNI, true),
+		RouteTarget(asn, r.VNI),
 		bgp.NewEncapExtended(bgp.TUNNEL_TYPE_VXLAN),
 	}
 	var nlri *bgp.EVPNNLRI
@@ -167,8 +172,12 @@ func Parse(p *apiutil.Path, asn uint32) (Route, bool) {
 			for _, c := range a.Value {
 				switch c := c.(type) {
 				case *bgp.TwoOctetAsSpecificExtended:
-					if c.SubType == bgp.EC_SUBTYPE_ROUTE_TARGET && uint32(c.AS) == asn {
+					if asn <= math.MaxUint16 && c.SubType == bgp.EC_SUBTYPE_ROUTE_TARGET && uint32(c.AS) == asn {
 						r.VNI, rt = c.LocalAdmin, true
+					}
+				case *bgp.FourOctetAsSpecificExtended:
+					if asn > math.MaxUint16 && c.SubType == bgp.EC_SUBTYPE_ROUTE_TARGET && c.AS == asn {
+						r.VNI, rt = uint32(c.LocalAdmin), true
 					}
 				case *bgp.MacMobilityExtended:
 					r.Epoch = c.Sequence
@@ -217,4 +226,14 @@ func Sorted(rs []Route) []Route {
 		return cmp.Compare(a.Key(), b.Key())
 	})
 	return out
+}
+
+// RouteTarget is the fabric's route target of a VNI, <asn>:<vni>: two-octet
+// AS specific for an AS up to 65535, four-octet AS specific above (its
+// 16-bit local administrator holds any VNI, Validate keeps them ≤ 65535).
+func RouteTarget(asn, vni uint32) bgp.ExtendedCommunityInterface {
+	if asn > math.MaxUint16 {
+		return bgp.NewFourOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, asn, uint16(vni), true)
+	}
+	return bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, uint16(asn), vni, true)
 }

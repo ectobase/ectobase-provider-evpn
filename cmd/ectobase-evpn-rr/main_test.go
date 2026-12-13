@@ -36,7 +36,10 @@ func TestFlags(t *testing.T) {
 	if !reflect.DeepEqual(c.Clients, want) || c.Port != 1179 || c.ASN != 65000 || c.GracefulRestartTime != 120 || c.DeferralTime != 30 || len(c.Originators) != 1 || c.Originators[0] != netip.MustParseAddr("10.0.0.5") {
 		t.Fatalf("config %+v", c)
 	}
-	for _, bad := range [][]string{{"--clients=10.0.0.0/8", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8"}, {"--router-id=10.255.0.1", "--clients=nope", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=x"}, {"--what"}} {
+	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4200000001"}); err != nil || c.ASN != 4200000001 {
+		t.Fatalf("a four-octet AS: %d, %v", c.ASN, err)
+	}
+	for _, bad := range [][]string{{"--clients=10.0.0.0/8", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8"}, {"--router-id=10.255.0.1", "--clients=nope", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=x"}, {"--what"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=0"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4294967296"}} {
 		if _, _, err := parseFlags(bad); err == nil {
 			t.Errorf("%v accepted", bad)
 		}

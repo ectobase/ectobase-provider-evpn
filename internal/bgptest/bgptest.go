@@ -52,13 +52,19 @@ func FreePort(t testing.TB) int32 {
 // nothing until each originator connected and sent its End-of-RIB.
 func RR(t testing.TB, originators ...string) (*rr.RR, string) {
 	t.Helper()
+	return RRWithAS(t, 0, originators...)
+}
+
+// RRWithAS is RR in the fabric AS asn (0: rr.DefaultASN).
+func RRWithAS(t testing.TB, asn uint32, originators ...string) (*rr.RR, string) {
+	t.Helper()
 	port := FreePort(t)
 	var orig []netip.Addr
 	for _, o := range originators {
 		orig = append(orig, netip.MustParseAddr(o))
 	}
 	r, err := rr.Start(context.Background(), rr.Config{
-		RouterID: "10.255.255.254", ListenAddresses: []string{"127.0.0.1"}, Port: port,
+		ASN: asn, RouterID: "10.255.255.254", ListenAddresses: []string{"127.0.0.1"}, Port: port,
 		Clients:     []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
 		Originators: orig,
 		HoldTime:    9, KeepaliveInterval: 3, DeferralTime: 10,

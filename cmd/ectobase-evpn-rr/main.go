@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -47,6 +48,9 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	}
 	if c.RouterID == "" || len(clients) == 0 || len(originators) == 0 {
 		return rr.Config{}, 0, errors.New("--router-id, --clients and --originator are required")
+	}
+	if asn == 0 || asn > math.MaxUint32 {
+		return rr.Config{}, 0, fmt.Errorf("--asn %d: not an AS number (1..%d)", asn, uint64(math.MaxUint32))
 	}
 	for _, o := range originators {
 		a, err := netip.ParseAddr(o)

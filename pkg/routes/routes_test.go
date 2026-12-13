@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/ectobase/ectobase/eri/subject"
@@ -105,6 +106,91 @@ func TestParseRoundTrip(t *testing.T) {
 			t.Fatal("a withdrawal parsed as a route")
 		}
 	}
+}
+
+// wire serializes p as an UPDATE message and parses it back, as a peer
+// receives it.
+func wire(t *testing.T, p *apiutil.Path) *apiutil.Path {
+	t.Helper()
+	b, err := bgp.NewBGPUpdateMessage(nil, p.Attrs, nil).Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := bgp.ParseBGPMessage(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := m.Body.(*bgp.BGPUpdate)
+	for _, a := range u.PathAttributes {
+		if mp, ok := a.(*bgp.PathAttributeMpReachNLRI); ok && len(mp.Value) == 1 {
+			return &apiutil.Path{Family: bgp.RF_EVPN, Nlri: mp.Value[0].NLRI, Attrs: u.PathAttributes}
+		}
+	}
+	t.Fatalf("UPDATE %+v has no MP_REACH_NLRI with one NLRI", u)
+	return nil
+}
+
+// TestWireRoundTrip: a MAC/IP route with and without an IP and an IMET
+// route, with a two-octet and a four-octet AS, survive the wire.
+func TestWireRoundTrip(t *testing.T) {
+	for _, as := range []uint32{asn, 4200000001} {
+		for _, r := range []Route{
+			macip("192.0.2.1", 3, PrefActive),
+			{Kind: MACIP, VNI: 7, Node: "192.0.2.9", MAC: "02:ec:00:00:00:02", LocalPref: PrefTarget, Epoch: 9},
+			{Kind: IMET, VNI: 65535, Node: "192.0.2.9"},
+		} {
+			p, err := r.Path(as)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := Parse(wire(t, p), as)
+			if !ok || !reflect.DeepEqual(got, r) {
+				t.Fatalf("AS %d: Parse(wire(Path(%+v))) = %+v, %v", as, r, got, ok)
+			}
+			if _, ok := Parse(wire(t, p), as+1); ok {
+				t.Fatalf("AS %d: a route of another AS parsed as the fabric's: %+v", as, r)
+			}
+		}
+	}
+}
+
+// TestFourOctetASN: an AS above 65535 makes a four-octet-AS route target
+// <asn>:<vni>, which Parse takes; at or below 65535 it stays two-octet.
+func TestFourOctetASN(t *testing.T) {
+	const big = 4200000001
+	r := macip("192.0.2.1", 3, PrefActive)
+	p, err := r.Path(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := routeTarget(p).(*bgp.FourOctetAsSpecificExtended); !ok || c.AS != big || c.LocalAdmin != 10001 || c.SubType != bgp.EC_SUBTYPE_ROUTE_TARGET {
+		t.Fatalf("route target %#v, want four-octet %d:10001", routeTarget(p), big)
+	}
+	if got, ok := Parse(p, big); !ok || !reflect.DeepEqual(got, r) {
+		t.Fatalf("Parse(Path(%+v)) with AS %d = %+v, %v", r, big, got, ok)
+	}
+	if _, ok := Parse(p, big&0xffff); ok {
+		t.Fatal("a four-octet AS route target matched its low 16 bits")
+	}
+	if p, err = r.Path(65535); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := routeTarget(p).(*bgp.TwoOctetAsSpecificExtended); !ok {
+		t.Fatalf("AS 65535: route target %#v, want two-octet", routeTarget(p))
+	}
+	if _, err := r.Path(0); err == nil {
+		t.Fatal("Path with AS 0 succeeded")
+	}
+}
+
+// routeTarget is p's first extended community, the route target.
+func routeTarget(p *apiutil.Path) bgp.ExtendedCommunityInterface {
+	for _, a := range p.Attrs {
+		if ec, ok := a.(*bgp.PathAttributeExtendedCommunities); ok {
+			return ec.Value[0]
+		}
+	}
+	return nil
 }
 
 func TestValidate(t *testing.T) {

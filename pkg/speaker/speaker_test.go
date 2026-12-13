@@ -121,3 +121,25 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// TestFourOctetAS: a fabric in a four-octet AS (above 65535) carries its
+// routes: the route target is four-octet AS specific.
+func TestFourOctetAS(t *testing.T) {
+	const asn = 4200000001
+	b := bgptest.Loopback(t)
+	_, addr := bgptest.RRWithAS(t, asn, b)
+	startAS := func(local string) *speaker.Speaker {
+		sp, err := speaker.Start(context.Background(), speaker.Config{
+			ASN: asn, RouterID: local, LocalAddress: local, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sp.Close)
+		return sp
+	}
+	backend, host := startAS(b), startAS(bgptest.Loopback(t))
+	r := macip("192.0.2.1", 1, routes.PrefActive)
+	must(t, backend.Sync(context.Background(), routes.Fabric([]routes.Route{r})))
+	eventually(t, host, []routes.Route{r, imet("192.0.2.1")})
+}
