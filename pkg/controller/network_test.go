@@ -242,10 +242,10 @@ func TestNetworkMTUIsCappedByTheFabric(t *testing.T) {
 // that name (another UID) is deleted when the range has no free VNI left,
 // and its VNI given out again.
 func TestLeakedVNIClaimsAreReclaimed(t *testing.T) {
-	c := runNetworks(t, VNIRange{First: 300, Last: 301})
+	c := runNetworks(t, VNIRange{First: 900, Last: 901})
 	ns := kubetest.Namespace(t, c)
 	ctx := context.Background()
-	for vni, name := range map[int32]string{300: "gone", 301: "blue"} {
+	for vni, name := range map[int32]string{900: "gone", 901: "blue"} {
 		claim := &evpnv1alpha1.NetworkVNIClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: evpnv1alpha1.VNIClaimName(vni), Labels: map[string]string{evpnv1alpha1.LabelNetwork: name}},
 			Spec:       evpnv1alpha1.NetworkVNIClaimSpec{VNI: vni, Network: evpnv1alpha1.NetworkReference{Namespace: ns, Name: name, UID: "a-previous-incarnation"}},
