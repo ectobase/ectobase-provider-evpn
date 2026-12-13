@@ -1,0 +1,128 @@
+# ectobase-provider-evpn
+
+The ectobase network provider for per-tenant L2 networks over a host-only
+BGP-EVPN/VXLAN fabric. It uses Linux bridges and VXLAN devices on the
+hosts and GoBGP (v4, as a library) for EVPN, and it does its own IPAM and
+DHCP. Machines on one Network reach each other across hosts, keep their
+MAC and IPv4 address through a live migration, and are cut off the fabric
+by a Fence without the lost host's help.
+
+## Binaries
+
+- **`ectobase-evpn-controller`** runs against central's kube-apiserver.
+  - On every replica: the `Network` controller (a VNI from `--vni-range`,
+    the MTU, a finalizer).
+  - On the elected leader only:
+    - the NetworkRuntime backend, which originates the fabric's EVPN
+      routes through an embedded, originate-only GoBGP speaker;
+    - core's networkpoollet, with this provider's hooks (IPAM leases and
+      the grant context `{vni, mac, ip, prefixLen, mtu}`).
+- **`ectobase-evpn-rr`** is the route reflector, built on GoBGP. Run two.
+  - It reflects only the controllers' routes.
+  - It rejects every route a host sends.
+- **`ectobase-evpn-node`** runs on each hypervisor host. It is the
+  NetworkNode that core's poollet attaches interfaces through.
+  - Each interface is a guarded tap on a per-VNI bridge (`br-<vni>`, with
+    `vx-<vni>`), and the tap has its own DHCP server.
+  - Its receive-only speaker takes the fabric's routes, which the agent
+    programs into the kernel's FDB, bridge and neighbour tables.
+
+## API (`evpn.ectobase.dev/v1alpha1`)
+
+The CRDs are in `config/crd/bases`. Tenants write one kind:
+
+| Kind | Scope | Written by | What it is |
+|---|---|---|---|
+| `Network` | namespaced | tenants | `spec.cidr` (IPv4, /16–/30, a network address) and an optional, immutable `spec.mtu`. Status: `vni`, `mtu` and conditions. |
+
+The provider keeps the rest for itself:
+
+| Kind | Scope | Written by | What it is |
+|---|---|---|---|
+| `NetworkLease` | namespaced | controller | One per machine interface (machine UID + interface): its MAC and IP, and the grants holding it. |
+| `NetworkAddressClaim` | namespaced | controller | One per leased IP and MAC, named by the address. The apiserver then admits only one holder per address. |
+| `NetworkVNIClaim` | cluster | controller | One per VNI in use, named by the VNI. |
+| `FabricSubject` | controller's namespace | controller (leader) | The backend's durable state for one subject, stamped with the leader's token. |
+| `FabricEpoch` | controller's namespace | controller (leader) | The `leader` counter that tokens are drawn from. |
+
+## Using a Network
+
+```yaml
+apiVersion: evpn.ectobase.dev/v1alpha1
+kind: Network
+metadata: {namespace: tenant, name: blue}
+spec: {cidr: 10.10.0.0/24}
+```
+
+A Machine interface in the same namespace attaches with:
+
+```yaml
+attachment: {className: evpn, ref: {apiGroup: evpn.ectobase.dev, kind: Network, name: blue}}
+```
+
+- **Addressing:** the guest gets its address by DHCP. The network's first
+  address is reserved (it is the DHCP server identifier). There is no
+  router or DNS yet.
+- **Isolation:** each Network is its own L2 domain, so CIDRs may overlap
+  between Networks.
+- **Limits:** a Network's name has at most 63 characters. Its MTU is
+  `min(spec.mtu, --fabric-mtu − 50)`, fixed at creation.
+- **What a guest may send:** only IPv4 from its leased address. IPv6,
+  other static addresses and VLAN tags are dropped.
+
+## Architecture
+
+```
+central   ectobase-evpn-controller (leader)
+            Network controller · networkpoollet + hooks · NetworkRuntime backend
+            └─ GoBGP speaker, originate-only ──iBGP──┐
+                                                     ▼
+          ectobase-evpn-rr ×2  (route reflectors: originators' routes only)
+                                                     │ iBGP, receive-only
+host      core poollet ──NetworkNode──▶ ectobase-evpn-node ◀┘
+            taps (guarded) · br-<vni> · vx-<vni> · DHCP · FDB from the routes
+```
+
+**Hosts never originate routes.** The backend derives every route from its
+stored state, and only the leader originates:
+
+- **Per attachment, a type-2 MAC/IP route:**
+  - RD `<VTEP>:<VNI>`;
+  - RT `<ASN>:<VNI>`;
+  - next hop: the host's VTEP;
+  - LOCAL_PREF 100, or 50 for a migration target until it is promoted;
+  - the epoch as the MAC Mobility sequence number.
+- **Per (VNI, host), a type-3 IMET route.**
+
+A Fence therefore takes effect centrally. It withdraws the fenced epochs'
+routes, and with the host's address it withdraws every route of that host.
+The agents then drop their entries for those routes.
+
+[`docs/operations.md`](docs/operations.md) covers deployment, host
+requirements, configuration, RBAC, the trust model, leader election,
+failure behaviour and the known gaps.
+
+## Development
+
+`nix develop` provides the toolchain.
+
+- **`make test`** runs every test without root:
+  - the netlink, DHCP and data-path tests run as root of their own user
+    and network namespace (`unshare -rn`);
+  - the API, controller and backend tests run against envtest (the CRDs,
+    plus core's aggregated apiserver for the controller and the
+    integration test);
+  - core's NetworkRuntime and NetworkNode conformance suites run against
+    the backend and the agent.
+- **`make test-vm`** runs the end-to-end test in NixOS VMs. It needs
+  `/dev/kvm` with nested virtualization, and the sibling checkouts
+  `../ectobase` and `../ectobase-provider-cloud-hypervisor`.
+  - One VM runs the route reflector (as the example unit) and central
+    in-process, with the controller binary running under the example RBAC.
+  - Two hosts run cloud-hypervisor, provider-cloud-hypervisor and the
+    agent (as the example unit).
+  - It covers DHCP with renew and rebind, isolation between overlapping
+    Networks, a guest unable to reach its host, a reflector restart, a
+    live migration and a host Fence.
+- **`make generate`** regenerates the CRDs and the deepcopy code.
+- **`make vet lint`** run the static checks.

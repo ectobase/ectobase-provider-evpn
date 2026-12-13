@@ -1,0 +1,604 @@
+# Operating the evpn provider
+
+This document covers deployment, host requirements, configuration, RBAC,
+the trust model, leader election, failure behaviour and the known gaps.
+The design is in the provider's spec; the README has an overview.
+
+## Deployment
+
+The provider has three parts:
+
+| Part | Where | Count |
+|---|---|---|
+| `ectobase-evpn-rr` | two machines that the hosts and the controllers can reach | 2 recommended |
+| `ectobase-evpn-controller` | against central's kube-apiserver | 1 or more replicas, leader-elected |
+| `ectobase-evpn-node` | every hypervisor host, next to core's poollet | 1 per host |
+
+Two deployment models are supported. Either one is valid for each part:
+
+- **systemd on bare hosts.** The example units are in `deploy/systemd`:
+  - `ectobase-evpn-rr.service`;
+  - `ectobase-evpn-node.service`.
+
+  The end-to-end test (`make test-vm`) runs both of these units unchanged
+  except for `ExecStart`. There is no controller unit: the controller
+  needs only a kubeconfig for central, and it can run anywhere that
+  reaches central and the reflectors.
+- **Kubernetes.** Not shipped yet: DaemonSet and Deployment manifests are
+  planned for a separate deploy slice. A pod of the agent needs the
+  following:
+  - `hostNetwork: true`. The taps, bridges and VXLAN devices must be in
+    the host's network namespace, where cloud-hypervisor opens the taps,
+    and the BGP session leaves from the VTEP address.
+  - The capabilities `NET_ADMIN` (links, FDB, neighbours, tc, tap
+    creation) and `NET_RAW` (the DHCP servers' packet sockets), or
+    `privileged`.
+  - A writable `/proc/sys/net`. Kubernetes mounts `/proc/sys` read-only
+    unless the pod is privileged, so either run it privileged or mount
+    the host's `/proc/sys/net` read-write.
+  - Access to `/dev/net/tun`.
+  - The kernel modules listed under [Host requirements](#host-requirements).
+    Load them on the host (`/etc/modules-load.d`) or from an init
+    container with `/lib/modules` mounted.
+  - The state directory on the host: a `hostPath` for `--state-dir`
+    (`/var/lib/ectobase-evpn`). The kernel devices outlive the pod, and
+    the agent re-adopts them from `node.json`. Without that file, the
+    agent would sweep them on start as devices of no attachment.
+  - The socket directory shared with core's poollet: a `hostPath` for
+    `/run/ectobase`, where `--endpoint` is.
+  - One pod per host (a DaemonSet), with no rolling-update surge.
+
+  A reflector or controller pod also needs a **stable source address**.
+  Each reflector lists every controller replica's `--bgp-local-address`
+  as an `--originator`, and accepts clients only from its `--clients`
+  prefixes. In practice that means `hostNetwork` on pinned nodes, or
+  fixed pod or service IPs.
+
+### Steps
+
+1. **CRDs.** Apply `config/crd/bases` to central's kube-apiserver. There
+   are six:
+   - `networks`
+   - `networkleases`
+   - `networkaddressclaims`
+   - `networkvniclaims`
+   - `fabricsubjects`
+   - `fabricepochs`
+2. **RBAC.** Apply `deploy/rbac/ectobase-evpn-controller.yaml`, adjusted
+   to the controller's identity and namespace (see [RBAC](#rbac)).
+3. **Reflectors.** Run two.
+   - `--router-id`: an IPv4 address; it is also the cluster id.
+   - `--clients`: the prefixes the hosts connect from.
+   - `--originator`: one per controller replica, each replica's
+     `--bgp-local-address`.
+   - Optionally the passwords and GTSM (see [Configuration](#configuration)).
+4. **Controller.** Set:
+   - `--router-id` and `--bgp-local-address`;
+   - `--rr`, once per reflector;
+   - `--vni-range`, `--fabric` and `--fabric-mtu`;
+   - `--namespace` (default `ectobase-evpn-system`).
+
+   The leader serves the NetworkRuntime in-process, on
+   `--runtime-endpoint`, and it enforces Fences that name the class
+   `evpn`.
+5. **Hosts.** Run `ectobase-evpn-node` on each host:
+   - with `--vtep-address` and `--rr`;
+   - give core's poollet
+     `--network-node-endpoint=unix:///run/ectobase/evpn-node.sock`;
+   - make the poollet's `--storage-address` include the
+     `--vtep-address` (see [Address fencing](#address-fencing));
+   - keep the host's DHCP client and network manager away from `ecto*`,
+     `br-*` and `vx-*` (for dhcpcd, use `denyinterfaces`).
+6. **Pools.** Label the MachinePools whose hosts run the agent
+   `evpn.ectobase.dev/fabric=<--fabric>`. The provider's class is `evpn`,
+   which is the `className` of a Machine interface.
+
+## Host requirements
+
+- **Kernel modules:**
+  - `vxlan` and `bridge`: the fabric devices;
+  - `tun`: the taps;
+  - `sch_ingress`, `cls_bpf` and `act_gact`: the clsact qdisc, the
+    classic-BPF filter and the drop action of the tap guards and of the
+    bridges' host drop.
+
+  As root the agent's netlink calls autoload them. If module loading is
+  blocked, load them beforehand. The example unit does that with
+  `ExecStartPre=-/sbin/modprobe …`.
+- **Writable sysctls.** The agent writes the following under
+  `/proc/sys/net/ipv4/conf/<dev>/` and `/proc/sys/net/ipv6/conf/<dev>/`
+  for its own devices:
+  - `disable_ipv6`;
+  - `arp_ignore`;
+  - `rp_filter`;
+  - `drop_unicast_in_l2_multicast`.
+
+  Do not run it with `ProtectKernelTunables=yes`, or with a read-only
+  `/proc/sys`. The end-to-end test asserts `ProtectKernelTunables=no` on
+  the unit.
+- **IPv6.** A host booted with `ipv6.disable=1` is supported: the missing
+  `ipv6/conf` sysctls count as done. The underlay and the VTEP are IPv4.
+- **MTU.** VXLAN over IPv4 adds 50 bytes.
+  - The underlay's MTU must be at least the largest Network MTU plus 50.
+  - Set the controller's `--fabric-mtu` (default 1500) to the underlay's
+    MTU. Networks then get `--fabric-mtu − 50` (default 1450), or a
+    smaller `spec.mtu`.
+  - The guests learn the MTU from DHCP option 26.
+- **Root.** The agent runs as root, or with the capabilities listed under
+  [Deployment](#deployment). The example unit has `KillMode=process`, so
+  stopping the agent touches nothing but the agent: the taps, bridges,
+  FDB and running VMs stay.
+- **Devices.** The agent's devices are:
+  - `br-<vni>` and `vx-<vni>`, one each per VNI in use on the host;
+  - `ecto<11 hex>`, one per attachment.
+
+  The agent marks every device with the ifalias `ectobase-evpn`, and it
+  lists, sweeps and deletes only marked devices of canonical names.
+  Devices of other software that happen to match the names are left
+  alone.
+
+## Configuration
+
+### Fabric-wide
+
+- **AS number.** `--asn` (default 65000) on the controller, the
+  reflectors and the agents. It must be the same on all of them, and it
+  may be any value in 1..2³²−1:
+  - up to 65535, the route target is two-octet-AS-specific;
+  - above 65535, it is four-octet-AS-specific (the 16-bit VNI still fits).
+- **VNI range.** The controller's `--vni-range FIRST-LAST` (default
+  10000–19999) must be within 1–65535. A type-1 route distinguisher
+  carries the VNI in 16 bits.
+- **Reflectors.** Set `--rr IP[:port]` on the controller and on every
+  agent, once per reflector.
+- **Originators.** Set the reflector's `--originator IP`, which is
+  required, once per controller replica. Each one is that replica's
+  `--bgp-local-address`.
+  - After a start, a reflector sends nothing (End-of-RIB included) until
+    every originator has sent its End-of-RIB, or until `--deferral-time`
+    (default 30 s) runs out.
+  - This keeps a restarted reflector from making a host believe the
+    fabric is empty.
+
+### Passwords (TCP-MD5) and GTSM
+
+All of these are optional. Use both passwords or neither: the reflector
+requires `--originator-password-file` once `--bgp-password-file` is set.
+
+| Password | Reflectors' flag | Who also holds it | Rule |
+|---|---|---|---|
+| The clients' password | `--bgp-password-file` | every agent, in its own `--bgp-password-file` | — |
+| The originators' password | `--originator-password-file` | every controller replica, in its own `--bgp-password-file` | Must differ from the clients'. No host ever gets it, so a host cannot pass for an originator. |
+
+- **Password files.** Each file is one line of 1–80 bytes. Make it
+  readable by root only. A file rather than a flag value keeps the
+  password out of `ps`.
+- **GTSM.** `--ttl-security-hops N` (0–254, 0 is off; 1 means directly
+  connected) must be set on all speakers or none. A speaker without it
+  gets no session from a reflector that has it.
+
+### Timers
+
+| Flag | Where | Default | Meaning |
+|---|---|---|---|
+| `--bgp-graceful-restart-time` | controller | 30 s | How long the reflectors keep a lost leader's routes. Range 1..4095. |
+| `--bgp-hold-time` / `--bgp-keepalive` | controller | 9 s / 3 s | A dead controller host is noticed in 9 s. |
+| `--hold-time` / `--keepalive` | reflector | GoBGP's 90 s; the example unit uses 9 s / 3 s | Set 9/3, so that a dead agent or controller is noticed in 9 s. |
+| `--graceful-restart-time` | reflector, agent | 120 s | How long peers keep a dead reflector's routes. The agents and reflectors must agree. |
+| `--deferral-time` | reflector | 30 s | The longest the reflector waits for its originators after a start. |
+| `--resync-interval` | controller | 10 s | How often grants are committed again, subjects re-claimed and the routes synced. |
+
+The leader-election timings are controller-runtime's defaults, set
+explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
+
+### Controller
+
+- **`--bgp-local-address`** (required) is the source address of the
+  backend's sessions. Every reflector lists it as an `--originator`.
+- **`--router-id`** (required) is the speaker's BGP identifier.
+- **`--fabric-mtu`** (default 1500) is the underlay's MTU. A Network's MTU
+  is at most this minus 50.
+- **`--fabric`** (default `default`) is the MachinePool label value.
+- **`--namespace`** (default `ectobase-evpn-system`) holds the
+  FabricSubjects, the `FabricEpoch` and the Lease.
+- **`--leader-elect`** (default true) should stay on.
+- **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
+
+### Agent
+
+- **`--vtep-address`** (required, IPv4) is the host's underlay address.
+  It is used as:
+  - the VXLAN source;
+  - the BGP identifier and session source;
+  - the next hop of the host's routes;
+  - the `node` of each attachment.
+
+  It also has to match the address core reports for the host, for
+  address fencing (below).
+
+  An attachment keeps its node for its whole life, so the agent refuses
+  to start with another `--vtep-address` while `node.json` has
+  attachments. It may change only on an empty host.
+- **`--tap-queues`** (default 1) is the queue pairs of every tap. Above 1,
+  the taps are multi-queue. The ERI's Attach carries no queue count, so
+  this one flag applies to every tap. It must match what
+  cloud-hypervisor opens.
+- **`--endpoint`** (default `unix:///run/ectobase/evpn-node.sock`) is the
+  socket the poollet connects to.
+- **`--state-dir`** (default `/var/lib/ectobase-evpn`) holds `node.json`.
+
+### Address fencing
+
+A Fence for a lost host carries core's Host addresses (`host_addresses`).
+These come from the poollet's `--storage-address`. The backend suppresses
+every attachment whose node is one of those addresses.
+
+**The poollet's `--storage-address` must therefore list the host's
+`--vtep-address`.** Otherwise a Fence's addresses match no node, and only
+the fenced epochs' own routes go: the lost host's other machines stay
+announced until their own Fences arrive.
+
+## RBAC
+
+`deploy/rbac/ectobase-evpn-controller.yaml` is the controller's complete
+set of permissions. `cmd/ectobase-evpn-controller`'s run test and the
+end-to-end test run the controller with exactly these permissions,
+through impersonation.
+
+- **ServiceAccount:** `ectobase-evpn-controller` in `ectobase-evpn-system`.
+  Rename both throughout if your identity or `--namespace` differs.
+- **ClusterRole:**
+  - `networks` and `networks/status`;
+  - `networkleases`, `networkaddressclaims` and `networkvniclaims`;
+  - core's networkpoollet set: `networkattachments` and their status,
+    `fences` and their status, `machines` (get);
+  - events.
+- **Role in `--namespace`:**
+  - `fabricsubjects`;
+  - `fabricepochs`;
+  - `coordination.k8s.io` `leases`.
+
+**Tenants.** Tenants may create, read and delete `Network`s. They may be
+allowed to read `NetworkLease`s, which show their interfaces' addresses.
+
+They must not be allowed to create, update or delete any of the
+following:
+
+| Resource | What a tenant could do with write access |
+|---|---|
+| `networkleases`, `networkaddressclaims` | Take or free another interface's address. |
+| `networkvniclaims` | Take or free a VNI. |
+| `fabricsubjects` | Change the backend's state, and with it what the fabric announces. |
+| `fabricepochs` | Move the leader token. |
+
+Do not grant these through broad wildcards (`evpn.ectobase.dev/*`) in
+tenant roles.
+
+## Trust model and security
+
+### BGP: who may peer, and what it may send
+
+- **Who may connect.** A reflector accepts sessions only from:
+  - its `--clients` prefixes (the hosts, as route-reflector clients);
+  - its `--originator` addresses (the controller replicas, as static
+    passive peers).
+
+  The passwords and GTSM narrow this further. Without them, anyone who
+  can reach the reflector from a client prefix gets a session.
+- **Import policy.** The reflector **rejects every route a client
+  sends**. It reflects only the originators' routes. The agent's speaker
+  is receive-only: its export policy rejects everything, as defence in
+  depth. The controller's speaker is originate-only: it imports nothing,
+  so GoBGP's MAC Mobility check never compares its routes with a previous
+  leader's.
+- **What a client sees.** A client receives every route of the fabric:
+  all tenants' MACs, IPs and VTEPs. It cannot inject any route.
+- **Controller replicas are trusted.** Only the leader originates. A
+  deposed leader's writes are refused by its token (see
+  [Leader election](#leader-election)), and its stale routes last at most
+  the graceful-restart time after its sessions drop.
+
+### What a compromised host can and cannot do
+
+**It can** do everything its own kernel can:
+
+- send VXLAN frames into any VNI, towards MACs it knows (there are no
+  underlay ACLs yet);
+- answer for, or drop, the traffic of the attachments it hosts;
+- read every route;
+- report bindings (node, mac) for its own grants, which the backend
+  originates. One limit applies: two subjects never share a MAC on one
+  VNI (that Commit is CONFLICT).
+
+**It cannot:**
+
+- announce routes, for itself or for other hosts;
+- learn the originators' password;
+- move another host's MAC (the other hosts have learning off, and their
+  entries are static and sticky);
+- stay on the fabric after a Fence with its address: its routes go, and
+  the other hosts drop their entries towards it. It is also never sent
+  unknown unicast, because the VXLAN ports do not flood it.
+
+### Guest isolation
+
+**The guard.** Each tap has a classic-BPF filter on its tc ingress
+(cls_bpf with a gact drop). It passes only the guest's own frames:
+
+- from the guest's MAC only;
+- IPv4 only from the guest's leased address;
+- ARP only with the guest's MAC and address as sender (or `0.0.0.0`, for
+  a probe).
+
+It drops:
+
+- UDP from port 67, and UDP to port 68 (the guest cannot serve or forge
+  DHCP);
+- UDP to port 67, frames to the DHCP server's MAC, and ARP for its
+  address. The agent's DHCP server reads these first, so they never
+  reach the fabric.
+- every other ethertype, IPv6 included;
+- VLAN-tagged frames.
+
+Learning is off on every bridge port. The guest's MAC is a static, sticky
+entry on its tap, and every remote MAC a static, sticky entry on
+`vx-<vni>`, so a guest cannot take another guest's traffic.
+
+**Host isolation.** No agent device takes part in the host's IP stack:
+
+- IPv6 is disabled on `br-*`, `vx-*` and the taps (no link-local
+  addresses, ND, MLD or RS);
+- each bridge has `arp_ignore` 8, `rp_filter` 1,
+  `drop_unicast_in_l2_multicast` 1 and multicast snooping off;
+- a drop-all filter on the bridge's tc ingress drops whatever the bridge
+  would deliver to the host, whatever the host's global sysctls are.
+  Forwarded frames never pass that hook.
+
+A guest cannot ARP, ping or connect to any host address, and no host
+frame enters a tenant's L2.
+
+**Guests are IPv4 only, and use their DHCP address only.**
+
+- IPv6 is not filtered by address but dropped altogether.
+- A statically configured address other than the lease is dropped.
+- VLANs inside the guest do not work.
+
+**Re-applied.** The agent re-applies every tap's guard, every VNI's
+isolation sysctls and qdiscs, and the FDB every 10 s. A manual `tc` or
+`sysctl` change on these devices lasts at most that long.
+
+**Not covered:**
+
+- **Broadcast and multicast floods.** A guest's broadcast and multicast
+  frames reach every guest of its VNI on every host, and nothing limits
+  their rate. The DHCP servers' replies are the exception: a burst of
+  10, then 2 per second per tap. A guest's DHCP DISCOVER floods the
+  fabric too, and only the agent owning the MAC answers.
+- **Unicast to the guest's own Network.** A guest can still send to any
+  MAC and address of its Network.
+- **ARP target fields.** The guard checks the sender fields of a guest's
+  ARP but not the target fields.
+- **A zombie host's local guests.** The guard runs in the host's own
+  kernel. A compromised host is not bound by it.
+- **A lost but still running host** can keep sending VXLAN frames to MACs
+  it knows until underlay ACLs exist. Its own local guests keep reaching
+  each other on its bridges, since a Fence acts on the fabric, not on the
+  lost host.
+- **No host firewall rule** (`nft` input drop on `br-*`) is installed,
+  because the bridge's tc drop covers that. It was not verified rootless.
+
+## Leader election
+
+The controller's manager elects one leader with the Lease
+`ectobase-evpn-controller.evpn.ectobase.dev` in `--namespace`. Only the
+leader runs, in this order:
+
+1. the speaker;
+2. the backend;
+3. core's networkpoollet (with its own leader election disabled, so it
+   never talks to a backend whose speaker is down).
+
+Followers run only the Network controller's watches. They run no speaker.
+
+**The token and Deposed.**
+
+- **Drawing a token.** A new leader draws a token from the `FabricEpoch`
+  named `leader` in `--namespace`. It raises the epoch by one, and past
+  every token any FabricSubject carries, logging `leaderToken`.
+- **Stamping.** Before its speaker connects and before it serves, the
+  leader stamps the token on every FabricSubject. The CRD refuses any
+  write with a lower token, so from then on the old leader's writes are
+  refused.
+- **Re-claiming.** The leader claims and reads every subject again every
+  `--resync-interval`. This adopts a subject that an old leader created
+  after the handover.
+- **Deposed.** A replica whose write a newer token refused logs reason
+  `Deposed`, abandons its speaker and exits non-zero. systemd or
+  Kubernetes restarts it as a follower.
+- **Deleting is harmless.** Deleting the Lease or the `FabricEpoch` does
+  no harm: the next leader re-creates the counter above every stored
+  token. The CRD refuses lowering it in place. Restoring an old copy is
+  harmless too, for the same reason.
+
+**The liveness rule (two clocks).** Before every verb and every resync,
+and once a second in the leader's loop, the controller checks that it
+still leads. It leads only while its last successful Lease renewal as
+holder **began less than the renew deadline (10 s) ago, on both** of its
+clocks:
+
+- the **monotonic clock**, which no one can set;
+- the **wall clock**, which runs on through a suspend that the monotonic
+  clock does not see. A suspended or snapshotted VM therefore refuses at
+  once on waking.
+
+Another candidate can take the Lease only 15 s after it observed this
+leader's last renewal, so the two leaders never overlap, without needing
+synchronised clocks. A failed check cancels the leader's part: the
+speaker is abandoned without a NOTIFICATION, and the process exits.
+
+**Residual windows:**
+
+- **Stale routes after a leader loss.** The reflectors keep a lost
+  leader's routes for the graceful-restart time, **at most 30 s** after
+  its sessions drop. The sessions drop:
+  - at once when the process exits or loses the Lease;
+  - after the 9 s hold time when its host dies, so **at most 39 s** in
+    all.
+
+  The new leader originates the very same NLRIs (the RD is the VTEP's,
+  not the backend's), so in the common case nothing changes for the
+  hosts.
+- **A Fence during the handover.** A Fence the new leader serves
+  withdraws its own routes at once. The stale copy the old leader
+  announced (from another address) stays at the reflectors until those
+  30 s end.
+- **A hypervisor pause that stops both clocks** (until NTP steps the wall
+  clock). On waking, the process believes it leads for **less than 10 s**.
+  - Its writes in that window are refused once the new leader has
+    stamped the subjects.
+  - Its speaker can reconnect and re-advertise the routes it held for up
+    to the 1 s check, and the reflectors then keep them for the
+    graceful-restart time.
+- **A check-then-act write** that lands after the handover is either seen
+  by the new leader's stamp (which conflicts and re-reads it) or refused.
+- **The reflectors' deferral wait.** After a reflector restart, it waits
+  for every listed originator. Followers run no speaker and never send an
+  End-of-RIB, so with more than one replica a restarted reflector waits
+  the full `--deferral-time` (30 s) before it sends anything.
+  - Meanwhile its clients are unsynced: forwarding continues as
+    programmed, and only updates wait.
+  - With two reflectors, restart them one at a time: the agents stay
+    synced through the other.
+  - An empty speaker on the followers was rejected: its End-of-RIB would
+    purge the old leader's stale routes before the new leader originated
+    them.
+
+## Failure behaviour
+
+- **A reflector outage.** The hosts' kernel FDB stays as programmed, and
+  forwarding continues.
+  - An agent programs only while synced: a session is established and its
+    End-of-RIB has arrived. Changes therefore wait until a reflector is
+    back.
+  - With two reflectors, one is enough.
+  - A reflector exits without a NOTIFICATION, so its peers keep its routes
+    for its graceful-restart time.
+  - A restarted reflector sends its End-of-RIB only after its originators
+    have sent their routes.
+- **A backend (controller) restart or leader change: no blackhole.**
+  1. The new leader rebuilds every route from the FabricSubjects.
+  2. It syncs them into its speaker.
+  3. Only then does it connect to the reflectors.
+
+  Its End-of-RIB, which ends the reflectors' graceful-restart wait, comes
+  with all its routes, and the reflectors keep the old leader's routes
+  until then. The end-to-end test's reflector restart answered 100 of 100
+  pings.
+- **A lost host: the address fence.** Core's lifecycle controller issues
+  a Fence with reason `HostLost` and the host's addresses. The backend:
+  - withdraws the fenced epochs' routes for good (an Unfence lets new
+    holders in, never the fenced ones back);
+  - marks every attachment whose node is one of the addresses as
+    suppressed, so it is never originated again and its Commit is
+    `FENCED`.
+
+  The other hosts drop their entries towards the lost host within moments
+  (276 ms in the end-to-end test). A host that comes back serves new
+  grants normally.
+- **The stale-route filter.** A reflector that dies without a
+  NOTIFICATION leaves its routes at the hosts as stale. While another
+  session keeps the agent synced, the agent ignores stale paths, so a
+  route the backend withdrew (for example a Fence) does not keep its FDB
+  entry through a dead reflector's stale copy.
+- **An agent restart.** The kernel's taps, bridges and FDB stay, and
+  running VMs keep their connectivity. The agent:
+  - re-adopts its devices from `node.json`;
+  - restarts the DHCP servers;
+  - sweeps marked devices of no attachment;
+  - reprograms the FDB once it is synced.
+
+  An attachment it cannot plumb is logged and retried every 10 s, and it
+  stops nothing else. One VNI that fails does not stop the others.
+- **DHCP.**
+  - The lease is fixed at 24 h. It offers the leased address, the
+    prefix, the MTU and the server identifier, but no router and no DNS.
+  - The server identifier is the network's first address, with the MAC
+    `0a:ec:00:<VNI, 24 bits>`. That MAC is the same on every host, so a
+    migrated guest's ARP entry stays right.
+  - Each host answers the guest's ARP for the identifier, so a unicast
+    RENEW to the first address is answered by the guest's current host,
+    and a REBIND by broadcast too.
+  - A DHCP server that dies is started again within 10 s.
+- **The guards** are re-applied every 10 s, together with the bridge
+  isolation. A removed qdisc, filter or sysctl comes back.
+- **Live migration.**
+  - The target is announced at LOCAL_PREF 50 next to the source.
+  - After the switch-over it is promoted (LOCAL_PREF 100, a higher
+    epoch) and the source's route is withdrawn.
+  - The source host's guests follow the promoted route at once, even
+    while the source attachment still exists.
+  - MAC and IP are kept. The end-to-end test answered 148–150 of 150
+    pings across a migration.
+
+### Network conditions
+
+| Condition | Status | Reason | Meaning |
+|---|---|---|---|
+| `Ready` | True | `Allocated` | The Network has its VNI (`status.vni`, set once) and MTU (`status.mtu`). Grants are prepared only for a Ready Network. |
+| `Ready` | False | `VNIRangeExhausted` | No VNI of `--vni-range` is free. Retried every 30 s. VNI claims whose Network is gone are reaped first. |
+| `Ready` | False | `VNIConflict` | The Network's `status.vni` is claimed by another Network. This can happen after a claim was deleted by hand and then taken. |
+| `MTUCapped` | True | `FabricMTU` | `spec.mtu` is above `--fabric-mtu − 50`, so the interfaces get the cap. The condition is absent when the MTU is not capped. |
+
+The CRD also enforces these rules:
+
+- a Network's name has at most 63 characters (it becomes a label value);
+- `spec.cidr` is an IPv4 network address of /16–/30 and immutable;
+- `spec.mtu` is 576–9000, and immutable (set, changed or removed: all are
+  refused). The grants' contexts carry it.
+- a Network with leases cannot go: its finalizer
+  `evpn.ectobase.dev/network` holds it until the last lease is released,
+  then deletes its claims.
+
+## Known gaps
+
+**Out of scope (later slices):**
+
+- No L3: no gateway, routing between Networks, egress or NAT.
+- No IPv6, DHCPv6 or DNS.
+- No security groups.
+- No ToR / EVPN interop: only the hosts are VTEPs.
+- Only tap devices: no vhost-user, VF or vDPA.
+- No underlay ACLs.
+
+**Known gaps of the implementation:**
+
+- **Tombstones grow.** The agent's `node.json` keeps a tombstone per
+  detached attachment, and FabricSubjects (with their released
+  attachments) are never removed. Both grow with churn.
+- **The uncommitted-grant gap.** A grant bound on a host before the host
+  was lost, but not yet committed when its Fence came, is not suppressed
+  by address. Its later Commit is accepted unless its epoch is fenced.
+- **A lost host can still send** VXLAN frames to MACs it knows (no
+  underlay ACLs). See also the guard's
+  [not covered](#guest-isolation) list.
+- **A stale route during a handover.** A Fence the new leader serves
+  leaves the old leader's stale copy at the reflectors for up to 30 s
+  (see [Leader election](#leader-election)).
+- **Recovery gets a new address.** A recovery whose old grant is released
+  before the new one is prepared gives the interface a new MAC and
+  address. A lease is per machine interface and goes with its last
+  grant.
+- **One queue count.** A tap's queue count is the agent's
+  `--tap-queues`, not per interface.
+- **Requested MACs are not checked.** A host can bind any MAC for its own
+  grants (a requested MAC wins over the lease's), provided no other
+  subject has it on that VNI.
+- **A fixed VTEP.** `--vtep-address` may change only on a host without
+  attachments.
+- **Old devices.** Devices made before the ifalias mark existed are not
+  swept.
+- **Slow updates after a reflector restart.** With follower replicas, a
+  restarted reflector withholds updates for up to `--deferral-time`
+  (forwarding is unaffected).
+- **No DaemonSet or Deployment manifests yet.** See
+  [Deployment](#deployment).
