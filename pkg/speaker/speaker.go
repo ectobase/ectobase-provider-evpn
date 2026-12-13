@@ -246,17 +246,26 @@ func (sp *Speaker) Announced() []routes.Route {
 
 // Routes returns the fabric's routes the speaker received: the best path
 // of each destination, parsed; paths that are not the fabric's are left
-// out.
+// out. While some reflector keeps the speaker synced, stale paths (kept
+// from a reflector whose session went down, for its graceful-restart
+// time) are ignored: a destination is the first path of it that is not
+// stale, and one with stale paths only is gone, so a route that a synced
+// reflector withdrew does not linger as a dead reflector's copy.
 func (sp *Speaker) Routes(ctx context.Context) ([]routes.Route, error) {
+	synced, err := sp.Synced(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var out []routes.Route
-	err := sp.s.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_EVPN}, func(_ bgp.NLRI, paths []*apiutil.Path) {
+	err = sp.s.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_EVPN}, func(_ bgp.NLRI, paths []*apiutil.Path) {
 		for _, p := range paths {
-			if !p.Best {
+			if synced && p.Stale || !synced && !p.Best {
 				continue
 			}
 			if r, ok := routes.Parse(p, sp.asn); ok {
 				out = append(out, r)
 			}
+			break
 		}
 	})
 	if err != nil {
