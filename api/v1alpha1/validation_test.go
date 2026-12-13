@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -272,5 +273,33 @@ func TestFabricSubjectLeaderTokenNeverLowers(t *testing.T) {
 	fs.Spec.LeaderToken = 4
 	if err := c.Update(ctx, fs); err != nil {
 		t.Fatalf("a write with a higher token: %v", err)
+	}
+}
+
+// TestNetworkVNIClaimIsTheVNI: a claim is named by its VNI, so the
+// apiserver admits one per VNI; it is immutable.
+func TestNetworkVNIClaimIsTheVNI(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ctx := context.Background()
+	claim := func(name string, vni int32, uid string) *evpnv1alpha1.NetworkVNIClaim {
+		return &evpnv1alpha1.NetworkVNIClaim{ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: evpnv1alpha1.NetworkVNIClaimSpec{VNI: vni, Network: evpnv1alpha1.NetworkReference{Namespace: "ns", Name: "blue", UID: uid}}}
+	}
+	if err := c.Create(ctx, claim("65001", 65002, "u1")); err == nil || !strings.Contains(err.Error(), "name must be the VNI") {
+		t.Fatalf("a claim named after another VNI: %v", err)
+	}
+	if err := c.Create(ctx, claim("70000", 70000, "u1")); err == nil {
+		t.Fatal("a VNI above 65535 was claimed")
+	}
+	ok := claim(evpnv1alpha1.VNIClaimName(65001), 65001, "u1")
+	if err := c.Create(ctx, ok); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, claim("65001", 65001, "u2")); !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("a second claim of the VNI: %v, want AlreadyExists", err)
+	}
+	ok.Spec.Network.UID = "u2"
+	if err := c.Update(ctx, ok); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("changing the claim: %v", err)
 	}
 }

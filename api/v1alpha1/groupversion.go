@@ -3,7 +3,8 @@
 
 // Package v1alpha1 is the evpn.ectobase.dev/v1alpha1 API: the tenant's
 // Network, and the provider's own records: NetworkLease and
-// NetworkAddressClaim (IPAM) and FabricSubject (the backend).
+// NetworkAddressClaim (IPAM), NetworkVNIClaim (VNIs) and FabricSubject
+// (the backend).
 // Central's kube-apiserver serves them as CRDs (config/crd).
 // +kubebuilder:object:generate=true
 // +groupName=evpn.ectobase.dev
@@ -45,6 +46,8 @@ const (
 	ReasonAllocated = "Allocated"
 	// ReasonVNIRangeExhausted: every VNI of the range is taken.
 	ReasonVNIRangeExhausted = "VNIRangeExhausted"
+	// ReasonVNIConflict: the Network's VNI is claimed by another Network.
+	ReasonVNIConflict = "VNIConflict"
 )
 
 func addKnownTypes(s *runtime.Scheme) error {
@@ -52,6 +55,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&Network{}, &NetworkList{},
 		&NetworkLease{}, &NetworkLeaseList{},
 		&NetworkAddressClaim{}, &NetworkAddressClaimList{},
+		&NetworkVNIClaim{}, &NetworkVNIClaimList{},
 		&FabricSubject{}, &FabricSubjectList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
