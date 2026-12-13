@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -375,4 +376,33 @@ func TestUnfenceNeverBringsAFencedHolderBack(t *testing.T) {
 	expectRoutes(t, rec)
 	must(t, commit(b, "a2", 2, active, nodeB))
 	expectRoutes(t, rec, route(nodeB, 2, routes.PrefActive))
+}
+
+// TestNoVerbWhileNotLeading (re-review I1): a backend whose process may no
+// longer lead (Config.Leading fails: a pause past the lease's renewal)
+// refuses every verb before it writes, and its Run originates nothing new.
+func TestNoVerbWhileNotLeading(t *testing.T) {
+	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
+	var leading atomic.Bool
+	leading.Store(true)
+	b, err := New(context.Background(), Config{Store: st, Originator: rec, Leading: func() error {
+		if !leading.Load() {
+			return errors.New("the lease was last renewed 12s ago")
+		}
+		return nil
+	}})
+	must(t, err)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	leading.Store(false)
+	puts := st.puts
+	if err := commit(b, "a2", 2, target, nodeB); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Commit while not leading: %v, want Unavailable", err)
+	}
+	if _, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, HostAddresses: []string{nodeA}}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Fence while not leading: %v, want Unavailable", err)
+	}
+	if st.puts != puts {
+		t.Fatalf("%d writes while not leading", st.puts-puts)
+	}
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
 }

@@ -13,6 +13,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -113,15 +114,24 @@ func (s *Subject) routes() []routes.Route {
 // (its version is not the one it was read at), or created.
 var ErrConflict = errors.New("stored by someone else")
 
+// ErrDeposed is a write the store refused because a newer leader (a
+// higher leader token) wrote the subject: this process is not the leader
+// any more, whatever it believes.
+var ErrDeposed = errors.New("deposed: a newer leader's token is stored")
+
 // Store keeps the backend's subjects durably.
 type Store interface {
 	// Get returns the stored subject of key (machine_id/interface), nil if
 	// there is none.
 	Get(ctx context.Context, key string) (*Subject, error)
-	// List returns every stored subject.
-	List(ctx context.Context) ([]*Subject, error)
+	// Claim returns every stored subject, each stamped with the writer's
+	// leader token first: once it returned, a write of any of them by a
+	// writer with a lower token is refused. ErrDeposed if one has a higher
+	// token.
+	Claim(ctx context.Context) ([]*Subject, error)
 	// Put stores s, created or updated, and returns it as stored. An update
-	// is conditional on the version s was read at: ErrConflict if not.
+	// is conditional on the version s was read at: ErrConflict if not;
+	// ErrDeposed if a newer leader wrote it.
 	Put(ctx context.Context, s *Subject) (*Subject, error)
 }
 
@@ -150,7 +160,8 @@ func (m *MemoryStore) Get(_ context.Context, key string) (*Subject, error) {
 	return nil, nil
 }
 
-func (m *MemoryStore) List(context.Context) ([]*Subject, error) {
+// Claim returns every subject: a MemoryStore has one writer.
+func (m *MemoryStore) Claim(context.Context) ([]*Subject, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []*Subject
@@ -184,9 +195,10 @@ type CRDStore struct {
 	Client    client.Client
 	Namespace string
 	// LeaderToken is written into every FabricSubject: the leader's fencing
-	// token (the leader-election Lease's leaseTransitions when it became the
-	// leader). The apiserver refuses a write with a token below the stored
-	// one, so a deposed leader cannot undo its successor's writes.
+	// token (NextLeaderToken, drawn when it became the leader). The
+	// apiserver refuses an update with a token below the stored one, so a
+	// deposed leader cannot write a subject its successor claimed (Claim)
+	// or wrote.
 	LeaderToken int64
 }
 
@@ -209,20 +221,67 @@ func (c *CRDStore) Get(ctx context.Context, key string) (*Subject, error) {
 	return fromObject(obj)
 }
 
-func (c *CRDStore) List(ctx context.Context) ([]*Subject, error) {
+// Claim lists the FabricSubjects and stamps each with LeaderToken where its
+// stored token is lower (an update at the version read, read again and
+// retried on a conflict). Once it returned, the apiserver refuses every
+// update of them by a writer with a lower token (the CRD's rule).
+func (c *CRDStore) Claim(ctx context.Context) ([]*Subject, error) {
 	var list evpnv1alpha1.FabricSubjectList
 	if err := c.Client.List(ctx, &list, client.InNamespace(c.Namespace)); err != nil {
 		return nil, err
 	}
 	out := make([]*Subject, 0, len(list.Items))
 	for i := range list.Items {
-		s, err := fromObject(&list.Items[i])
+		obj, err := c.stamp(ctx, &list.Items[i])
+		if err != nil {
+			return nil, err
+		}
+		if obj == nil {
+			continue // deleted meanwhile
+		}
+		s, err := fromObject(obj)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// stamp writes LeaderToken into obj unless it has it (or a higher one:
+// ErrDeposed), and returns it as stored; nil if it is gone.
+func (c *CRDStore) stamp(ctx context.Context, obj *evpnv1alpha1.FabricSubject) (*evpnv1alpha1.FabricSubject, error) {
+	for attempt := 0; ; attempt++ {
+		if obj.Spec.LeaderToken > c.LeaderToken {
+			return nil, fmt.Errorf("FabricSubject %s has leader token %d, this writer %d: %w", obj.Name, obj.Spec.LeaderToken, c.LeaderToken, ErrDeposed)
+		}
+		if obj.Spec.LeaderToken == c.LeaderToken {
+			return obj, nil
+		}
+		next := obj.DeepCopy()
+		next.Spec.LeaderToken = c.LeaderToken
+		err := c.Client.Update(ctx, next)
+		if err == nil {
+			return next, nil
+		}
+		if deposed(err) {
+			return nil, fmt.Errorf("FabricSubject %s: %w: %w", obj.Name, ErrDeposed, err)
+		}
+		if !apierrors.IsConflict(err) || attempt >= 10 {
+			return nil, fmt.Errorf("FabricSubject %s: stamping the leader token: %w", obj.Name, err)
+		}
+		obj = &evpnv1alpha1.FabricSubject{}
+		if err := c.Client.Get(ctx, client.ObjectKeyFromObject(next), obj); apierrors.IsNotFound(err) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// deposed reports whether err is the CRD's refusal of a lower leader token.
+func deposed(err error) bool {
+	return apierrors.IsInvalid(err) && strings.Contains(err.Error(), "leader token never lowers")
 }
 
 func (c *CRDStore) Put(ctx context.Context, s *Subject) (*Subject, error) {
@@ -238,6 +297,9 @@ func (c *CRDStore) Put(ctx context.Context, s *Subject) (*Subject, error) {
 		err = c.Client.Update(ctx, obj)
 	}
 	if err != nil {
+		if deposed(err) {
+			return nil, fmt.Errorf("subject %s: %w: %w", s.Key(), ErrDeposed, err)
+		}
 		if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
 			return nil, fmt.Errorf("subject %s: %w (two backends?): %w", s.Key(), ErrConflict, err)
 		}

@@ -13,6 +13,14 @@
 // A Fence withdraws every route of the subject at or below its epoch and,
 // with host_addresses, suppresses every attachment whose node is one of
 // them, for good: hosts never originate, so this cuts a lost host off.
+//
+// One backend writes at a time: the leader's, with its leader token
+// (NextLeaderToken). New stamps the token on every stored subject before
+// it serves (Store.Claim), so the previous leader's writes of them are
+// refused from then on (it is Deposed at its first refused write); Run
+// reads every subject again each ResyncInterval, adopting any another
+// writer created; and with Config.Leading every verb first checks that
+// the process still leads.
 package fabric
 
 import (
@@ -58,6 +66,11 @@ type Config struct {
 	// changed. Default 10 s.
 	ResyncInterval time.Duration
 	Log            *slog.Logger
+	// Leading, when set, reports whether this process may still act as the
+	// leader (nil: it may). Every verb, and every resync, asks it first: a
+	// process that was paused past its lease's renewal refuses to write or
+	// originate before its leader election noticed.
+	Leading func() error
 }
 
 // Backend is the NetworkRuntime server.
@@ -73,12 +86,19 @@ type Backend struct {
 	// stale are the keys of subjects to read again before their next use: a
 	// write of theirs failed.
 	stale map[string]bool
+
+	// deposed is closed when the store refused a write for a newer
+	// leader's token (ErrDeposed).
+	deposed     chan struct{}
+	deposedOnce sync.Once
 }
 
-// New loads every subject from the store and originates their routes, so a
-// restarted backend serves only once its speaker holds its state again. A
-// route the speaker refuses does not stop it (Run retries it); a verb of
-// that route's subject is Unavailable until the speaker holds it.
+// New claims every subject in the store (Store.Claim: each is stamped with
+// this leader's token, so a deposed leader cannot write any of them any
+// more) and originates their routes, so a restarted backend serves only
+// once its speaker holds its state again. A route the speaker refuses does
+// not stop it (Run retries it); a verb of that route's subject is
+// Unavailable until the speaker holds it.
 func New(ctx context.Context, cfg Config) (*Backend, error) {
 	if cfg.Store == nil || cfg.Originator == nil {
 		return nil, errors.New("fabric: Store and Originator are required")
@@ -93,19 +113,66 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		cfg:      cfg,
 		subjects: map[string]*Subject{},
 		stale:    map[string]bool{},
+		deposed:  make(chan struct{}),
 		identity: identity.Server{Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName}},
 	}
-	all, err := cfg.Store.List(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("fabric: loading the subjects: %w", err)
+	if err := b.leading(); err != nil {
+		return nil, fmt.Errorf("fabric: %w", err)
 	}
-	for _, s := range all {
-		b.subjects[s.Key()] = s
-	}
-	if err := b.sync(ctx); err != nil {
-		cfg.Log.Error("originating the restored routes", "error", err)
+	if err := b.load(ctx); err != nil {
+		return nil, fmt.Errorf("fabric: claiming the subjects: %w", err)
 	}
 	return b, nil
+}
+
+// Deposed is closed once the store refused a write because a newer leader
+// wrote: the process must stop acting as the leader.
+func (b *Backend) Deposed() <-chan struct{} { return b.deposed }
+
+// leading reports whether the process may still act as the leader.
+func (b *Backend) leading() error {
+	select {
+	case <-b.deposed:
+		return ErrDeposed
+	default:
+	}
+	if b.cfg.Leading == nil {
+		return nil
+	}
+	if err := b.cfg.Leading(); err != nil {
+		return fmt.Errorf("not the leader: %w", err)
+	}
+	return nil
+}
+
+// failed notes a store error: ErrDeposed deposes the backend.
+func (b *Backend) failed(err error) {
+	if errors.Is(err, ErrDeposed) {
+		b.deposedOnce.Do(func() {
+			b.cfg.Log.Error("a newer leader wrote the fabric's state: this process is deposed and refuses every verb", "reason", "Deposed", "error", err)
+			close(b.deposed)
+		})
+	}
+}
+
+// load claims every stored subject (Store.Claim), takes them as its own
+// state, the subjects another writer created or changed included, and
+// originates their routes. Called with mu held, or before b is shared.
+func (b *Backend) load(ctx context.Context) error {
+	all, err := b.cfg.Store.Claim(ctx)
+	if err != nil {
+		b.failed(err)
+		return err
+	}
+	subjects := make(map[string]*Subject, len(all))
+	for _, s := range all {
+		subjects[s.Key()] = s
+	}
+	b.subjects, b.stale = subjects, map[string]bool{}
+	if err := b.sync(ctx); err != nil {
+		b.cfg.Log.Error("originating the stored routes", "error", err)
+	}
+	return nil
 }
 
 // Register installs the backend and its Identity on s.
@@ -114,9 +181,12 @@ func (b *Backend) Register(s *grpc.Server) {
 	networkruntimev1alpha1.RegisterNetworkRuntimeServer(s, b)
 }
 
-// Run syncs the routes every ResyncInterval until ctx is done, so a sync
-// that failed after a state change is retried, and reads stale subjects
-// again.
+// Run, every ResyncInterval until ctx is done, claims and reads every
+// subject again (load) and syncs the routes: a sync that failed after a
+// state change is retried, stale subjects are read again, and a subject
+// another writer created meanwhile (a deposed leader's create, which no
+// token can refuse) is adopted, stamped and originated. While the process
+// may not lead (Config.Leading) it does nothing.
 func (b *Backend) Run(ctx context.Context) {
 	t := time.NewTicker(b.cfg.ResyncInterval)
 	defer t.Stop()
@@ -126,13 +196,13 @@ func (b *Backend) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			b.mu.Lock()
-			for key := range b.stale {
-				if err := b.refresh(ctx, key); err != nil {
-					b.cfg.Log.Error("reading a subject again", "subject", key, "error", err)
+			if err := b.leading(); err != nil {
+				b.cfg.Log.Warn("not resyncing", "error", err)
+			} else if err := b.load(ctx); err != nil {
+				b.cfg.Log.Error("reading the subjects again", "error", err)
+				if err := b.sync(ctx); err != nil {
+					b.cfg.Log.Error("syncing the fabric's routes", "error", err)
 				}
-			}
-			if err := b.sync(ctx); err != nil {
-				b.cfg.Log.Error("syncing the fabric's routes", "error", err)
 			}
 			b.mu.Unlock()
 		}
@@ -180,6 +250,9 @@ func subjectKey(s *corev1alpha1.NetworkSubject) (machineID, iface string, err er
 func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*subject.Tracker, *Subject) error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.leading(); err != nil {
+		return status.Errorf(codes.Unavailable, "%v", err)
+	}
 	key := machineID + "/" + iface
 	if b.stale[key] {
 		if err := b.refresh(ctx, key); err != nil {
@@ -220,6 +293,7 @@ func (b *Backend) store(ctx context.Context, s *Subject) error {
 	stored, err := b.cfg.Store.Put(ctx, s)
 	if err != nil {
 		b.stale[s.Key()] = true
+		b.failed(err)
 		return err
 	}
 	b.subjects[s.Key()] = stored
@@ -453,6 +527,9 @@ func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.leading(); err != nil {
+		return status.Errorf(codes.Unavailable, "%v", err)
+	}
 	var fenced []*Subject
 	for _, cur := range b.subjects {
 		next := cur.clone()
