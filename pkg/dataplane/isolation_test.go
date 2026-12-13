@@ -4,6 +4,7 @@
 package dataplane
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -14,10 +15,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/insomniacslk/dhcp/dhcpv4"
+	"github.com/insomniacslk/dhcp/dhcpv4/nclient4"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/userns"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/dhcpd"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
@@ -388,6 +392,67 @@ func TestGuard(t *testing.T) {
 		}
 		if seen != c.pass {
 			t.Errorf("%s: passed %v, want %v", c.name, seen, c.pass)
+		}
+	}
+}
+
+// TestDHCPThroughTheGuard: the DHCP server on a guarded port reads what
+// the guard then drops: the guest gets its lease and renews it by unicast
+// to the server identifier, while none of its DHCP frames, nor its ARP for
+// the server, reach the bridge's other ports.
+func TestDHCPThroughTheGuard(t *testing.T) {
+	userns.Require(t)
+	h := netnsProc(t)
+	in(t, h, func() { must(t, Netlink{}.EnsureVNI(50, netip.MustParseAddr("192.0.2.1"), 1450)) })
+	g := addGuest(t, h, 50, "gd", "02:ec:00:00:00:05", "10.1.0.5", true)
+	o := addGuest(t, h, 50, "go", "02:ec:00:00:00:0f", "10.1.0.15", false)
+	var srv *dhcpd.Server
+	in(t, h, func() {
+		mac, _ := net.ParseMAC(g.mac)
+		var err error
+		srv, err = dhcpd.Serve(g.port, dhcpd.Lease{MAC: mac, Prefix: netip.MustParsePrefix("10.1.0.5/24"), MTU: 1450, ServerMAC: serverMAC}, nil)
+		must(t, err)
+	})
+	t.Cleanup(func() { _ = srv.Close() })
+	fd := capture(t, o.pid, "eth0")
+	if out, err := run(t, g.pid, "ip", "addr", "flush", "dev", "eth0"); err != nil {
+		t.Fatal(out)
+	}
+	in(t, g.pid, func() {
+		c, err := nclient4.New("eth0", nclient4.WithTimeout(2*time.Second), nclient4.WithRetry(2))
+		must(t, err)
+		defer func() { _ = c.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		l, err := c.Request(ctx)
+		if err != nil || !l.ACK.YourIPAddr.Equal(net.IPv4(10, 1, 0, 5)) {
+			t.Fatalf("the guest got no lease through the guard: %v, %v", l, err)
+		}
+	})
+	if out, err := run(t, g.pid, "ip", "addr", "add", "10.1.0.5/24", "dev", "eth0"); err != nil {
+		t.Fatal(out)
+	}
+	in(t, g.pid, func() {
+		s, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+		must(t, err)
+		defer func() { _ = unix.Close(s) }()
+		must(t, unix.Bind(s, &unix.SockaddrInet4{Port: 68, Addr: [4]byte{10, 1, 0, 5}}))
+		must(t, unix.SetsockoptTimeval(s, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 3}))
+		mac, _ := net.ParseMAC(g.mac)
+		req, _ := dhcpv4.New(dhcpv4.WithHwAddr(mac), dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest), dhcpv4.WithClientIP(net.IPv4(10, 1, 0, 5)))
+		must(t, unix.Sendto(s, req.ToBytes(), 0, &unix.SockaddrInet4{Port: 67, Addr: [4]byte{10, 1, 0, 1}}))
+		buf := make([]byte, 1500)
+		n, _, err := unix.Recvfrom(s, buf, 0)
+		if err != nil {
+			t.Fatalf("the guest's RENEW got no reply through the guard: %v", err)
+		}
+		if ack, err := dhcpv4.FromBytes(buf[:n]); err != nil || ack.MessageType() != dhcpv4.MessageTypeAck {
+			t.Fatalf("RENEW: %v, %v", ack, err)
+		}
+	})
+	for _, f := range frames(fd, 200*time.Millisecond) {
+		if len(f) >= 14 && net.HardwareAddr(f[6:12]).String() == g.mac {
+			t.Errorf("a frame of the guest's DHCP reached the bridge's other port: % x", f[:min(len(f), 64)])
 		}
 	}
 }

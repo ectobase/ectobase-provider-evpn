@@ -169,7 +169,7 @@ func lease(a Attachment) (dhcpd.Lease, error) {
 	if err != nil {
 		return dhcpd.Lease{}, err
 	}
-	return dhcpd.Lease{MAC: hw, Prefix: prefix, MTU: uint16(a.Context.MTU)}, nil
+	return dhcpd.Lease{MAC: hw, Prefix: prefix, MTU: uint16(a.Context.MTU), ServerMAC: ServerMAC(a.Context.VNI)}, nil
 }
 
 // plumb makes a's VNI devices, tap and DHCP server exist. Idempotent.
