@@ -1,0 +1,163 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Command ectobase-evpn-controller is the evpn provider's central
+// component (pkg/controller): the Network controller and, on the leader,
+// the NetworkRuntime backend with its speaker and core's networkpoollet.
+// It runs against central's kube-apiserver, where the operator applied
+// config/crd/bases and the permissions of
+// deploy/rbac/ectobase-evpn-controller.yaml.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/ectobase/ectobase-provider-evpn/internal/cliflag"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
+)
+
+// maxRestartTime is the largest graceful-restart time BGP can carry (12
+// bits, RFC 4724).
+const maxRestartTime = 4095
+
+type config struct {
+	kubeconfig string
+	options    controller.Options
+	level      slog.Level
+}
+
+// parseVNIRange parses FIRST-LAST.
+func parseVNIRange(s string) (controller.VNIRange, error) {
+	a, b, ok := strings.Cut(s, "-")
+	first, err1 := strconv.ParseInt(a, 10, 32)
+	last, err2 := strconv.ParseInt(b, 10, 32)
+	if !ok || err1 != nil || err2 != nil || first < 1 || last < first || last > 65535 {
+		return controller.VNIRange{}, fmt.Errorf("--vni-range %q: want FIRST-LAST within 1-65535", s)
+	}
+	return controller.VNIRange{First: int32(first), Last: int32(last)}, nil
+}
+
+func parseFlags(args []string) (*config, error) {
+	fs := flag.NewFlagSet("ectobase-evpn-controller", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	c := &config{}
+	o := &c.options
+	var vnis, passwordFile string
+	var rrs cliflag.Strings
+	var asn, grt, hold, keepalive, ttlHops uint
+	var fabricMTU int
+	var leaderElect bool
+	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Central's kubeconfig; empty uses the in-cluster config or $KUBECONFIG.")
+	fs.StringVar(&vnis, "vni-range", "10000-19999", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
+	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the MachinePools whose hosts run the agent.")
+	fs.IntVar(&fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
+	fs.StringVar(&o.Namespace, "namespace", controller.DefaultNamespace, "Namespace of the FabricSubjects and the leader-election Lease.")
+	fs.StringVar(&o.Speaker.RouterID, "router-id", "", "The backend speaker's BGP identifier (an IPv4 address). Required.")
+	fs.StringVar(&o.Speaker.LocalAddress, "bgp-local-address", "", "Source address of the backend's BGP sessions: an --originator of every reflector. Required.")
+	fs.Var(&rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
+	fs.UintVar(&asn, "asn", rr.DefaultASN, "The fabric's AS.")
+	fs.UintVar(&grt, "bgp-graceful-restart-time", controller.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095): how long the reflectors keep a lost leader's routes.")
+	fs.UintVar(&hold, "bgp-hold-time", controller.DefaultHoldTime, "BGP hold time in seconds, at least 3.")
+	fs.UintVar(&keepalive, "bgp-keepalive", controller.DefaultKeepalive, "BGP keepalive interval in seconds, 1 to a third of the hold time.")
+	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line); the reflectors' and every speaker's must be the same. Default: none.")
+	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
+	fs.StringVar(&o.RuntimeEndpoint, "runtime-endpoint", controller.DefaultRuntimeEndpoint, "Unix socket of the in-process NetworkRuntime backend.")
+	fs.DurationVar(&o.ResyncInterval, "resync-interval", 10*time.Second, "How often grants are committed again and the routes synced.")
+	fs.BoolVar(&leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkpoollet.")
+	fs.StringVar(&o.MetricsBindAddress, "metrics-bind-address", "0", "Metrics address; 0 disables them.")
+	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	var err error
+	if o.VNIs, err = parseVNIRange(vnis); err != nil {
+		return nil, err
+	}
+	if o.Speaker.RouterID == "" || o.Speaker.LocalAddress == "" || len(rrs) == 0 {
+		return nil, errors.New("--router-id, --bgp-local-address and --rr are required")
+	}
+	if asn == 0 || asn > math.MaxUint32 {
+		return nil, fmt.Errorf("--asn %d: not an AS number (1..%d)", asn, uint64(math.MaxUint32))
+	}
+	if grt == 0 || grt > maxRestartTime {
+		return nil, fmt.Errorf("--bgp-graceful-restart-time %d: want 1..%d", grt, maxRestartTime)
+	}
+	if hold < 3 || hold > 65535 {
+		return nil, fmt.Errorf("--bgp-hold-time %d: want 3..65535", hold)
+	}
+	if keepalive == 0 || keepalive > hold/3 {
+		return nil, fmt.Errorf("--bgp-keepalive %d: want 1 to a third of --bgp-hold-time %d", keepalive, hold)
+	}
+	if ttlHops > 254 {
+		return nil, fmt.Errorf("--ttl-security-hops %d: want 0..254", ttlHops)
+	}
+	if fabricMTU < 1 || fabricMTU > math.MaxInt32 {
+		return nil, fmt.Errorf("--fabric-mtu %d: out of range", fabricMTU)
+	}
+	if o.Speaker.Password, err = cliflag.PasswordFile(passwordFile); err != nil {
+		return nil, fmt.Errorf("--bgp-password-file: %w", err)
+	}
+	o.Speaker.RRs, o.Speaker.ASN, o.Speaker.GracefulRestartTime = rrs, uint32(asn), uint32(grt)
+	o.Speaker.HoldTime, o.Speaker.KeepaliveInterval, o.Speaker.TTLSecurityHops = uint64(hold), uint64(keepalive), uint8(ttlHops)
+	o.FabricMTU, o.DisableLeaderElection = int32(fabricMTU), !leaderElect
+	return c, nil
+}
+
+func restConfig(kubeconfig string) (*rest.Config, error) {
+	if kubeconfig != "" {
+		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+	}
+	return ctrl.GetConfig()
+}
+
+func main() { os.Exit(runMain(os.Args[1:])) }
+
+func runMain(args []string) int {
+	c, err := parseFlags(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-19999] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--kubeconfig=PATH] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: c.level}))
+	// Loaded before the signal handler, which a process may set up once.
+	if _, err := restConfig(c.kubeconfig); err != nil {
+		log.Error("loading central's kubeconfig", "error", err)
+		return 1
+	}
+	if err := run(ctrl.SetupSignalHandler(), c, log); err != nil {
+		log.Error("running the controller", "error", err)
+		return 1
+	}
+	return 0
+}
+
+// run runs the controller against central until ctx ends or it loses its
+// leadership.
+func run(ctx context.Context, c *config, log *slog.Logger) error {
+	cfg, err := restConfig(c.kubeconfig)
+	if err != nil {
+		return fmt.Errorf("loading central's kubeconfig: %w", err)
+	}
+	o := c.options
+	o.Config, o.Log = cfg, log
+	return controller.Run(ctx, o)
+}

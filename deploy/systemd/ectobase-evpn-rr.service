@@ -1,0 +1,32 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example unit of a fabric route reflector; run two, on two machines, and
+# give both to every agent and controller (--rr). --clients are the
+# prefixes the hosts connect from; --originator each controller replica's
+# --bgp-local-address: after a start the reflector sends nothing until the
+# originators sent their routes, so no agent takes it for an empty fabric
+# (or until --deferral-time ran out; replicas that are followers run no
+# speaker, so after a restart it may wait that long). On a stop it exits
+# without notifying its peers, which keep its routes for the
+# graceful-restart time: a restart blackholes nothing.
+#
+# --hold-time=9 --keepalive=3 notice a dead agent or controller in 9 s
+# (the controller's speaker runs the same timers by default). The
+# reflector rejects every route a client sends; only the originators'
+# are reflected. --bgp-password-file (TCP-MD5, one line, readable by root
+# only) and --ttl-security-hops (GTSM; 1: directly connected) authenticate
+# the sessions: every agent, controller replica and reflector of the
+# fabric needs the same password, and GTSM on all of them or none.
+
+[Unit]
+Description=ectobase evpn route reflector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ectobase-evpn-rr --router-id=192.0.2.1 --clients=192.0.2.0/24 --originator=192.0.2.21 --originator=192.0.2.22 --hold-time=9 --keepalive=3 --bgp-password-file=/etc/ectobase/evpn-bgp-password --ttl-security-hops=1
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,357 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
+
+	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
+)
+
+func TestFlags(t *testing.T) {
+	c, err := parseFlags([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--vni-range=100-199", "--leader-elect=false", "--fabric=f1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := c.options
+	if o.VNIs != (controller.VNIRange{First: 100, Last: 199}) || !o.DisableLeaderElection || o.Fabric != "f1" || o.FabricMTU != 1500 ||
+		o.Speaker.RouterID != "10.255.0.2" || o.Speaker.LocalAddress != "10.0.0.21" || len(o.Speaker.RRs) != 1 || o.Namespace != controller.DefaultNamespace || o.Speaker.ASN != 65000 {
+		t.Fatalf("options %+v", o)
+	}
+	// The controller's short timers by default; no auth unless asked.
+	if o.Speaker.GracefulRestartTime != controller.DefaultGracefulRestartTime || o.Speaker.HoldTime != controller.DefaultHoldTime ||
+		o.Speaker.KeepaliveInterval != controller.DefaultKeepalive || o.Speaker.Password != "" || o.Speaker.TTLSecurityHops != 0 {
+		t.Fatalf("speaker %+v", o.Speaker)
+	}
+	// controller.Run sets Restarting and OriginateOnly itself; the binary
+	// never makes the backend's speaker receive-only.
+	if o.Speaker.ReceiveOnly {
+		t.Fatalf("speaker %+v: receive-only", o.Speaker)
+	}
+	ok := []string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}
+	with := func(extra ...string) []string { return append(slices.Clone(ok), extra...) }
+	if c, err := parseFlags(with("--asn=4200000001")); err != nil || c.options.Speaker.ASN != 4200000001 {
+		t.Fatalf("a four-octet AS: %+v, %v", c, err)
+	}
+	if c, err := parseFlags(with("--bgp-graceful-restart-time=60", "--bgp-hold-time=30", "--bgp-keepalive=10")); err != nil ||
+		c.options.Speaker.GracefulRestartTime != 60 || c.options.Speaker.HoldTime != 30 || c.options.Speaker.KeepaliveInterval != 10 {
+		t.Fatalf("timers: %+v, %v", c, err)
+	}
+	pw := filepath.Join(t.TempDir(), "pw")
+	if err := os.WriteFile(pw, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := parseFlags(with("--bgp-password-file="+pw, "--ttl-security-hops=2")); err != nil ||
+		c.options.Speaker.Password != "s3cret" || c.options.Speaker.TTLSecurityHops != 2 {
+		t.Fatalf("auth: %+v, %v", c, err)
+	}
+	for _, bad := range [][]string{
+		{"--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"},
+		{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21"},
+		{"--router-id=10.255.0.2", "--rr=10.0.0.1"},
+		with("--vni-range=0-10"),
+		with("--vni-range=10-70000"),
+		with("--vni-range=20-10"),
+		with("--asn=0"),
+		with("--asn=4294967296"),
+		with("--bgp-graceful-restart-time=0"),
+		with("--bgp-graceful-restart-time=4096"),
+		with("--bgp-hold-time=2"),
+		with("--bgp-hold-time=9", "--bgp-keepalive=4"),
+		with("--bgp-keepalive=0"),
+		with("--bgp-password-file=/nonexistent"),
+		with("--ttl-security-hops=255"),
+		with("--graceful-restart-time=30"), // renamed --bgp-graceful-restart-time
+		{"--what"},
+	} {
+		if _, err := parseFlags(bad); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+}
+
+var central struct {
+	once sync.Once
+	c    *centraltest.Central
+	out  bytes.Buffer
+	err  error
+}
+
+// TestMain stops central if a test started it.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if central.c != nil {
+		if err := central.c.Stop(); err != nil {
+			fmt.Fprintln(os.Stderr, "stopping central:", err)
+		}
+	}
+	os.Exit(code)
+}
+
+func startCentral(t *testing.T) *centraltest.Central {
+	t.Helper()
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Fatal("KUBEBUILDER_ASSETS is not set: run the tests with make test")
+	}
+	central.once.Do(func() { central.c, central.err = centraltest.Start(io.Discard) })
+	if central.err != nil {
+		t.Fatal(central.err)
+	}
+	return central.c
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(60 * time.Second); !cond(); time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// applyRBAC creates deploy/rbac/ectobase-evpn-controller.yaml's objects
+// with ns in place of its namespace, and returns its ServiceAccount's user.
+func applyRBAC(t *testing.T, c client.Client, ns string) string {
+	t.Helper()
+	b, err := os.ReadFile("../../deploy/rbac/ectobase-evpn-controller.yaml")
+	must(t, err)
+	b = bytes.ReplaceAll(b, []byte(controller.DefaultNamespace), []byte(ns))
+	d := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(b), 4096)
+	var sa string
+	for {
+		u := &unstructured.Unstructured{}
+		if err := d.Decode(&u.Object); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if len(u.Object) == 0 {
+			continue
+		}
+		if u.GetKind() == "ClusterRole" || u.GetKind() == "ClusterRoleBinding" {
+			u.SetName(u.GetName() + "-" + ns) // cluster-scoped: one per test
+			if ref, ok := u.Object["roleRef"].(map[string]any); ok && ref["kind"] == "ClusterRole" {
+				ref["name"] = fmt.Sprint(ref["name"]) + "-" + ns
+			}
+		}
+		if u.GetKind() == "ServiceAccount" {
+			sa = "system:serviceaccount:" + u.GetNamespace() + ":" + u.GetName()
+		}
+		must(t, c.Create(context.Background(), u))
+	}
+	if sa == "" {
+		t.Fatal("the RBAC manifest has no ServiceAccount")
+	}
+	return sa
+}
+
+// kubeconfig writes a kubeconfig of central that acts as user.
+func kubeconfig(t *testing.T, cen *centraltest.Central, user string) string {
+	t.Helper()
+	cfg := cen.Config
+	kc := clientcmdapi.NewConfig()
+	kc.Clusters["central"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
+	kc.AuthInfos["controller"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user}
+	kc.Contexts["central"] = &clientcmdapi.Context{Cluster: "central", AuthInfo: "controller"}
+	kc.CurrentContext = "central"
+	p := filepath.Join(t.TempDir(), "kubeconfig")
+	must(t, clientcmd.WriteToFile(*kc, p))
+	return p
+}
+
+// TestRunDrivesTheFabricWithItsRBAC runs the controller as the binary
+// does, with --kubeconfig acting as the ServiceAccount of the example RBAC
+// manifest (and only its permissions), leader election in --namespace,
+// and a reflector that wants a password and GTSM: a Network gets its VNI,
+// a grant is prepared and, once bound, its route reaches a host through
+// the reflector; a Fence with the host's address is enforced and leaves
+// no route; the deleted grant releases its lease.
+func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
+	cen := startCentral(t)
+	c, ctx := cen.Client, context.Background()
+	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "evpn-"}}
+	must(t, c.Create(ctx, nsObj))
+	ns := nsObj.Name
+	user := applyRBAC(t, c, ns)
+
+	const password = "fabric-secret"
+	local, recvAddr := bgptest.Loopback(t), bgptest.Loopback(t)
+	port := bgptest.FreePort(t)
+	reflector, err := rr.Start(ctx, rr.Config{
+		RouterID: "10.255.255.254", ListenAddresses: []string{"127.0.0.1"}, Port: port,
+		Clients: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, Originators: []netip.Addr{netip.MustParseAddr(local)},
+		HoldTime: 9, KeepaliveInterval: 3, DeferralTime: 120, Password: password, TTLSecurityHops: 1,
+	})
+	must(t, err)
+	t.Cleanup(reflector.Stop)
+	rrAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
+	pw := filepath.Join(t.TempDir(), "pw")
+	must(t, os.WriteFile(pw, []byte(password+"\n"), 0o600))
+
+	dir, err := os.MkdirTemp("/tmp", "evpn-ctl-") // unix socket paths are short
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user), "--namespace=" + ns, "--vni-range=2000-2099",
+		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
+		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s"})
+	must(t, err)
+	runCtx, cancel := context.WithCancel(ctx)
+	// done is closed when run returned; runErr is what it returned.
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = run(runCtx, cfg, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(60 * time.Second):
+			t.Error("run did not return")
+		}
+	})
+	running := func() {
+		t.Helper()
+		select {
+		case <-done:
+			t.Fatalf("the controller stopped: %v", runErr)
+		default:
+		}
+	}
+	host := bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, ReceiveOnly: true,
+		Password: password, TTLSecurityHops: 1, HoldTime: 9, KeepaliveInterval: 3})
+
+	must(t, c.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
+	eventually(t, "blue Ready", func() bool {
+		running()
+		n := &evpnv1alpha1.Network{}
+		return c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "blue"}, n) == nil && meta.IsStatusConditionTrue(n.Status.Conditions, evpnv1alpha1.ConditionReady)
+	})
+
+	na := &runtimev1alpha1.NetworkAttachment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1.eth0", Labels: map[string]string{
+			runtimev1alpha1.LabelProvider: "evpn", runtimev1alpha1.LabelMachine: "web",
+			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelEpoch: "1",
+		}},
+		Spec: runtimev1alpha1.NetworkAttachmentSpec{
+			ClassName: "evpn", InstanceName: "web.e1", Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
+			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
+			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
+		},
+	}
+	must(t, c.Create(ctx, na))
+	eventually(t, "the grant Ready", func() bool {
+		running()
+		return c.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.Phase == runtimev1alpha1.GrantPhaseReady
+	})
+	gctx, err := evpncontext.Decode(na.Status.Context)
+	must(t, err)
+	if gctx.IP != "10.10.0.2" || gctx.VNI < 2000 || gctx.VNI > 2099 || gctx.MTU != 1450 {
+		t.Fatalf("context %+v", gctx)
+	}
+	// The broker reflects the host's binding.
+	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).
+		WithStatus(runtimeac.NetworkAttachmentStatus().WithBinding(runtimeac.NetworkBinding().WithNode("192.0.2.1").WithMac(gctx.MAC).WithEpoch(1)))
+	must(t, c.Status().Apply(ctx, obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership))
+	want := routes.Sorted(routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.1", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}}))
+	var got []routes.Route
+	eventually(t, "the grant's routes at the host", func() bool {
+		running()
+		got, _ = host.Routes(ctx)
+		return reflect.DeepEqual(got, want)
+	})
+
+	// The host is lost: the Fence of epoch 1, with its address.
+	f := &runtimev1alpha1.Fence{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1", Labels: map[string]string{
+			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelEpoch: "1"}},
+		Spec: runtimev1alpha1.FenceSpec{
+			MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: 1, Reason: runtimev1alpha1.FenceReasonHostLost,
+			Network: &runtimev1alpha1.FenceNetwork{MachineUID: "m-web", UpToEpoch: 1, Interfaces: []string{"eth0"},
+				Classes: []runtimev1alpha1.FenceNetworkClass{{Class: "evpn", Interfaces: []string{"eth0"}}}},
+			Enforcers: []string{"evpn"}, HostAddresses: []string{"192.0.2.1"},
+		},
+	}
+	must(t, c.Create(ctx, f))
+	eventually(t, "the Fence Enforced by evpn", func() bool {
+		running()
+		if c.Get(ctx, client.ObjectKeyFromObject(f), f) != nil {
+			return false
+		}
+		e := runtimev1alpha1.EnforcerStatus(f, "evpn")
+		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
+	})
+	eventually(t, "no route after the Fence", func() bool {
+		got, err := host.Routes(ctx)
+		return err == nil && len(got) == 0
+	})
+
+	must(t, c.Delete(ctx, na))
+	eventually(t, "the lease released", func() bool {
+		running()
+		var leases evpnv1alpha1.NetworkLeaseList
+		return c.List(ctx, &leases, client.InNamespace(ns)) == nil && len(leases.Items) == 0
+	})
+	// The leader held the Lease in --namespace.
+	lease := &coordinationv1.Lease{}
+	must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: controller.LeaderElectionID}, lease))
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
+		t.Fatalf("the leader-election Lease has no holder: %+v", lease.Spec)
+	}
+}
+
+func TestRunMainExitCodes(t *testing.T) {
+	if code := runMain([]string{"--help"}); code != 0 {
+		t.Errorf("--help: exit %d", code)
+	}
+	if code := runMain([]string{"--router-id=10.255.0.2"}); code != 2 {
+		t.Errorf("missing flags: exit %d", code)
+	}
+	if code := runMain([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--kubeconfig=/nonexistent"}); code != 1 {
+		t.Errorf("a missing kubeconfig: exit %d", code)
+	}
+}

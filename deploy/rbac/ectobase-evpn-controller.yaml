@@ -1,0 +1,109 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example permissions of ectobase-evpn-controller on central, for the
+# ServiceAccount ectobase-evpn-controller in its --namespace
+# (ectobase-evpn-system; replace it throughout if you run another). Bind
+# them to whatever identity the controller's --kubeconfig has instead, if
+# it is not this ServiceAccount. cmd/ectobase-evpn-controller's
+# TestRunDrivesTheFabricWithItsRBAC runs the controller with exactly
+# these permissions.
+#
+# Cluster-wide (ClusterRole):
+# - evpn: Networks (in every tenant namespace) and their status, the
+#   NetworkLeases and NetworkAddressClaims of the IPAM, and the
+#   cluster-scoped NetworkVNIClaims;
+# - core's networkpoollet (pkg/networkpoollet's doc): NetworkAttachments,
+#   patched by server-side apply with their status; Fences read and their
+#   status patched (its own enforcer entry); Machines read (get, past the
+#   cache);
+# - events, for the manager's leader-election events.
+# In --namespace only (Role): the FabricSubjects (the backend's state) and
+# the leader-election Lease.
+#
+# Tenants must get none of networkleases, networkaddressclaims,
+# networkvniclaims and fabricsubjects: they are the provider's.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ectobase-evpn-controller
+  namespace: ectobase-evpn-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ectobase-evpn-controller
+rules:
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networks"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networks/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networkleases"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networkaddressclaims"]
+    verbs: ["get", "list", "create", "update", "delete", "deletecollection"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networkvniclaims"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["networkattachments"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["networkattachments/status"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["fences"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["fences/status"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["compute.ectobase.dev"]
+    resources: ["machines"]
+    verbs: ["get"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ectobase-evpn-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ectobase-evpn-controller
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-evpn-controller
+    namespace: ectobase-evpn-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ectobase-evpn-controller
+  namespace: ectobase-evpn-system
+rules:
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["fabricsubjects"]
+    verbs: ["get", "list", "create", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ectobase-evpn-controller
+  namespace: ectobase-evpn-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ectobase-evpn-controller
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-evpn-controller
+    namespace: ectobase-evpn-system
