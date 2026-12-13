@@ -17,7 +17,9 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,11 +243,19 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
+	// Every log record of a request RBAC refused (an informer's watch, say)
+	// fails the test.
+	forbidden := refusals{Handler: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}), n: new(atomic.Int32)}
+	t.Cleanup(func() {
+		if n := forbidden.n.Load(); n > 0 {
+			t.Errorf("the controller logged %d requests its RBAC forbids", n)
+		}
+	})
 	done := make(chan struct{})
 	var runErr error
 	go func() {
 		defer close(done)
-		runErr = run(runCtx, cfg, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		runErr = run(runCtx, cfg, slog.New(forbidden))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -355,4 +365,27 @@ func TestRunMainExitCodes(t *testing.T) {
 	if code := runMain([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--kubeconfig=/nonexistent"}); code != 1 {
 		t.Errorf("a missing kubeconfig: exit %d", code)
 	}
+}
+
+// refusals counts, into n, the records that tell of a forbidden request.
+type refusals struct {
+	slog.Handler
+	n *atomic.Int32
+}
+
+func (r refusals) Handle(ctx context.Context, rec slog.Record) error {
+	text := rec.Message
+	rec.Attrs(func(a slog.Attr) bool { text += " " + a.Value.String(); return true })
+	if strings.Contains(text, "forbidden") {
+		r.n.Add(1)
+	}
+	return r.Handler.Handle(ctx, rec)
+}
+
+func (r refusals) WithAttrs(as []slog.Attr) slog.Handler {
+	return refusals{Handler: r.Handler.WithAttrs(as), n: r.n}
+}
+
+func (r refusals) WithGroup(name string) slog.Handler {
+	return refusals{Handler: r.Handler.WithGroup(name), n: r.n}
 }

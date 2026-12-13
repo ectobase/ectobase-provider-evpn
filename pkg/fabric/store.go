@@ -128,7 +128,16 @@ type Store interface {
 	// leader token first: once it returned, a write of any of them by a
 	// writer with a lower token is refused. ErrDeposed if one has a higher
 	// token.
+	// A subject that cannot be decoded is left out: the error is then its
+	// DecodeError (joined), with every other subject returned all the same.
 	Claim(ctx context.Context) ([]*Subject, error)
+	// Changed returns, like Claim (read as stored, stamped first), the
+	// subjects whose stored version is not the one in known (key to the
+	// version the caller holds) or that known has not, and the keys of
+	// known that are no longer stored. It may start from a cached view; what
+	// it returns, it read as stored.
+	// Undecodable subjects are left out as Claim leaves them out.
+	Changed(ctx context.Context, known map[string]string) (changed []*Subject, gone []string, err error)
 	// Put stores s, created or updated, and returns it as stored. An update
 	// is conditional on the version s was read at: ErrConflict if not;
 	// ErrDeposed if a newer leader wrote it.
@@ -192,7 +201,10 @@ func (m *MemoryStore) Put(_ context.Context, s *Subject) (*Subject, error) {
 
 // CRDStore keeps each subject in a FabricSubject in one namespace.
 type CRDStore struct {
-	Client    client.Client
+	Client client.Client
+	// Cache, when set, is a cached view of the FabricSubjects of Namespace
+	// (an informer): Changed starts from it. Nil: from Client.
+	Cache     client.Reader
 	Namespace string
 	// LeaderToken is written into every FabricSubject: the leader's fencing
 	// token (NextLeaderToken, drawn when it became the leader). The
@@ -231,6 +243,7 @@ func (c *CRDStore) Claim(ctx context.Context) ([]*Subject, error) {
 		return nil, err
 	}
 	out := make([]*Subject, 0, len(list.Items))
+	var errs []error
 	for i := range list.Items {
 		obj, err := c.stamp(ctx, &list.Items[i])
 		if err != nil {
@@ -241,11 +254,12 @@ func (c *CRDStore) Claim(ctx context.Context) ([]*Subject, error) {
 		}
 		s, err := fromObject(obj)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		out = append(out, s)
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // stamp writes LeaderToken into obj unless it has it (or a higher one:
@@ -327,15 +341,163 @@ func toObject(s *Subject, namespace string) (*evpnv1alpha1.FabricSubject, error)
 }
 
 func fromObject(obj *evpnv1alpha1.FabricSubject) (*Subject, error) {
+	if obj.Spec.MachineID == "" || obj.Spec.Interface == "" {
+		return nil, &DecodeError{Name: obj.Name, Err: errors.New("no machineID or interface")}
+	}
 	s := &Subject{MachineID: obj.Spec.MachineID, Interface: obj.Spec.Interface, Attachments: map[string]evpnv1alpha1.FabricAttachment{}, version: obj.ResourceVersion}
 	if obj.Spec.Tracker != nil && len(obj.Spec.Tracker.Raw) > 0 {
 		s.Tracker = &subject.SubjectState{}
 		if err := json.Unmarshal(obj.Spec.Tracker.Raw, s.Tracker); err != nil {
-			return nil, fmt.Errorf("FabricSubject %s: tracker: %w", obj.Name, err)
+			return nil, &DecodeError{Key: keyOf(obj), Name: obj.Name, Err: fmt.Errorf("tracker: %w", err)}
 		}
 	}
 	for _, a := range obj.Spec.Attachments {
 		s.Attachments[a.ID] = a
 	}
 	return s, nil
+}
+
+// DecodeError is a stored subject that cannot be decoded: Claim, Changed
+// and Get leave it out (Get fails), and the backend keeps what it had of
+// it, stale, while it serves every other subject.
+type DecodeError struct {
+	// Key is the subject's key, "" if even that cannot be told.
+	Key, Name string
+	Err       error
+}
+
+func (e *DecodeError) Error() string {
+	return fmt.Sprintf("FabricSubject %s (subject %q) cannot be decoded: %v", e.Name, e.Key, e.Err)
+}
+
+func (e *DecodeError) Unwrap() error { return e.Err }
+
+// undecodable returns the DecodeErrors err carries.
+func undecodable(err error) []*DecodeError {
+	var out []*DecodeError
+	var walk func(error)
+	walk = func(err error) {
+		var d *DecodeError
+		switch {
+		case err == nil:
+		case errors.As(err, &d) && d == err:
+			out = append(out, d)
+		default:
+			if j, ok := err.(interface{ Unwrap() []error }); ok {
+				for _, e := range j.Unwrap() {
+					walk(e)
+				}
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+// onlyUndecodable reports whether err is nothing but DecodeErrors.
+func onlyUndecodable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range j.Unwrap() {
+			if !onlyUndecodable(e) {
+				return false
+			}
+		}
+		return true
+	}
+	var d *DecodeError
+	return errors.As(err, &d) && d == err
+}
+
+func (m *MemoryStore) Changed(_ context.Context, known map[string]string) ([]*Subject, []string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var changed []*Subject
+	for _, k := range slices.Sorted(maps.Keys(m.subjects)) {
+		if v, ok := known[k]; !ok || v != m.subjects[k].version {
+			changed = append(changed, m.subjects[k].clone())
+		}
+	}
+	var gone []string
+	for k := range known {
+		if _, ok := m.subjects[k]; !ok {
+			gone = append(gone, k)
+		}
+	}
+	return changed, gone, nil
+}
+
+// keyOf returns the subject key a FabricSubject's spec names.
+func keyOf(obj *evpnv1alpha1.FabricSubject) string {
+	return obj.Spec.MachineID + "/" + obj.Spec.Interface
+}
+
+// Changed lists the FabricSubjects from Cache (Client if nil). One whose
+// version and leader token are those known needs nothing; any other, and
+// every known one the list has not (a cache behind the backend's own
+// create, or a subject deleted), is read from the apiserver, stamped as
+// Claim stamps, and returned unless it is as known. A cache behind the
+// backend's writes costs reads, never a step back: what is returned was
+// read live.
+func (c *CRDStore) Changed(ctx context.Context, known map[string]string) ([]*Subject, []string, error) {
+	r := c.Cache
+	if r == nil {
+		r = c.Client
+	}
+	var list evpnv1alpha1.FabricSubjectList
+	if err := r.List(ctx, &list, client.InNamespace(c.Namespace)); err != nil {
+		return nil, nil, err
+	}
+	var changed []*Subject
+	var gone []string
+	var errs []error
+	seen := make(map[string]bool, len(list.Items))
+	check := func(key, name string) error {
+		live := &evpnv1alpha1.FabricSubject{}
+		err := c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: name}, live)
+		if apierrors.IsNotFound(err) {
+			if _, ok := known[key]; ok {
+				gone = append(gone, key)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if live, err = c.stamp(ctx, live); err != nil || live == nil {
+			return err
+		}
+		if v, ok := known[keyOf(live)]; ok && v == live.ResourceVersion {
+			return nil
+		}
+		s, err := fromObject(live)
+		if err != nil {
+			errs = append(errs, err)
+			return nil
+		}
+		changed = append(changed, s)
+		return nil
+	}
+	for i := range list.Items {
+		obj := &list.Items[i]
+		key := keyOf(obj)
+		seen[key] = true
+		if v, ok := known[key]; ok && v == obj.ResourceVersion && obj.Spec.LeaderToken == c.LeaderToken {
+			continue
+		}
+		if err := check(key, obj.Name); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(known)) {
+		if seen[key] {
+			continue
+		}
+		if err := check(key, ObjectName(key)); err != nil {
+			return nil, nil, err
+		}
+	}
+	return changed, gone, errors.Join(errs...)
 }

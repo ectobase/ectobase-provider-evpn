@@ -18,7 +18,8 @@
 // (NextLeaderToken). New stamps the token on every stored subject before
 // it serves (Store.Claim), so the previous leader's writes of them are
 // refused from then on (it is Deposed at its first refused write); Run
-// reads every subject again each ResyncInterval, adopting any another
+// looks at every subject again each ResyncInterval (Store.Changed: from a
+// cache, reading and stamping only what changed), adopting any another
 // writer created; and with Config.Leading every verb first checks that
 // the process still leads.
 package fabric
@@ -164,7 +165,7 @@ func (b *Backend) failed(err error) {
 // originates their routes. Called with mu held, or before b is shared.
 func (b *Backend) load(ctx context.Context) error {
 	all, err := b.cfg.Store.Claim(ctx)
-	if err != nil {
+	if err != nil && !onlyUndecodable(err) {
 		b.failed(err)
 		return err
 	}
@@ -172,7 +173,18 @@ func (b *Backend) load(ctx context.Context) error {
 	for _, s := range all {
 		x.set(s.Key(), s)
 	}
-	b.x, b.stale = x, map[string]bool{}
+	stale := map[string]bool{}
+	for _, d := range undecodable(err) {
+		b.cfg.Log.Error("skipping a subject that cannot be decoded: it keeps what this backend had of it, and its verbs are Unavailable until it can be read", "subject", d.Key, "object", d.Name, "error", d.Err)
+		if d.Key == "" {
+			continue
+		}
+		stale[d.Key] = true
+		if old, ok := b.x.subjects[d.Key]; ok {
+			x.set(d.Key, old)
+		}
+	}
+	b.x, b.stale = x, stale
 	if err := b.sync(ctx); err != nil {
 		b.cfg.Log.Error("originating the stored routes", "error", err)
 	}
@@ -185,9 +197,10 @@ func (b *Backend) Register(s *grpc.Server) {
 	networkruntimev1alpha1.RegisterNetworkRuntimeServer(s, b)
 }
 
-// Run, every ResyncInterval until ctx is done, claims and reads every
-// subject again (load) and syncs the routes: a sync that failed after a
-// state change is retried, stale subjects are read again, and a subject
+// Run, every ResyncInterval until ctx is done, reads the subjects that
+// changed (Store.Changed, which stamps them) and syncs every route: a
+// sync that failed after a state change is retried, stale subjects are
+// read again, and a subject
 // another writer created meanwhile (a deposed leader's create, which no
 // token can refuse) is adopted, stamped and originated. While the process
 // may not lead (Config.Leading) it does nothing.
@@ -210,11 +223,38 @@ func (b *Backend) resync(ctx context.Context) {
 	defer b.mu.Unlock()
 	if err := b.leading(); err != nil {
 		b.cfg.Log.Warn("not resyncing", "error", err)
-	} else if err := b.load(ctx); err != nil {
+		return
+	}
+	// A stale subject is read again whatever its version.
+	known := make(map[string]string, len(b.x.subjects)+len(b.stale))
+	for k, s := range b.x.subjects {
+		known[k] = s.version
+	}
+	for k := range b.stale {
+		known[k] = ""
+	}
+	changed, gone, err := b.cfg.Store.Changed(ctx, known)
+	if err != nil && !onlyUndecodable(err) {
+		b.failed(err)
 		b.cfg.Log.Error("reading the subjects again", "error", err)
-		if err := b.sync(ctx); err != nil {
-			b.cfg.Log.Error("syncing the fabric's routes", "error", err)
+	} else {
+		for _, s := range changed {
+			b.x.set(s.Key(), s)
+			delete(b.stale, s.Key())
 		}
+		for _, k := range gone {
+			b.x.set(k, nil)
+			delete(b.stale, k)
+		}
+		for _, d := range undecodable(err) {
+			b.cfg.Log.Error("skipping a subject that cannot be decoded: it keeps what this backend had of it, and its verbs are Unavailable until it can be read", "subject", d.Key, "object", d.Name, "error", d.Err)
+			if d.Key != "" {
+				b.stale[d.Key] = true
+			}
+		}
+	}
+	if err := b.sync(ctx); err != nil {
+		b.cfg.Log.Error("syncing the fabric's routes", "error", err)
 	}
 }
 

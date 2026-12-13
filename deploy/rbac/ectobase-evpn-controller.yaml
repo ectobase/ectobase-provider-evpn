@@ -19,9 +19,10 @@
 #   cache), by the networkpoollet and by the IPAM, which keeps a lease
 #   while its Machine wants it;
 # - events, for the manager's leader-election events.
-# In --namespace only (Role): the FabricSubjects (the backend's state), the
-# FabricEpoch (the leader-token counter; deleted, the next leader creates
-# it again above every stored token) and the leader-election Lease.
+# In --namespace only (Role): the FabricSubjects (the backend's state, read
+# through an informer, so list and watch), the FabricEpoch (the
+# leader-token counter; deleted, the next leader creates it again above
+# every stored token) and the leader-election Lease.
 #
 # Tenants must get none of networkleases, networkaddressclaims,
 # networkvniclaims, fabricsubjects and fabricepochs: they are the provider's.
@@ -91,7 +92,7 @@ metadata:
 rules:
   - apiGroups: ["evpn.ectobase.dev"]
     resources: ["fabricsubjects"]
-    verbs: ["get", "list", "create", "update"]
+    verbs: ["get", "list", "watch", "create", "update"]
   - apiGroups: ["evpn.ectobase.dev"]
     resources: ["fabricepochs"]
     verbs: ["get", "create", "update"]

@@ -29,9 +29,11 @@ import (
 	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -287,11 +289,17 @@ func (l *leader) Start(ctx context.Context) error {
 	// However the leader's part ends, the speaker goes without a
 	// NOTIFICATION: the reflectors keep its routes for the next leader.
 	defer sp.Abandon()
+	// The resync reads the FabricSubjects from this informer, and the
+	// apiserver only for those it shows changed (Store.Changed).
+	subjects, err := subjectCache(ctx, o)
+	if err != nil {
+		return err
+	}
 	// New stamps every FabricSubject with the token before the speaker
 	// connects and the backend serves: from then on the previous leader's
 	// writes of them are refused.
 	b, err := fabric.New(ctx, fabric.Config{
-		Store:      &fabric.CRDStore{Client: l.direct, Namespace: o.Namespace, LeaderToken: token},
+		Store:      &fabric.CRDStore{Client: l.direct, Cache: subjects, Namespace: o.Namespace, LeaderToken: token},
 		Originator: sp, ResyncInterval: o.ResyncInterval, Log: o.Log.With("component", "backend"),
 		Leading: l.leading,
 	})
@@ -365,4 +373,33 @@ func serve(b *fabric.Backend, endpoint string) (*grpc.ClientConn, func(), error)
 		return nil, nil, err
 	}
 	return conn, func() { _ = conn.Close(); srv.Stop() }, nil
+}
+
+// subjectCache starts an informer of the FabricSubjects in o.Namespace,
+// stopped with ctx, and waits until it synced.
+func subjectCache(ctx context.Context, o Options) (cache.Cache, error) {
+	c, err := cache.New(o.Config, cache.Options{Scheme: Scheme(), DefaultNamespaces: map[string]cache.Config{o.Namespace: {}},
+		// A lost watch leaves the cache behind: the resync then reads more
+		// from the apiserver, and misses another writer's create until it
+		// comes back. Say so loudly.
+		DefaultWatchErrorHandler: func(_ context.Context, _ *toolscache.Reflector, err error) {
+			o.Log.Error("the FabricSubject informer cannot list or watch (may it list and watch fabricsubjects?)", "error", err)
+		}})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := c.GetInformer(ctx, &evpnv1alpha1.FabricSubject{}); err != nil {
+		return nil, err
+	}
+	go func() {
+		if err := c.Start(ctx); err != nil {
+			o.Log.Error("the FabricSubject informer stopped", "error", err)
+		}
+	}()
+	wait, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if !c.WaitForCacheSync(wait) {
+		return nil, fmt.Errorf("controller: the FabricSubject informer did not sync within a minute (may it list and watch fabricsubjects?): %w", context.Cause(wait))
+	}
+	return c, nil
 }
