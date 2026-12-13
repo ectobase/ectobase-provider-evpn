@@ -122,3 +122,29 @@ func TestANetworkStaysWhileALeaseOfItExists(t *testing.T) {
 		}
 	}
 }
+
+// TestADeletedNetworkDropsItsClaims: claims left without a lease (a
+// Prepare that never finished) go with their Network, so a Network
+// created again under its name starts free.
+func TestADeletedNetworkDropsItsClaims(t *testing.T) {
+	c := runNetworks(t, VNIRange{First: 400, Last: 499})
+	ns := kubetest.Namespace(t, c)
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	newClaim(t, c, n, evpnv1alpha1.AddressIP, "10.10.0.2", "m", "eth0")
+	if err := c.Delete(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		err := c.Get(context.Background(), client.ObjectKeyFromObject(n), &evpnv1alpha1.Network{})
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the network stays: %v", err)
+		}
+	}
+	if claims := claimsOf(t, c, ns, "m", "eth0"); len(claims) != 0 {
+		t.Fatalf("claims %+v outlived their network", claims)
+	}
+}

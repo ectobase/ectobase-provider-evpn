@@ -21,6 +21,7 @@ import (
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/ipam"
 )
 
 // grant is a central NetworkAttachment as the instance controller makes
@@ -170,5 +171,168 @@ func TestPrepareRefuses(t *testing.T) {
 	prepare(t, h, grant(ns, "blue", "m1", "eth0", 1))
 	if _, err := h.Prepare(context.Background(), grant(ns, "red", "m1", "eth0", 2)); !errors.Is(err, poollet.ErrInvalid) {
 		t.Fatalf("the subject on another network: %v, want ErrInvalid", err)
+	}
+}
+
+// claimsOf returns the claims of a subject.
+func claimsOf(t *testing.T, c client.Client, ns, machineID, iface string) []evpnv1alpha1.NetworkAddressClaim {
+	t.Helper()
+	var list evpnv1alpha1.NetworkAddressClaimList
+	if err := c.List(context.Background(), &list, client.InNamespace(ns), client.MatchingLabels{evpnv1alpha1.LabelSubject: evpnv1alpha1.SubjectLabel(machineID, iface)}); err != nil {
+		t.Fatal(err)
+	}
+	return list.Items
+}
+
+func newClaim(t *testing.T, c client.Client, n *evpnv1alpha1.Network, kind evpnv1alpha1.AddressKind, addr, machineID, iface string) {
+	t.Helper()
+	cl := &evpnv1alpha1.NetworkAddressClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: n.Namespace, Name: evpnv1alpha1.ClaimName(n.Name, kind, addr),
+			Labels: map[string]string{evpnv1alpha1.LabelNetwork: n.Name, evpnv1alpha1.LabelSubject: evpnv1alpha1.SubjectLabel(machineID, iface)}},
+		Spec: evpnv1alpha1.NetworkAddressClaimSpec{Network: n.Name, Kind: kind, Address: addr, MachineID: machineID, Interface: iface},
+	}
+	if err := c.Create(context.Background(), cl); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPrepareClaimsItsAddresses: a lease's IP and MAC are claimed by its
+// subject, owned by the Network; Release deletes the claims with the lease.
+func TestPrepareClaimsItsAddresses(t *testing.T) {
+	h, c, ns := hooksFor(t)
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	g := grant(ns, "blue", "m1", "eth0", 1)
+	got := prepare(t, h, g)
+	claims := claimsOf(t, c, ns, "m1", "eth0")
+	want := map[string]bool{evpnv1alpha1.ClaimName("blue", evpnv1alpha1.AddressIP, got.IP): true, evpnv1alpha1.ClaimName("blue", evpnv1alpha1.AddressMAC, got.MAC): true}
+	if len(claims) != 2 {
+		t.Fatalf("claims %+v, want the IP's and the MAC's", claims)
+	}
+	for _, cl := range claims {
+		if !want[cl.Name] || !cl.Holds("m1", "eth0") || cl.Labels[evpnv1alpha1.LabelNetwork] != "blue" || len(cl.OwnerReferences) != 1 || cl.OwnerReferences[0].UID != n.UID {
+			t.Fatalf("claim %+v: want one of %v, held by m1/eth0, owned by and labelled with the network", cl, want)
+		}
+	}
+	if err := h.Release(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	if claims := claimsOf(t, c, ns, "m1", "eth0"); len(claims) != 0 {
+		t.Fatalf("after the last Release: claims %+v", claims)
+	}
+}
+
+// TestPrepareSkipsAddressesClaimedByOthers: an IP or MAC another subject
+// claimed (another replica, say) is skipped for the next candidate.
+func TestPrepareSkipsAddressesClaimedByOthers(t *testing.T) {
+	h, c, ns := hooksFor(t)
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	newClaim(t, c, n, evpnv1alpha1.AddressIP, "10.10.0.2", "other", "eth0")
+	newClaim(t, c, n, evpnv1alpha1.AddressMAC, ipam.MAC("m1/eth0", 0), "other", "eth0")
+	got := prepare(t, h, grant(ns, "blue", "m1", "eth0", 1))
+	if got.IP != "10.10.0.3" || got.MAC != ipam.MAC("m1/eth0", 1) {
+		t.Fatalf("context %+v: want 10.10.0.3 and the second candidate MAC %s", got, ipam.MAC("m1/eth0", 1))
+	}
+}
+
+// TestPrepareReusesItsOwnClaims: claims a subject already holds (a Prepare
+// that failed before its lease) are its addresses: Prepare stays
+// idempotent.
+func TestPrepareReusesItsOwnClaims(t *testing.T) {
+	h, c, ns := hooksFor(t)
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	newClaim(t, c, n, evpnv1alpha1.AddressIP, "10.10.0.7", "m1", "eth0")
+	newClaim(t, c, n, evpnv1alpha1.AddressMAC, "02:ec:00:00:00:07", "m1", "eth0")
+	got := prepare(t, h, grant(ns, "blue", "m1", "eth0", 1))
+	if got.IP != "10.10.0.7" || got.MAC != "02:ec:00:00:00:07" {
+		t.Fatalf("context %+v: want the subject's claimed 10.10.0.7 and 02:ec:00:00:00:07", got)
+	}
+	if claims := claimsOf(t, c, ns, "m1", "eth0"); len(claims) != 2 {
+		t.Fatalf("claims %+v, want the two it had", claims)
+	}
+}
+
+// TestReleaseWithoutALeaseDropsItsClaims: a subject's claims without a
+// lease (a Prepare that never finished) go with its grant's Release.
+func TestReleaseWithoutALeaseDropsItsClaims(t *testing.T) {
+	h, c, ns := hooksFor(t)
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	newClaim(t, c, n, evpnv1alpha1.AddressIP, "10.10.0.7", "m1", "eth0")
+	if err := h.Release(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if claims := claimsOf(t, c, ns, "m1", "eth0"); len(claims) != 0 {
+		t.Fatalf("claims %+v, want none", claims)
+	}
+}
+
+// TestPrepareAcrossReplicasGetsDistinctAddresses: two Hooks, as two
+// controller replicas during a leader handover (no shared mutex), prepare
+// concurrently on one Network: the apiserver's claims keep every IP and MAC
+// distinct.
+func TestPrepareAcrossReplicasGetsDistinctAddresses(t *testing.T) {
+	_, c, ns := hooksFor(t)
+	replicas := []*Hooks{{Client: c, Reader: c, Fabric: "default"}, {Client: c, Reader: c, Fabric: "default"}}
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	waitNetwork(t, c, ns, "blue", "Ready", ready)
+	const n = 30
+	got := make([]evpncontext.Context, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			b, err := replicas[i%2].Prepare(context.Background(), grant(ns, "blue", fmt.Sprintf("m%d", i), "eth0", 1))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			got[i], _ = evpncontext.Decode(b)
+		})
+	}
+	wg.Wait()
+	ips, macs := map[string]bool{}, map[string]bool{}
+	for _, g := range got {
+		if ips[g.IP] || macs[g.MAC] {
+			t.Fatalf("an address leased twice: %+v", got)
+		}
+		ips[g.IP], macs[g.MAC] = true, true
+	}
+	var leases evpnv1alpha1.NetworkLeaseList
+	if err := c.List(context.Background(), &leases, client.InNamespace(ns)); err != nil || len(leases.Items) != n {
+		t.Fatalf("%d leases, %v; want %d", len(leases.Items), err, n)
+	}
+}
+
+// TestPrepareAcrossReplicasOneSubject: two replicas preparing one subject's
+// two grants at once end with one lease, holding both grants.
+func TestPrepareAcrossReplicasOneSubject(t *testing.T) {
+	_, c, ns := hooksFor(t)
+	replicas := []*Hooks{{Client: c, Reader: c, Fabric: "default"}, {Client: c, Reader: c, Fabric: "default"}}
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	waitNetwork(t, c, ns, "blue", "Ready", ready)
+	got := make([]evpncontext.Context, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Go(func() {
+			b, err := replicas[i].Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", int64(i+1)))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			got[i], _ = evpncontext.Decode(b)
+		})
+	}
+	wg.Wait()
+	if got[0] != got[1] {
+		t.Fatalf("two epochs of one subject: %+v and %+v", got[0], got[1])
+	}
+	lease := &evpnv1alpha1.NetworkLease{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, lease); err != nil || len(lease.Spec.Grants) != 2 {
+		t.Fatalf("lease %+v, %v: want both grants", lease.Spec, err)
+	}
+	if claims := claimsOf(t, c, ns, "m1", "eth0"); len(claims) != 2 {
+		t.Fatalf("claims %+v, want the lease's two", claims)
 	}
 }

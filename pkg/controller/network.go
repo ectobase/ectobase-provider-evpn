@@ -166,7 +166,10 @@ func (r *NetworkReconciler) allocate(ctx context.Context, n *evpnv1alpha1.Networ
 	return 0, nil
 }
 
-// finalize lets a deleted Network go once no NetworkLease of it is left.
+// finalize lets a deleted Network go once no NetworkLease of it is left,
+// deleting the NetworkAddressClaims of it that are (a Prepare that never
+// finished leaves claims without a lease; nothing claims on a Network
+// being deleted).
 func (r *NetworkReconciler) finalize(ctx context.Context, n *evpnv1alpha1.Network) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(n, evpnv1alpha1.FinalizerNetwork) {
 		return ctrl.Result{}, nil
@@ -177,6 +180,9 @@ func (r *NetworkReconciler) finalize(ctx context.Context, n *evpnv1alpha1.Networ
 	}
 	if len(leases.Items) > 0 {
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+	if err := r.DeleteAllOf(ctx, &evpnv1alpha1.NetworkAddressClaim{}, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
+		return ctrl.Result{}, err
 	}
 	patch := client.MergeFromWithOptions(n.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	controllerutil.RemoveFinalizer(n, evpnv1alpha1.FinalizerNetwork)

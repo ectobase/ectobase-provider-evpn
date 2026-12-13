@@ -33,8 +33,9 @@ type Hooks struct {
 	// MachinePools whose hosts run the agent.
 	Fabric string
 
-	// mu serializes Prepare and Release: two subjects never get one
-	// address (one controller leads).
+	// mu serializes Prepare and Release within this replica: a fast path
+	// that keeps its own Prepares from racing for one candidate. Uniqueness
+	// across replicas (a leader handover) is the claims' (allocate).
 	mu sync.Mutex
 }
 
@@ -97,16 +98,16 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	}
 	lease := &evpnv1alpha1.NetworkLease{}
 	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease)
-	switch {
-	case apierrors.IsNotFound(err):
-		if lease, err = h.allocate(ctx, n, cidr, machineID, iface, string(g.UID)); err != nil {
-			return nil, err
-		}
-	case err != nil:
+	if apierrors.IsNotFound(err) {
+		lease, err = h.allocate(ctx, n, cidr, machineID, iface, string(g.UID))
+	}
+	if err != nil {
 		return nil, err
-	case lease.Spec.Network != n.Name:
+	}
+	if lease.Spec.Network != n.Name {
 		return nil, fmt.Errorf("%w: interface %s is leased on network %s", poollet.ErrInvalid, iface, lease.Spec.Network)
-	case !slices.Contains(lease.Spec.Grants, string(g.UID)):
+	}
+	if !slices.Contains(lease.Spec.Grants, string(g.UID)) {
 		lease.Spec.Grants = append(lease.Spec.Grants, string(g.UID))
 		if err := h.Client.Update(ctx, lease); err != nil {
 			return nil, err
@@ -117,40 +118,128 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	}.Encode(), nil
 }
 
-// allocate creates the subject's lease, owned by the Network.
+// allocate claims an IP and a MAC on the Network for the subject and
+// creates its lease, owned by the Network. The claims make the addresses
+// unique however many replicas allocate at once: a claim another subject
+// holds is skipped for the next candidate; one the subject holds already
+// (a Prepare that failed before its lease) is its address. When another
+// replica created the subject's lease meanwhile, that lease is returned
+// and the subject's claims that it does not use are dropped.
 func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr netip.Prefix, machineID, iface, grant string) (*evpnv1alpha1.NetworkLease, error) {
-	var list evpnv1alpha1.NetworkLeaseList
+	var list evpnv1alpha1.NetworkAddressClaimList
 	if err := h.Reader.List(ctx, &list, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
 		return nil, err
 	}
-	taken := make([]ipam.Lease, 0, len(list.Items))
-	for _, l := range list.Items {
-		ip, err := netip.ParseAddr(l.Spec.IP)
-		if err != nil {
-			return nil, fmt.Errorf("lease %s: %w", l.Name, err)
+	var taken []ipam.Lease
+	var mac, ip string
+	for _, c := range list.Items {
+		switch {
+		case !c.Holds(machineID, iface) && c.Spec.Kind == evpnv1alpha1.AddressMAC:
+			taken = append(taken, ipam.Lease{MAC: c.Spec.Address})
+		case !c.Holds(machineID, iface):
+			a, err := netip.ParseAddr(c.Spec.Address)
+			if err != nil {
+				return nil, fmt.Errorf("claim %s: %w", c.Name, err)
+			}
+			taken = append(taken, ipam.Lease{IP: a})
+		case c.Spec.Kind == evpnv1alpha1.AddressMAC && mac == "":
+			mac = c.Spec.Address
+		case c.Spec.Kind == evpnv1alpha1.AddressIP && ip == "":
+			ip = c.Spec.Address
 		}
-		taken = append(taken, ipam.Lease{MAC: l.Spec.MAC, IP: ip})
 	}
-	got, err := ipam.Allocate(cidr, machineID+"/"+iface, taken)
-	if err != nil {
-		return nil, fmt.Errorf("network %s: %w", n.Name, err)
+	for mac == "" || ip == "" {
+		got, err := ipam.Allocate(cidr, machineID+"/"+iface, taken)
+		if err != nil {
+			return nil, fmt.Errorf("network %s: %w", n.Name, err)
+		}
+		if mac == "" {
+			if ok, err := h.claim(ctx, n, evpnv1alpha1.AddressMAC, got.MAC, machineID, iface); err != nil {
+				return nil, err
+			} else if ok {
+				mac = got.MAC
+			} else {
+				taken = append(taken, ipam.Lease{MAC: got.MAC})
+			}
+		}
+		if ip == "" {
+			if ok, err := h.claim(ctx, n, evpnv1alpha1.AddressIP, got.IP.String(), machineID, iface); err != nil {
+				return nil, err
+			} else if ok {
+				ip = got.IP.String()
+			} else {
+				taken = append(taken, ipam.Lease{IP: got.IP})
+			}
+		}
 	}
 	lease := &evpnv1alpha1.NetworkLease{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: n.Namespace, Name: LeaseName(machineID, iface),
 			Labels:          map[string]string{evpnv1alpha1.LabelNetwork: n.Name},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: evpnv1alpha1.GroupVersion.String(), Kind: evpnv1alpha1.KindNetwork, Name: n.Name, UID: n.UID, BlockOwnerDeletion: ptr.To(true)}},
+			OwnerReferences: ownedBy(n),
 		},
-		Spec: evpnv1alpha1.NetworkLeaseSpec{Network: n.Name, MachineID: machineID, Interface: iface, MAC: got.MAC, IP: got.IP.String(), Grants: []string{grant}},
+		Spec: evpnv1alpha1.NetworkLeaseSpec{Network: n.Name, MachineID: machineID, Interface: iface, MAC: mac, IP: ip, Grants: []string{grant}},
 	}
-	if err := h.Client.Create(ctx, lease); err != nil {
+	if err := h.Client.Create(ctx, lease); apierrors.IsAlreadyExists(err) {
+		// Another replica leased the subject meanwhile: its lease wins.
+		if err := h.Reader.Get(ctx, client.ObjectKeyFromObject(lease), lease); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
 	}
-	return lease, nil
+	// Claims the lease does not use: another replica's for this subject.
+	return lease, h.dropClaims(ctx, n.Namespace, machineID, iface, lease)
+}
+
+// claim creates the claim of an address for the subject, and reports
+// whether the subject holds it: false when another subject does.
+func (h *Hooks) claim(ctx context.Context, n *evpnv1alpha1.Network, kind evpnv1alpha1.AddressKind, addr, machineID, iface string) (bool, error) {
+	c := &evpnv1alpha1.NetworkAddressClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: n.Namespace, Name: evpnv1alpha1.ClaimName(n.Name, kind, addr),
+			Labels:          map[string]string{evpnv1alpha1.LabelNetwork: n.Name, evpnv1alpha1.LabelSubject: evpnv1alpha1.SubjectLabel(machineID, iface)},
+			OwnerReferences: ownedBy(n),
+		},
+		Spec: evpnv1alpha1.NetworkAddressClaimSpec{Network: n.Name, Kind: kind, Address: addr, MachineID: machineID, Interface: iface},
+	}
+	err := h.Client.Create(ctx, c)
+	if !apierrors.IsAlreadyExists(err) {
+		return err == nil, err
+	}
+	if err := h.Reader.Get(ctx, client.ObjectKeyFromObject(c), c); err != nil {
+		return false, err // gone again: the next Prepare retries
+	}
+	return c.Holds(machineID, iface), nil
+}
+
+// dropClaims deletes the subject's claims, but those of keep (nil: all).
+func (h *Hooks) dropClaims(ctx context.Context, ns, machineID, iface string, keep *evpnv1alpha1.NetworkLease) error {
+	var list evpnv1alpha1.NetworkAddressClaimList
+	if err := h.Reader.List(ctx, &list, client.InNamespace(ns), client.MatchingLabels{evpnv1alpha1.LabelSubject: evpnv1alpha1.SubjectLabel(machineID, iface)}); err != nil {
+		return err
+	}
+	for _, c := range list.Items {
+		if !c.Holds(machineID, iface) {
+			continue // a hash collision of the label
+		}
+		if keep != nil && c.Spec.Network == keep.Spec.Network && (c.Spec.Address == keep.Spec.IP || c.Spec.Address == keep.Spec.MAC) {
+			continue
+		}
+		if err := h.Client.Delete(ctx, &c, client.Preconditions{UID: &c.UID}); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ownedBy(n *evpnv1alpha1.Network) []metav1.OwnerReference {
+	return []metav1.OwnerReference{{APIVersion: evpnv1alpha1.GroupVersion.String(), Kind: evpnv1alpha1.KindNetwork, Name: n.Name, UID: n.UID, BlockOwnerDeletion: ptr.To(true)}}
 }
 
 // Release removes the grant from its subject's lease, and the lease with
-// its last grant.
+// its last grant, then the subject's claims. A subject without a lease
+// (a Prepare that never finished) loses its claims.
 func (h *Hooks) Release(ctx context.Context, g *runtimev1alpha1.NetworkAttachment) error {
 	machineID, iface, err := subject(g)
 	if err != nil {
@@ -159,19 +248,23 @@ func (h *Hooks) Release(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	lease := &evpnv1alpha1.NetworkLease{}
-	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease); err != nil {
-		return client.IgnoreNotFound(err)
+	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease); apierrors.IsNotFound(err) {
+		return h.dropClaims(ctx, g.Namespace, machineID, iface, nil)
+	} else if err != nil {
+		return err
 	}
 	grants := slices.DeleteFunc(slices.Clone(lease.Spec.Grants), func(s string) bool { return s == string(g.UID) })
 	switch {
 	case len(grants) == len(lease.Spec.Grants):
 		return nil
 	case len(grants) == 0:
+		// The lease goes first: claims without a lease are dropped by
+		// the next Release; a lease without claims could be doubled.
 		err := h.Client.Delete(ctx, lease, client.Preconditions{UID: &lease.UID, ResourceVersion: &lease.ResourceVersion})
-		if apierrors.IsNotFound(err) {
-			return nil
+		if client.IgnoreNotFound(err) != nil {
+			return err
 		}
-		return err
+		return h.dropClaims(ctx, g.Namespace, machineID, iface, nil)
 	default:
 		lease.Spec.Grants = grants
 		return h.Client.Update(ctx, lease)
