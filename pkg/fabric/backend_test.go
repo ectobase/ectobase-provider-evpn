@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -75,10 +76,16 @@ func (r *recorder) stick(keys ...string) {
 
 func (r *recorder) routes() []routes.Route { return r.Announced() }
 
-// countingStore counts Puts.
+// countingStore counts Puts and Claims.
 type countingStore struct {
 	*MemoryStore
-	puts int
+	puts   int
+	claims atomic.Int32
+}
+
+func (c *countingStore) Claim(ctx context.Context) ([]*Subject, error) {
+	c.claims.Add(1)
+	return c.MemoryStore.Claim(ctx)
 }
 
 func (c *countingStore) Put(ctx context.Context, s *Subject) (*Subject, error) {
@@ -381,12 +388,15 @@ func TestUnfenceNeverBringsAFencedHolderBack(t *testing.T) {
 
 // TestNoVerbWhileNotLeading (re-review I1): a backend whose process may no
 // longer lead (Config.Leading fails: a pause past the lease's renewal)
-// refuses every verb before it writes, and its Run originates nothing new.
+// refuses every verb before it writes, and its Run's resync ticks neither
+// claim nor read the subjects again, nor originate anything new.
 func TestNoVerbWhileNotLeading(t *testing.T) {
 	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
 	var leading atomic.Bool
+	var asked atomic.Int32
 	leading.Store(true)
-	b, err := New(context.Background(), Config{Store: st, Originator: rec, Leading: func() error {
+	b, err := New(context.Background(), Config{Store: st, Originator: rec, ResyncInterval: 10 * time.Millisecond, Leading: func() error {
+		asked.Add(1)
 		if !leading.Load() {
 			return errors.New("the lease was last renewed 12s ago")
 		}
@@ -404,6 +414,29 @@ func TestNoVerbWhileNotLeading(t *testing.T) {
 	}
 	if st.puts != puts {
 		t.Fatalf("%d writes while not leading", st.puts-puts)
+	}
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+
+	// Another writer's subject in the store, which a resync would adopt.
+	writer, err := New(context.Background(), Config{Store: st.MemoryStore, Originator: &recorder{}})
+	must(t, err)
+	_, err = writer.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
+		AttachmentId: "o1", Subject: &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}, Epoch: 1, Mode: active, Node: nodeB, Mac: "02:ec:00:00:00:02",
+		Context: evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode(),
+	})
+	must(t, err)
+	claims := st.claims.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { b.Run(ctx); close(done) }()
+	// At least five ticks, each asking Leading.
+	from := asked.Load()
+	for deadline := time.Now().Add(5 * time.Second); asked.Load() < from+5 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	}
+	cancel()
+	<-done
+	if n := st.claims.Load() - claims; n > 0 {
+		t.Errorf("Run claimed the subjects %d times while not leading", n)
 	}
 	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
 }

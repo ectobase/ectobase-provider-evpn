@@ -207,3 +207,37 @@ func TestNextLeaderTokenSurvivesADeletedCounter(t *testing.T) {
 		t.Fatalf("the token after that: %d (%v), want 7", got, err)
 	}
 }
+
+// TestNextLeaderTokenSurvivesARestoredCounter: a FabricEpoch restored
+// from an older backup still exists but is below the tokens the
+// FabricSubjects carry. The next token is above both, so the next leader
+// can still write and fence.
+func TestNextLeaderTokenSurvivesARestoredCounter(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ns := kubetest.Namespace(t, c)
+	ctx := context.Background()
+	for want := int64(1); want <= 2; want++ {
+		if got, err := NextLeaderToken(ctx, c, ns); err != nil || got != want {
+			t.Fatalf("token %d (%v), want %d", got, err, want)
+		}
+	}
+	old, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 5}, Originator: &recorder{}})
+	must(t, err)
+	must(t, commit(old, "a1", 1, active, nodeA))
+
+	// A restore writes the old object again (the epoch never lowers in
+	// place: the CRD refuses it).
+	key := metav1.ObjectMeta{Namespace: ns, Name: evpnv1alpha1.FabricEpochName}
+	must(t, c.Delete(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: key}))
+	must(t, c.Create(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: key, Spec: evpnv1alpha1.FabricEpochSpec{Epoch: 1}}))
+	token, err := NextLeaderToken(ctx, c, ns)
+	if err != nil || token != 6 {
+		t.Fatalf("token after the counter was restored to 1: %d (%v), want 6", token, err)
+	}
+	rec := &recorder{}
+	next, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: token}, Originator: rec})
+	must(t, err)
+	_, err = next.Fence(ctx, &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	must(t, err)
+	expectRoutes(t, rec)
+}
