@@ -13,8 +13,20 @@
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
+        testGuest = pkgs.callPackage ./nix/test-guest.nix { };
+        vmtest = import ./nix/vmtest { inherit pkgs testGuest; };
       in
       {
+        # The end-to-end test's guest (nix/test-guest.nix).
+        packages.test-guest = testGuest;
+
+        # The NixOS VM test (nix/vmtest): make test-vm runs its driver
+        # outside the sandbox, with the binaries it builds in the dev shell.
+        checks.vm-e2e = vmtest.mkTest {
+          name = "e2e";
+          testScript = builtins.readFile ./nix/vmtest/e2e.py;
+        };
+
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
             go
