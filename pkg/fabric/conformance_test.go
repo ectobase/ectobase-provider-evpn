@@ -1,0 +1,101 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package fabric
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/ectobase/ectobase/eri/conformance"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/eritest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
+)
+
+// realBackend runs the backend as the controller does: FabricSubjects in an
+// apiserver, a speaker peering with an in-process route reflector. It
+// returns the backend, its store, and a receive-only speaker on the same
+// reflector.
+func realBackend(t *testing.T) (*Backend, *CRDStore, *speaker.Speaker) {
+	t.Helper()
+	c, _ := kubetest.Start(t)
+	store := &CRDStore{Client: c, Namespace: kubetest.Namespace(t, c)}
+	backendAddr := bgptest.Loopback(t)
+	_, rrAddr := bgptest.RR(t, backendAddr)
+	start := func(local string) *speaker.Speaker {
+		sp, err := speaker.Start(context.Background(), speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sp.Close)
+		return sp
+	}
+	b, err := New(context.Background(), Config{Store: store, Originator: start(backendAddr)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, store, start(bgptest.Loopback(t))
+}
+
+// TestNetworkRuntimeConformance runs core's NetworkRuntime suite against
+// the real backend.
+func TestNetworkRuntimeConformance(t *testing.T) {
+	b, _, _ := realBackend(t)
+	conn := eritest.Serve(t, b.Register)
+	conformance.NetworkRuntime(t, conformance.NetworkRuntimeFixture{
+		Dial: eritest.Dialer(conn),
+		NewContext: func(t *testing.T, s *corev1alpha1.NetworkSubject) []byte {
+			h := sha256.Sum256([]byte(s.GetMachineId() + "/" + s.GetInterface()))
+			return evpncontext.Context{
+				VNI: 10001, MAC: fmt.Sprintf("02:ec:%02x:%02x:%02x:%02x", h[0], h[1], h[2], h[3]),
+				IP: fmt.Sprintf("10.%d.%d.%d", h[4], h[5], max(h[6], 2)), PrefixLen: 8, MTU: 1450,
+			}.Encode()
+		},
+		CallTimeout: 30 * time.Second,
+	})
+}
+
+// TestRoutesReachTheFabricAndSurviveARestart: a committed attachment's
+// routes reach another speaker through the reflector; a new backend on the
+// same FabricSubjects originates them again.
+func TestRoutesReachTheFabricAndSurviveARestart(t *testing.T) {
+	b, store, host := realBackend(t)
+	ctx := context.Background()
+	must(t, commit(b, "a1", 1, active, nodeA))
+	want := routes.Fabric([]routes.Route{route(nodeA, 1, routes.PrefActive)})
+	waitRoutes(t, host, want)
+
+	rec := &recorder{}
+	if _, err := New(ctx, Config{Store: store, Originator: rec}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rec.routes(), want) {
+		t.Fatalf("restored routes %+v, want %+v", rec.routes(), want)
+	}
+	_, err := b.Withdraw(ctx, &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a1", Subject: subj, Epoch: 1})
+	must(t, err)
+	waitRoutes(t, host, nil)
+}
+
+func waitRoutes(t *testing.T, sp *speaker.Speaker, want []routes.Route) {
+	t.Helper()
+	var got []routes.Route
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		var err error
+		if got, err = sp.Routes(context.Background()); err == nil && reflect.DeepEqual(got, want) {
+			return
+		}
+	}
+	t.Fatalf("the fabric's routes:\n %+v\nwant:\n %+v", got, want)
+}

@@ -1,0 +1,246 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package fabric
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+)
+
+// recorder is an Originator that keeps what it was given.
+type recorder struct {
+	mu   sync.Mutex
+	last []routes.Route
+	fail error
+}
+
+func (r *recorder) Sync(_ context.Context, desired []routes.Route) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fail != nil {
+		return r.fail
+	}
+	r.last = desired
+	return nil
+}
+
+func (r *recorder) routes() []routes.Route {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+// countingStore counts Puts.
+type countingStore struct {
+	*MemoryStore
+	puts int
+}
+
+func (c *countingStore) Put(ctx context.Context, s *Subject) (*Subject, error) {
+	c.puts++
+	return c.MemoryStore.Put(ctx, s)
+}
+
+const (
+	nodeA = "192.0.2.1"
+	nodeB = "192.0.2.2"
+	mac   = "02:ec:00:00:00:01"
+)
+
+var (
+	active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
+	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+	subj   = &corev1alpha1.NetworkSubject{MachineId: "m1", Interface: "eth0"}
+	gctx   = evpncontext.Context{VNI: 10001, MAC: mac, IP: "10.10.0.2", PrefixLen: 24, MTU: 1450}.Encode()
+)
+
+func newBackend(t *testing.T) (*Backend, *countingStore, *recorder) {
+	t.Helper()
+	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
+	b, err := New(context.Background(), Config{Store: st, Originator: rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, st, rec
+}
+
+func commit(b *Backend, id string, epoch int64, mode corev1alpha1.GrantMode, node string) error {
+	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
+		AttachmentId: id, Subject: subj, Epoch: epoch, Mode: mode, Context: gctx, Node: node, Mac: mac,
+	})
+	return err
+}
+
+func route(node string, epoch, pref uint32) routes.Route {
+	return routes.Route{Kind: routes.MACIP, VNI: 10001, Node: node, MAC: mac, IP: "10.10.0.2", LocalPref: pref, Epoch: epoch}
+}
+
+func expectRoutes(t *testing.T, rec *recorder, macip ...routes.Route) {
+	t.Helper()
+	if want := routes.Fabric(macip); !reflect.DeepEqual(rec.routes(), want) {
+		t.Fatalf("originated:\n %+v\nwant:\n %+v", rec.routes(), want)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitOriginatesAndIsIdempotent(t *testing.T) {
+	b, st, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	puts := st.puts
+	must(t, commit(b, "a1", 1, active, nodeA))
+	if st.puts != puts {
+		t.Fatalf("a repeated Commit stored the subject again (%d puts, then %d)", puts, st.puts)
+	}
+	err := commit(b, "a1", 1, active, nodeB)
+	if eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Commit from another node: %v, want CONFLICT", err)
+	}
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+}
+
+func TestMigrationTargetThenPromote(t *testing.T) {
+	b, _, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	must(t, commit(b, "a2", 2, target, nodeB))
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive), route(nodeB, 2, routes.PrefTarget))
+	_, err := b.Promote(context.Background(), &networkruntimev1alpha1.PromoteRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
+	must(t, err)
+	expectRoutes(t, rec, route(nodeB, 2, routes.PrefActive))
+	// The superseded source is STALE_EPOCH; the promoted target re-commits
+	// in either mode.
+	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+		t.Fatalf("the source's Commit after Promote: %v, want STALE_EPOCH", err)
+	}
+	must(t, commit(b, "a2", 2, active, nodeB))
+	must(t, commit(b, "a2", 2, target, nodeB))
+}
+
+func TestRollbackWithdrawsTheTarget(t *testing.T) {
+	b, _, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	must(t, commit(b, "a2", 2, target, nodeB))
+	_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
+	must(t, err)
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	if err := commit(b, "a2", 2, target, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("a withdrawn target's Commit: %v, want CONFLICT (tombstone)", err)
+	}
+}
+
+func TestFenceWithdrawsAndRefuses(t *testing.T) {
+	b, _, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	must(t, err)
+	expectRoutes(t, rec)
+	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
+		t.Fatalf("Commit at a fenced epoch: %v, want FENCED", err)
+	}
+	must(t, commit(b, "a3", 3, active, nodeB))
+	expectRoutes(t, rec, route(nodeB, 3, routes.PrefActive))
+}
+
+// TestFenceByHostAddress: a Fence with host_addresses suppresses every
+// attachment on that node, other subjects' too, for good.
+func TestFenceByHostAddress(t *testing.T) {
+	b, _, rec := newBackend(t)
+	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
+	otherCtx := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
+	commitOther := func(id string, epoch int64, node string) error {
+		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
+			AttachmentId: id, Subject: other, Epoch: epoch, Mode: active, Context: otherCtx, Node: node, Mac: "02:ec:00:00:00:02",
+		})
+		return err
+	}
+	must(t, commit(b, "a1", 1, active, nodeA))
+	must(t, commitOther("o1", 1, nodeA))
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{nodeA}})
+	must(t, err)
+	expectRoutes(t, rec)
+	if err := commitOther("o1", 1, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
+		t.Fatalf("the other subject's Commit on the fenced node: %v, want FENCED", err)
+	}
+	must(t, commitOther("o2", 2, nodeB))
+	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
+	must(t, err)
+	if err := commitOther("o1", 1, nodeA); err == nil {
+		t.Fatal("Unfence of another subject brought a suppressed attachment back")
+	}
+}
+
+func TestStoreFailureChangesNothing(t *testing.T) {
+	b, st, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	st.Fail = errors.New("apiserver down")
+	err := commit(b, "a2", 2, target, nodeB)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("Commit while the store fails: %v, want Unavailable", err)
+	}
+	st.Fail = nil
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	must(t, commit(b, "a2", 2, target, nodeB))
+}
+
+func TestWithdrawOfAnUnknownSubjectStoresNothing(t *testing.T) {
+	b, st, _ := newBackend(t)
+	_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "x", Subject: subj, Epoch: 1})
+	must(t, err)
+	_, err = b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "x"})
+	must(t, err)
+	if st.puts != 0 {
+		t.Fatalf("%d puts, want none", st.puts)
+	}
+}
+
+// TestRestartReoriginates: a new backend on the same store originates the
+// same routes before it serves.
+func TestRestartReoriginates(t *testing.T) {
+	b, st, _ := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	must(t, commit(b, "a2", 2, target, nodeB))
+	rec := &recorder{}
+	b2, err := New(context.Background(), Config{Store: st, Originator: rec})
+	must(t, err)
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive), route(nodeB, 2, routes.PrefTarget))
+	if err := commit(b2, "a1", 1, active, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("after the restart a changed Commit: %v, want CONFLICT", err)
+	}
+}
+
+func TestCommitValidates(t *testing.T) {
+	b, _, _ := newBackend(t)
+	for name, req := range map[string]*networkruntimev1alpha1.CommitRequest{
+		"no subject":   {AttachmentId: "a", Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: mac},
+		"no id":        {Subject: subj, Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: mac},
+		"ipv6 node":    {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Node: "fd00::1", Mac: mac},
+		"bad mac":      {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: "x"},
+		"bad context":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: []byte("{}"), Node: nodeA, Mac: mac},
+		"no mode":      {AttachmentId: "a", Subject: subj, Epoch: 1, Context: gctx, Node: nodeA, Mac: mac},
+		"epoch > 2^32": {AttachmentId: "a", Subject: subj, Epoch: 1 << 33, Mode: active, Context: gctx, Node: nodeA, Mac: mac},
+	} {
+		if _, err := b.Commit(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: %v, want InvalidArgument", name, err)
+		}
+	}
+}
