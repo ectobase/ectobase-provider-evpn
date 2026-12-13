@@ -64,7 +64,8 @@ type Options struct {
 	// Namespace holds the FabricSubjects and the leader-election Lease.
 	// Default DefaultNamespace.
 	Namespace string
-	// Speaker configures the backend's speaker; Restarting is set.
+	// Speaker configures the backend's speaker; Restarting and OriginateOnly
+	// are set.
 	// RouterID and RRs are required.
 	Speaker speaker.Config
 	// RuntimeEndpoint is where the backend is served, for the
@@ -113,7 +114,7 @@ func (o *Options) complete() error {
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
 	}
-	o.Speaker.Restarting = true
+	o.Speaker.Restarting, o.Speaker.OriginateOnly = true, true
 	if o.Speaker.Log == nil {
 		o.Speaker.Log = o.Log.With("component", "speaker")
 	}
