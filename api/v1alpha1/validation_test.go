@@ -242,3 +242,35 @@ func TestNetworkAddressClaimIsTheAddress(t *testing.T) {
 		t.Fatalf("taking over a claim: %v", err)
 	}
 }
+
+// TestFabricSubjectLeaderTokenNeverLowers: a write with a lower leader
+// token than the stored one (a deposed leader's) is refused; an equal or
+// higher one, and a write that keeps it, pass.
+func TestFabricSubjectLeaderTokenNeverLowers(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ns := kubetest.Namespace(t, c)
+	ctx := context.Background()
+	fs := &evpnv1alpha1.FabricSubject{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "fs-1"},
+		Spec: evpnv1alpha1.FabricSubjectSpec{MachineID: "m", Interface: "eth0", LeaderToken: 3}}
+	if err := c.Create(ctx, fs); err != nil {
+		t.Fatal(err)
+	}
+	fs.Spec.Interface, fs.Spec.LeaderToken = "eth0", 3
+	fs.Spec.Attachments = []evpnv1alpha1.FabricAttachment{{ID: "a", Epoch: 1, Node: "192.0.2.1", MAC: "02:ec:00:00:00:01", VNI: 1}}
+	if err := c.Update(ctx, fs); err != nil {
+		t.Fatalf("a write with the same token: %v", err)
+	}
+	stale := fs.DeepCopy()
+	stale.Spec.LeaderToken = 2
+	if err := c.Update(ctx, stale); err == nil || !strings.Contains(err.Error(), "leader token") {
+		t.Fatalf("a write with a lower token: %v", err)
+	}
+	stale.Spec.LeaderToken = 0
+	if err := c.Update(ctx, stale); err == nil || !strings.Contains(err.Error(), "leader token") {
+		t.Fatalf("a write without a token: %v", err)
+	}
+	fs.Spec.LeaderToken = 4
+	if err := c.Update(ctx, fs); err != nil {
+		t.Fatalf("a write with a higher token: %v", err)
+	}
+}

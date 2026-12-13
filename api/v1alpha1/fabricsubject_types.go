@@ -38,6 +38,7 @@ type FabricAttachment struct {
 }
 
 // FabricSubjectSpec is the backend's durable state of one network subject.
+// +kubebuilder:validation:XValidation:rule="(has(self.leaderToken) ? self.leaderToken : 0) >= (has(oldSelf.leaderToken) ? oldSelf.leaderToken : 0)",message="the leader token never lowers: a deposed leader may not write"
 type FabricSubjectSpec struct {
 	// MachineID and Interface are the subject.
 	MachineID string `json:"machineID"`
@@ -53,6 +54,13 @@ type FabricSubjectSpec struct {
 	// +listType=map
 	// +listMapKey=id
 	Attachments []FabricAttachment `json:"attachments,omitempty"`
+	// LeaderToken is the fencing token of the controller replica that wrote
+	// the subject last: the leader-election Lease's leaseTransitions when it
+	// became the leader. It never lowers, so a deposed leader's write is
+	// refused once its successor wrote.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	LeaderToken int64 `json:"leaderToken,omitempty"`
 }
 
 // FabricSubject is the evpn backend's record of one network subject

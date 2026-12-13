@@ -107,6 +107,15 @@ spec:
                 x-kubernetes-list-type: map
               interface:
                 type: string
+              leaderToken:
+                description: |-
+                  LeaderToken is the fencing token of the controller replica that wrote
+                  the subject last: the leader-election Lease's leaseTransitions when it
+                  became the leader. It never lowers, so a deposed leader's write is
+                  refused once its successor wrote.
+                format: int64
+                minimum: 0
+                type: integer
               machineID:
                 description: MachineID and Interface are the subject.
                 type: string
@@ -120,6 +129,10 @@ spec:
             - interface
             - machineID
             type: object
+            x-kubernetes-validations:
+            - message: 'the leader token never lowers: a deposed leader may not write'
+              rule: '(has(self.leaderToken) ? self.leaderToken : 0) >= (has(oldSelf.leaderToken)
+                ? oldSelf.leaderToken : 0)'
         required:
         - spec
         type: object
