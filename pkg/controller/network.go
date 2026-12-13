@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
@@ -143,28 +144,68 @@ func equalStatus(a, b evpnv1alpha1.NetworkStatus) bool {
 // lowest VNI of the range no Network claims; 0 when every one is claimed.
 // The claims (uncached) make the VNIs unique however many controller
 // replicas allocate at once: a claim another Network holds is skipped for
-// the next VNI.
+// the next VNI. When none is free, the claims whose Network is gone are
+// deleted (reap), and it tries once more.
 func (r *NetworkReconciler) allocate(ctx context.Context, n *evpnv1alpha1.Network) (int32, error) {
-	var claims evpnv1alpha1.NetworkVNIClaimList
-	if err := r.Reader.List(ctx, &claims); err != nil {
-		return 0, err
-	}
-	taken := map[int32]bool{}
-	for _, c := range claims.Items {
-		if c.Holds(n) {
-			return c.Spec.VNI, nil
+	for attempt := 0; ; attempt++ {
+		var claims evpnv1alpha1.NetworkVNIClaimList
+		if err := r.Reader.List(ctx, &claims); err != nil {
+			return 0, err
 		}
-		taken[c.Spec.VNI] = true
+		taken := map[int32]bool{}
+		for _, c := range claims.Items {
+			if c.Holds(n) {
+				return c.Spec.VNI, nil
+			}
+			taken[c.Spec.VNI] = true
+		}
+		for v := r.VNIs.First; v <= r.VNIs.Last; v++ {
+			if taken[v] {
+				continue
+			}
+			if held, err := r.claim(ctx, n, v); err != nil || held {
+				return v, err
+			}
+		}
+		if attempt > 0 {
+			return 0, nil
+		}
+		reaped, err := r.reap(ctx, claims.Items)
+		if err != nil || reaped == 0 {
+			return 0, err
+		}
 	}
-	for v := r.VNIs.First; v <= r.VNIs.Last; v++ {
-		if taken[v] {
+}
+
+// reap deletes the claims of the range whose Network is gone, or is
+// another incarnation of its name (another UID), read uncached: a leak of
+// a Network whose finalizer never ran. It returns how many it deleted.
+// The delete is conditional on the claim's UID and version, so a claim
+// made again meanwhile stays.
+func (r *NetworkReconciler) reap(ctx context.Context, claims []evpnv1alpha1.NetworkVNIClaim) (int, error) {
+	n := 0
+	for _, c := range claims {
+		if c.Spec.VNI < r.VNIs.First || c.Spec.VNI > r.VNIs.Last {
 			continue
 		}
-		if held, err := r.claim(ctx, n, v); err != nil || held {
-			return v, err
+		owner := &evpnv1alpha1.Network{}
+		err := r.Reader.Get(ctx, client.ObjectKey{Namespace: c.Spec.Network.Namespace, Name: c.Spec.Network.Name}, owner)
+		if err == nil && string(owner.UID) == c.Spec.Network.UID {
+			continue
 		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return n, err
+		}
+		if err := r.Delete(ctx, &c, client.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}); err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				continue
+			}
+			return n, err
+		}
+		log.FromContext(ctx).Info("deleted a leaked VNI claim: its Network is gone", "vni", c.Spec.VNI, "network", c.Spec.Network)
+		n++
 	}
-	return 0, nil
+	return n, nil
 }
 
 // holds reports whether n holds the claim of vni, claiming it if no one

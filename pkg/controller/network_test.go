@@ -236,3 +236,35 @@ func TestNetworkMTUIsCappedByTheFabric(t *testing.T) {
 		t.Fatalf("MTU %d, want the fabric's 1500 minus 50", got.Status.MTU)
 	}
 }
+
+// TestLeakedVNIClaimsAreReclaimed (re-review m3): a NetworkVNIClaim whose
+// Network is gone (its finalizer never ran) or is another incarnation of
+// that name (another UID) is deleted when the range has no free VNI left,
+// and its VNI given out again.
+func TestLeakedVNIClaimsAreReclaimed(t *testing.T) {
+	c := runNetworks(t, VNIRange{First: 300, Last: 301})
+	ns := kubetest.Namespace(t, c)
+	ctx := context.Background()
+	for vni, name := range map[int32]string{300: "gone", 301: "blue"} {
+		claim := &evpnv1alpha1.NetworkVNIClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: evpnv1alpha1.VNIClaimName(vni), Labels: map[string]string{evpnv1alpha1.LabelNetwork: name}},
+			Spec:       evpnv1alpha1.NetworkVNIClaimSpec{VNI: vni, Network: evpnv1alpha1.NetworkReference{Namespace: ns, Name: name, UID: "a-previous-incarnation"}},
+		}
+		if err := c.Create(ctx, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	blue := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	newNetwork(t, c, ns, "red", "10.10.0.0/24")
+	red := waitNetwork(t, c, ns, "red", "Ready", ready)
+	if blue.Status.VNI == red.Status.VNI {
+		t.Fatalf("blue and red have VNI %d", blue.Status.VNI)
+	}
+	for _, n := range []*evpnv1alpha1.Network{blue, red} {
+		claim := &evpnv1alpha1.NetworkVNIClaim{}
+		if err := c.Get(ctx, client.ObjectKey{Name: evpnv1alpha1.VNIClaimName(n.Status.VNI)}, claim); err != nil || !claim.Holds(n) {
+			t.Fatalf("the claim of %s's VNI %d: %+v (%v)", n.Name, n.Status.VNI, claim.Spec, err)
+		}
+	}
+}
