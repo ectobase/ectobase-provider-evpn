@@ -69,9 +69,6 @@ type Node struct {
 	mu    sync.Mutex
 	state *State
 	dhcp  map[string]io.Closer
-	// broken are the attachments whose plumbing failed, and why: Repair
-	// plumbs them again.
-	broken map[string]error
 	// changed is called, without mu, after the local attachments changed;
 	// it is set and read under mu.
 	changed func()
@@ -111,7 +108,7 @@ func New(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, broken: map[string]error{}, changed: func() {},
+		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
 		identity: identity.Server{Services: []string{networknodev1alpha1.NetworkNode_ServiceDesc.ServiceName}},
 	}
 	if _, err := st.tracker(); err != nil {
@@ -120,8 +117,9 @@ func New(cfg Config) (*Node, error) {
 	if st.VTEP != "" && st.VTEP != cfg.VTEP.String() && len(st.Attachments) > 0 {
 		return nil, fmt.Errorf("node.json holds %d attachments plumbed with VTEP %s: VTEP %s would change their node, which stays for an attachment's life (ERI §7.6); detach them first", len(st.Attachments), st.VTEP, cfg.VTEP)
 	}
+	ensured := map[uint32]bool{}
 	for _, id := range slices.Sorted(maps.Keys(st.Attachments)) {
-		if err := n.plumb(id, st.Attachments[id]); err != nil {
+		if err := n.plumb(st.Attachments[id], ensured); err != nil {
 			cfg.Log.Error("re-adopting an attachment failed; it is retried", "attachment", id, "error", err)
 		}
 	}
@@ -147,19 +145,22 @@ func (n *Node) notify() {
 	fn()
 }
 
-// Repair plumbs again the attachments whose plumbing failed (at New, or
-// in an Attach), and starts again each DHCP server that died. It returns
-// what still fails.
+// Repair plumbs every attachment again: the attachments whose plumbing
+// failed (at New, or in an Attach), and the others too, so that a guard,
+// clsact qdisc or isolating sysctl someone removed while the agent ran is
+// back (EnsureVNI and EnsureTap are idempotent, and the guard's filter is
+// replaced atomically). Each VNI's devices are ensured once per Repair. A
+// DHCP server that died is started again. It returns what still fails.
+//
+// Each pass is a few netlink requests and sysctl writes per attachment and
+// per VNI: reading the state to compare it first would cost about as much.
 func (n *Node) Repair() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	var errs []error
+	ensured := map[uint32]bool{}
 	for _, id := range slices.Sorted(maps.Keys(n.state.Attachments)) {
-		a := n.state.Attachments[id]
-		if _, broken := n.broken[id]; !broken && alive(n.dhcp[a.Tap]) {
-			continue
-		}
-		if err := n.plumb(id, a); err != nil {
+		if err := n.plumb(n.state.Attachments[id], ensured); err != nil {
 			errs = append(errs, fmt.Errorf("attachment %s: %w", id, err))
 		}
 	}
@@ -231,26 +232,23 @@ func lease(a Attachment) (dhcpd.Lease, error) {
 	return dhcpd.Lease{MAC: hw, Prefix: prefix, MTU: uint16(a.Context.MTU), ServerMAC: ServerMAC(a.Context.VNI)}, nil
 }
 
-// plumb makes the VNI devices, tap and DHCP server of attachment id
-// exist, and records whether it failed (Repair). Idempotent. Called with
-// mu held.
-func (n *Node) plumb(id string, a Attachment) error {
-	if err := n.plumbOnce(a); err != nil {
-		n.broken[id] = err
-		return err
-	}
-	delete(n.broken, id)
-	return nil
-}
-
-func (n *Node) plumbOnce(a Attachment) error {
+// plumb makes the VNI devices, tap and DHCP server of attachment a
+// exist. Idempotent. ensured, when not nil, holds the VNIs whose devices
+// this pass ensured already (Repair, New): they are not ensured again.
+// Called with mu held.
+func (n *Node) plumb(a Attachment, ensured map[uint32]bool) error {
 	l, err := lease(a)
 	if err != nil {
 		return err
 	}
 	dp := n.cfg.Dataplane
-	if err := dp.EnsureVNI(a.Context.VNI, n.cfg.VTEP, a.Context.MTU); err != nil {
-		return err
+	if !ensured[a.Context.VNI] {
+		if err := dp.EnsureVNI(a.Context.VNI, n.cfg.VTEP, a.Context.MTU); err != nil {
+			return err
+		}
+		if ensured != nil {
+			ensured[a.Context.VNI] = true
+		}
 	}
 	if err := dp.EnsureTap(dataplane.Tap{
 		Name: a.Tap, VNI: a.Context.VNI, MTU: a.Context.MTU, Queues: a.Queues,
@@ -418,7 +416,7 @@ func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest)
 		return nil
 	})
 	if err == nil {
-		if perr := n.plumb(id, a); perr != nil {
+		if perr := n.plumb(a, nil); perr != nil {
 			err = status.Errorf(codes.Unavailable, "plumbing attachment %s: %v", id, perr)
 		}
 	}
@@ -506,7 +504,6 @@ func (n *Node) unplumb(id string, a Attachment) error {
 		_ = c.Close()
 		delete(n.dhcp, a.Tap)
 	}
-	delete(n.broken, id)
 	if err := n.cfg.Dataplane.DeleteTap(a.Tap); err != nil {
 		return err
 	}
