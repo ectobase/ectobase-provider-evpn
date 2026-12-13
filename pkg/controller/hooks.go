@@ -102,7 +102,9 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	if apierrors.IsNotFound(err) {
 		var created bool
 		if lease, created, err = h.allocate(ctx, n, cidr, machineID, iface, string(g.UID)); err == nil && created {
-			err = h.unlessGone(ctx, n, lease)
+			if err = h.unlessGone(ctx, n, lease); err == nil {
+				err = h.bindClaims(ctx, n, lease)
+			}
 		}
 	}
 	if err != nil {
@@ -246,19 +248,97 @@ func (h *Hooks) claim(ctx context.Context, n *evpnv1alpha1.Network, kind evpnv1a
 }
 
 // dropClaims deletes the subject's claims, but those of keep (nil: all).
+// Each delete is conditional on the claim's resourceVersion as listed: a
+// claim a Prepare bound to its lease meanwhile (bindClaims) stays, and the
+// call fails, to be retried.
 func (h *Hooks) dropClaims(ctx context.Context, ns, machineID, iface string, keep *evpnv1alpha1.NetworkLease) error {
-	var list evpnv1alpha1.NetworkAddressClaimList
-	if err := h.Reader.List(ctx, &list, client.InNamespace(ns), client.MatchingLabels{evpnv1alpha1.LabelSubject: evpnv1alpha1.SubjectLabel(machineID, iface)}); err != nil {
+	list, err := h.subjectClaims(ctx, ns, machineID, iface)
+	if err != nil {
 		return err
 	}
-	for _, c := range list.Items {
-		if !c.Holds(machineID, iface) {
-			continue // a hash collision of the label
-		}
+	return h.deleteClaims(ctx, list, keep)
+}
+
+// dropUnleased deletes the subject's claims that its lease, if it has one
+// (again: a Prepare on another replica), does not use. The claims are
+// listed before the lease is read, so a lease created after the read
+// bound its claims after the listing, and their deletes fail.
+func (h *Hooks) dropUnleased(ctx context.Context, ns, machineID, iface string) error {
+	list, err := h.subjectClaims(ctx, ns, machineID, iface)
+	if err != nil {
+		return err
+	}
+	lease := &evpnv1alpha1.NetworkLease{}
+	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: LeaseName(machineID, iface)}, lease); apierrors.IsNotFound(err) {
+		lease = nil
+	} else if err != nil {
+		return err
+	}
+	return h.deleteClaims(ctx, list, lease)
+}
+
+// subjectClaims lists the subject's claims, uncached.
+func (h *Hooks) subjectClaims(ctx context.Context, ns, machineID, iface string) ([]evpnv1alpha1.NetworkAddressClaim, error) {
+	var list evpnv1alpha1.NetworkAddressClaimList
+	if err := h.Reader.List(ctx, &list, client.InNamespace(ns), client.MatchingLabels{evpnv1alpha1.LabelSubject: evpnv1alpha1.SubjectLabel(machineID, iface)}); err != nil {
+		return nil, err
+	}
+	out := slices.DeleteFunc(list.Items, func(c evpnv1alpha1.NetworkAddressClaim) bool {
+		return !c.Holds(machineID, iface) // a hash collision of the label
+	})
+	return out, nil
+}
+
+// deleteClaims deletes claims, but those of keep (nil: all), each at the
+// resourceVersion it was read at.
+func (h *Hooks) deleteClaims(ctx context.Context, claims []evpnv1alpha1.NetworkAddressClaim, keep *evpnv1alpha1.NetworkLease) error {
+	for _, c := range claims {
 		if keep != nil && c.Spec.Network == keep.Spec.Network && (c.Spec.Address == keep.Spec.IP || c.Spec.Address == keep.Spec.MAC) {
 			continue
 		}
-		if err := h.Client.Delete(ctx, &c, client.Preconditions{UID: &c.UID}); client.IgnoreNotFound(err) != nil {
+		if err := h.Client.Delete(ctx, &c, client.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bindClaims marks the claims of a lease Prepare created with the lease's
+// UID, a write that changes their resourceVersion: a Release on another
+// replica that listed them before (it saw the previous lease go) fails to
+// delete them. A claim that is gone already is claimed again; one another
+// subject took meanwhile makes the lease void: it goes, and the Prepare is
+// retried.
+func (h *Hooks) bindClaims(ctx context.Context, n *evpnv1alpha1.Network, lease *evpnv1alpha1.NetworkLease) error {
+	for kind, addr := range map[evpnv1alpha1.AddressKind]string{evpnv1alpha1.AddressIP: lease.Spec.IP, evpnv1alpha1.AddressMAC: lease.Spec.MAC} {
+		c := &evpnv1alpha1.NetworkAddressClaim{}
+		err := h.Reader.Get(ctx, client.ObjectKey{Namespace: n.Namespace, Name: evpnv1alpha1.ClaimName(n.Name, kind, addr)}, c)
+		held := err == nil && c.Holds(lease.Spec.MachineID, lease.Spec.Interface)
+		switch {
+		case apierrors.IsNotFound(err):
+			if held, err = h.claim(ctx, n, kind, addr, lease.Spec.MachineID, lease.Spec.Interface); err != nil {
+				return err
+			}
+			if held {
+				continue // created now: no Release listed it
+			}
+		case err != nil:
+			return err
+		}
+		if !held {
+			if err := h.Client.Delete(ctx, lease, client.Preconditions{UID: &lease.UID}); client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			return fmt.Errorf("address %s of interface %s was claimed by another subject meanwhile", addr, lease.Spec.Interface)
+		}
+		if c.Annotations[evpnv1alpha1.AnnotationLease] == string(lease.UID) {
+			continue
+		}
+		if c.Annotations == nil {
+			c.Annotations = map[string]string{}
+		}
+		c.Annotations[evpnv1alpha1.AnnotationLease] = string(lease.UID)
+		if err := h.Client.Update(ctx, c); err != nil {
 			return err
 		}
 	}
@@ -281,7 +361,7 @@ func (h *Hooks) Release(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	defer h.mu.Unlock()
 	lease := &evpnv1alpha1.NetworkLease{}
 	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease); apierrors.IsNotFound(err) {
-		return h.dropClaims(ctx, g.Namespace, machineID, iface, nil)
+		return h.dropUnleased(ctx, g.Namespace, machineID, iface)
 	} else if err != nil {
 		return err
 	}
@@ -296,7 +376,7 @@ func (h *Hooks) Release(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 		if client.IgnoreNotFound(err) != nil {
 			return err
 		}
-		return h.dropClaims(ctx, g.Namespace, machineID, iface, nil)
+		return h.dropUnleased(ctx, g.Namespace, machineID, iface)
 	default:
 		lease.Spec.Grants = grants
 		return h.Client.Update(ctx, lease)
