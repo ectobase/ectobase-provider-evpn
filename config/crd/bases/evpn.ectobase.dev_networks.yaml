@@ -31,8 +31,8 @@ spec:
           Network is a tenant L2 network over the EVPN fabric. A Machine interface
           attaches to it with attachment {className: evpn, ref: {apiGroup:
           evpn.ectobase.dev, kind: Network, name}}, from the same namespace.
-          Its name has at most 200 characters, leaving room for the names the
-          provider derives from it.
+          Its name has at most 63 characters: it is the value of the
+          evpn.ectobase.dev/network label of its leases and claims.
         properties:
           apiVersion:
             description: |-
@@ -177,8 +177,8 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: a Network's name has at most 200 characters
-          rule: self.metadata.name.size() <= 200
+        - message: a Network's name has at most 63 characters (a label value)
+          rule: self.metadata.name.size() <= 63
     served: true
     storage: true
     subresources:

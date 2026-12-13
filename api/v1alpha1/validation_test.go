@@ -56,8 +56,13 @@ func TestNetworkValidation(t *testing.T) {
 	if err := c.Update(ctx, n); err == nil || !strings.Contains(err.Error(), "cidr is immutable") {
 		t.Fatalf("changing the cidr: %v", err)
 	}
-	if err := c.Create(ctx, network(ns, strings.Repeat("n", 201), "10.10.0.0/24", 0)); err == nil || !strings.Contains(err.Error(), "at most 200") {
-		t.Fatalf("a 201-character name: %v", err)
+	// At most 63 characters (re-review m4): the name is a label value
+	// (evpn.ectobase.dev/network) of its leases and claims.
+	if err := c.Create(ctx, network(ns, strings.Repeat("n", 63), "10.10.0.0/24", 0)); err != nil {
+		t.Fatalf("a 63-character name: %v", err)
+	}
+	if err := c.Create(ctx, network(ns, strings.Repeat("n", 64), "10.10.0.0/24", 0)); err == nil || !strings.Contains(err.Error(), "at most 63") {
+		t.Fatalf("a 64-character name: %v", err)
 	}
 }
 

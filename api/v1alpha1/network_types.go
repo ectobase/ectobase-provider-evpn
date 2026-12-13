@@ -53,9 +53,9 @@ type NetworkStatus struct {
 // Network is a tenant L2 network over the EVPN fabric. A Machine interface
 // attaches to it with attachment {className: evpn, ref: {apiGroup:
 // evpn.ectobase.dev, kind: Network, name}}, from the same namespace.
-// Its name has at most 200 characters, leaving room for the names the
-// provider derives from it.
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 200",message="a Network's name has at most 200 characters"
+// Its name has at most 63 characters: it is the value of the
+// evpn.ectobase.dev/network label of its leases and claims.
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="a Network's name has at most 63 characters (a label value)"
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="CIDR",type=string,JSONPath=`.spec.cidr`

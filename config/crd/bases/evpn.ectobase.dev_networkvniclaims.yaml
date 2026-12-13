@@ -65,7 +65,7 @@ spec:
                 description: Network holds it.
                 properties:
                   name:
-                    maxLength: 200
+                    maxLength: 63
                     minLength: 1
                     type: string
                   namespace:
