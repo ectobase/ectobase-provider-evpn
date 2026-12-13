@@ -383,6 +383,8 @@ func TestGuard(t *testing.T) {
 		{"another source MAC", ethFrame(bcast, other, unix.ETH_P_IP, ipv4Packet(x.ip, "10.1.0.9", unix.IPPROTO_UDP, 0, udp(1000, 2000))), false},
 		{"another source address", ethFrame(bcast, xm, unix.ETH_P_IP, ipv4Packet("10.1.0.9", "10.1.0.15", unix.IPPROTO_UDP, 0, udp(1000, 2000))), false},
 		{"from port 67 (a DHCP server)", ethFrame(bcast, xm, unix.ETH_P_IP, ipv4Packet(x.ip, "255.255.255.255", unix.IPPROTO_UDP, 0, udp(67, 68))), false},
+		{"to port 68 from another port (a forged DHCP reply)", ethFrame(bcast, xm, unix.ETH_P_IP, ipv4Packet(x.ip, "255.255.255.255", unix.IPPROTO_UDP, 0, udp(1234, 68))), false},
+		{"to port 68 by unicast (a forged DHCP reply)", ethFrame(bcast, xm, unix.ETH_P_IP, ipv4Packet(x.ip, "10.1.0.15", unix.IPPROTO_UDP, 0, udp(68, 68))), false},
 		{"to port 67 (for the DHCP server)", ethFrame(bcast, xm, unix.ETH_P_IP, ipv4Packet("0.0.0.0", "255.255.255.255", unix.IPPROTO_UDP, 0, udp(68, 67))), false},
 		{"a later fragment", ethFrame(bcast, xm, unix.ETH_P_IP, ipv4Packet(x.ip, "10.1.0.9", unix.IPPROTO_UDP, 1, udp(67, 68))), true},
 		{"to the server's MAC", ethFrame(serverMAC, xm, unix.ETH_P_IP, ipv4Packet(x.ip, "10.1.0.1", unix.IPPROTO_UDP, 0, udp(1000, 2000))), false},

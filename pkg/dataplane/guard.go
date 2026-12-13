@@ -27,8 +27,8 @@ const Mark = "ectobase-evpn"
 // Guard is what a tap lets its guest send: frames from the guest's MAC
 // only, IPv4 from its address, ARP for its address (or a probe), nothing to
 // or about the DHCP server (its server reads those before the guard) and no
-// DHCP server's replies. Everything else (other ethertypes, IPv6 included,
-// and VLAN-tagged frames) is dropped.
+// DHCP replies (from port 67, or to port 68 from any port). Everything else
+// (other ethertypes, IPv6 included, and VLAN-tagged frames) is dropped.
 type Guard struct {
 	MAC net.HardwareAddr
 	IP  netip.Addr
@@ -80,11 +80,13 @@ func (g Guard) program() ([]bpf.RawInstruction, error) {
 		{ins: bpf.JumpIf{Cond: bpf.JumpBitsSet, Val: 0x1fff}, yes: "pass"},
 		{ins: bpf.LoadMemShift{Off: 14}},
 		// From port 67: a DHCP server's reply; to port 67: for the server,
-		// which read it.
+		// which read it; to port 68: a DHCP reply, whatever its source
+		// port (a client never sends to another client's port).
 		{ins: bpf.LoadIndirect{Off: 14, Size: 2}},
 		{ins: bpf.JumpIf{Cond: bpf.JumpEqual, Val: 67}, yes: "drop"},
 		{ins: bpf.LoadIndirect{Off: 16, Size: 2}},
 		{ins: bpf.JumpIf{Cond: bpf.JumpEqual, Val: 67}, yes: "drop"},
+		{ins: bpf.JumpIf{Cond: bpf.JumpEqual, Val: 68}, yes: "drop"},
 		{ins: bpf.RetConstant{Val: 0}},
 		// ARP: the sender's MAC must be the guest's, the sender's address
 		// the guest's or none (a probe); a question for the server's
