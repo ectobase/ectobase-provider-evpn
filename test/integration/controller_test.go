@@ -10,14 +10,17 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
@@ -29,6 +32,7 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
@@ -116,38 +120,139 @@ func waitRoutes(t *testing.T, sp *speaker.Speaker, want []routes.Route) {
 	})
 }
 
-// TestControllerDrivesTheFabric: a Network gets its VNI; a grant on it is
-// prepared with a lease, committed once bound (its route reaches the
-// fabric), a migration target is committed at the target preference and
-// promoted at switch-over, and a Fence of the old epoch with the lost
-// host's address leaves no route of that host.
-func TestControllerDrivesTheFabric(t *testing.T) {
-	c := central.Client
+// controllerRun is a controller.Run in a test, on its own reflector, with
+// a receiving host's speaker.
+type controllerRun struct {
+	ns   string
+	rr   *rr.RR
+	host *speaker.Speaker
+	// stopped is closed when Run returned; err is what it returned.
+	stopped chan struct{}
+	err     error
+}
+
+// runController runs the controller in namespace ns until the test ends.
+func runController(t *testing.T, ns string, leaderElection bool) *controllerRun {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	local := bgptest.Loopback(t)
-	_, rrAddr := bgptest.RR(t, local)
-	nsObj := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
-	done := make(chan error, 1)
+	r, rrAddr := bgptest.RR(t, local)
+	run := &controllerRun{ns: ns, rr: r, stopped: make(chan struct{})}
 	go func() {
-		done <- controller.Run(ctx, controller.Options{
+		defer close(run.stopped)
+		run.err = controller.Run(ctx, controller.Options{
 			Config: central.Config, VNIs: controller.VNIRange{First: 1000, Last: 1099},
-			Namespace: nsObj, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
-			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3},
-			ResyncInterval: time.Second, DisableLeaderElection: true,
+			Namespace: ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
+			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}},
+			ResyncInterval: time.Second, DisableLeaderElection: !leaderElection,
 		})
 	}()
 	t.Cleanup(func() {
 		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("the controller: %v", err)
-		}
+		<-run.stopped
 	})
 	recvAddr := bgptest.Loopback(t)
-	host := bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
+	run.host = bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
+	return run
+}
 
+// TestControllerDrivesTheFabric: the flow of driveTheFabric, without
+// leader election.
+func TestControllerDrivesTheFabric(t *testing.T) {
+	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
+	run := runController(t, ns, false)
+	driveTheFabric(t, run)
+	if err := statusOf(run); err != nil {
+		t.Fatalf("the controller: %v", err)
+	}
+}
+
+// statusOf returns run's error, nil while it runs.
+func statusOf(run *controllerRun) error {
+	select {
+	case <-run.stopped:
+		if run.err == nil {
+			return errors.New("the controller stopped")
+		}
+		return run.err
+	default:
+		return nil
+	}
+}
+
+// TestControllerDrivesTheFabricAsLeader: with leader election, after a
+// previous leader (the Lease's leaseTransitions 4): the flow of
+// driveTheFabric, the FabricSubjects written with the leader token 5;
+// then the Lease is taken away, and Run stops the speaker itself (its
+// session to the reflector drops) and returns.
+func TestControllerDrivesTheFabricAsLeader(t *testing.T) {
+	c := central.Client
+	ctx := context.Background()
+	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
+	lease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "ectobase-evpn-controller.evpn.ectobase.dev"},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity: ptr.To("previous"), LeaseDurationSeconds: ptr.To[int32](1), LeaseTransitions: ptr.To[int32](4),
+			AcquireTime: &metav1.MicroTime{Time: time.Now().Add(-time.Hour)}, RenewTime: &metav1.MicroTime{Time: time.Now().Add(-time.Hour)},
+		},
+	}
+	must(t, c.Create(ctx, lease))
+	run := runController(t, ns, true)
+	driveTheFabric(t, run)
+	var subjects evpnv1alpha1.FabricSubjectList
+	must(t, c.List(ctx, &subjects, client.InNamespace(ns)))
+	if len(subjects.Items) == 0 {
+		t.Fatal("no FabricSubject")
+	}
+	for _, s := range subjects.Items {
+		if s.Spec.LeaderToken != 5 {
+			t.Fatalf("FabricSubject %s has leader token %d, want 5", s.Name, s.Spec.LeaderToken)
+		}
+	}
+	if n, err := run.rr.Established(ctx); err != nil || n != 2 {
+		t.Fatalf("%d established sessions (%v), want the controller's and the host's", n, err)
+	}
+
+	// Another replica takes the Lease.
+	eventually(t, "the Lease taken", func() bool {
+		if c.Get(ctx, client.ObjectKeyFromObject(lease), lease) != nil {
+			return false
+		}
+		lease.Spec.HolderIdentity, lease.Spec.LeaseDurationSeconds = ptr.To("thief"), ptr.To[int32](3600)
+		lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now()}
+		lease.Spec.LeaseTransitions = ptr.To(*lease.Spec.LeaseTransitions + 1)
+		return c.Update(ctx, lease) == nil
+	})
+	select {
+	case <-run.stopped:
+	case <-time.After(60 * time.Second):
+		t.Fatal("Run kept running without the Lease")
+	}
+	if run.err == nil {
+		t.Fatal("Run returned no error after it lost the Lease")
+	}
+	t.Logf("Run returned: %v", run.err)
+	n, err := run.rr.Established(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("after Run returned %d sessions are established (%v): the deposed leader's speaker still runs", n, err)
+	}
+}
+
+// driveTheFabric: a Network gets its VNI; a grant on it is prepared with a
+// lease, committed once bound (its route reaches the fabric), a migration
+// target is committed at the target preference and promoted at
+// switch-over, and a Fence of the old epoch with the lost host's address
+// leaves no route of that host once it is enforced.
+func driveTheFabric(t *testing.T, run *controllerRun) {
+	t.Helper()
+	c := central.Client
+	ctx := context.Background()
+	nsObj, host := run.ns, run.host
 	must(t, c.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: nsObj, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
 	eventually(t, "blue Ready", func() bool {
+		if err := statusOf(run); err != nil {
+			t.Fatalf("the controller stopped: %v", err)
+		}
 		n := &evpnv1alpha1.Network{}
 		return c.Get(ctx, client.ObjectKey{Namespace: nsObj, Name: "blue"}, n) == nil && meta.IsStatusConditionTrue(n.Status.Conditions, evpnv1alpha1.ConditionReady)
 	})
@@ -197,7 +302,17 @@ func TestControllerDrivesTheFabric(t *testing.T) {
 		e := runtimev1alpha1.EnforcerStatus(f, "evpn")
 		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 	})
-	waitRoutes(t, host, nil)
+	// Enforced means withdrawn: the backend reports a Fence only once its
+	// speaker holds no route of it, so the receiver has none moments later.
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if got, err := host.Routes(ctx); err == nil && len(got) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			got, _ := host.Routes(ctx)
+			t.Fatalf("2 s after the Fence was enforced the fabric still has %+v", got)
+		}
+	}
 
 	// The grants go: withdrawn, and the lease with the last.
 	for _, na := range []*runtimev1alpha1.NetworkAttachment{e1, e2} {

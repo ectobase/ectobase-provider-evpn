@@ -17,16 +17,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/ectobase/ectobase/eri/socket"
@@ -146,22 +153,36 @@ func Scheme() *runtime.Scheme {
 	return s
 }
 
+// LeaderElectionID is the name of the leader-election Lease in Namespace.
+const LeaderElectionID = "ectobase-evpn-controller.evpn.ectobase.dev"
+
 // Run runs the controller until ctx is done or it loses its leadership.
-// It never closes its speaker: the process exits, its BGP sessions drop
-// without a NOTIFICATION, and the reflectors keep its routes for the
-// restart time until the next leader originates them again.
+// When the leader's part stops (ctx done, or the Lease lost) it abandons
+// its speaker before Run returns: the BGP sessions drop without a
+// NOTIFICATION, and the reflectors keep its routes for the
+// graceful-restart time until the next leader originates them again.
 func Run(ctx context.Context, o Options) error {
 	if err := o.complete(); err != nil {
 		return err
 	}
 	ctrl.SetLogger(logr.FromSlogHandler(o.Log.Handler()))
-	mgr, err := ctrl.NewManager(o.Config, ctrl.Options{
-		Scheme:                  Scheme(),
-		Metrics:                 metricsserver.Options{BindAddress: o.MetricsBindAddress},
-		LeaderElection:          !o.DisableLeaderElection,
-		LeaderElectionID:        "ectobase-evpn-controller.evpn.ectobase.dev",
-		LeaderElectionNamespace: o.Namespace,
-	})
+	l := &leader{o: o, done: make(chan struct{})}
+	mo := ctrl.Options{
+		Scheme:  Scheme(),
+		Metrics: metricsserver.Options{BindAddress: o.MetricsBindAddress},
+		// As core's networkpoollet: Run may run more than once in a process
+		// (tests), and its controllers' names are fixed.
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+	}
+	if !o.DisableLeaderElection {
+		lock, err := leaseLock(o)
+		if err != nil {
+			return err
+		}
+		l.lock = lock
+		mo.LeaderElection, mo.LeaderElectionResourceLockInterface = true, lock
+	}
+	mgr, err := ctrl.NewManager(o.Config, mo)
 	if err != nil {
 		return fmt.Errorf("controller: the manager: %w", err)
 	}
@@ -169,31 +190,89 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	l.direct = direct
 	if err := (&NetworkReconciler{Client: mgr.GetClient(), Reader: direct, VNIs: o.VNIs, FabricMTU: o.FabricMTU}).SetupWithManager(mgr); err != nil {
 		return err
 	}
-	if err := mgr.Add(&leader{o: o, direct: direct}); err != nil {
+	if err := mgr.Add(l); err != nil {
 		return err
 	}
-	return mgr.Start(ctx)
+	err = mgr.Start(ctx)
+	// A lost Lease stops the manager without waiting for its runnables:
+	// wait for the leader's part, so its speaker is gone when Run returns.
+	if l.started.Load() {
+		<-l.done
+	}
+	return err
+}
+
+// leaseLock is the leader-election Lease, with an identity of this
+// process that leader.Start can compare with the Lease's holder.
+func leaseLock(o Options) (resourcelock.Interface, error) {
+	host, err := os.Hostname()
+	if err != nil {
+		return nil, err
+	}
+	cfg := rest.AddUserAgent(rest.CopyConfig(o.Config), "leader-election")
+	core, err := corev1client.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	coord, err := coordinationv1client.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return resourcelock.New(resourcelock.LeasesResourceLock, o.Namespace, LeaderElectionID, core, coord,
+		resourcelock.ResourceLockConfig{Identity: host + "_" + string(uuid.NewUUID())})
 }
 
 // leader runs the fabric on the leader: speaker, backend, networkpoollet.
 type leader struct {
 	o      Options
 	direct client.Client
+	// lock is the leader-election Lease; nil without leader election.
+	lock resourcelock.Interface
+	// started is set when Start begins; done is closed when it returned.
+	started atomic.Bool
+	done    chan struct{}
 }
 
 func (l *leader) NeedLeaderElection() bool { return true }
 
+// token is the leader's fencing token: the Lease's leaseTransitions, which
+// the election raised when this process took it over. It fails when the
+// Lease is not this process's (any more).
+func (l *leader) token(ctx context.Context) (int64, error) {
+	if l.lock == nil {
+		return 0, nil
+	}
+	rec, _, err := l.lock.Get(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("controller: reading the leader-election Lease: %w", err)
+	}
+	if rec.HolderIdentity != l.lock.Identity() {
+		return 0, fmt.Errorf("controller: the leader-election Lease is %q's, not this process's", rec.HolderIdentity)
+	}
+	return int64(rec.LeaderTransitions), nil
+}
+
 func (l *leader) Start(ctx context.Context) error {
+	l.started.Store(true)
+	defer close(l.done)
 	o := l.o
+	token, err := l.token(ctx)
+	if err != nil {
+		return err
+	}
 	sp, err := speaker.Start(ctx, o.Speaker)
 	if err != nil {
 		return err
 	}
+	// However the leader's part ends, the speaker goes without a
+	// NOTIFICATION: the reflectors keep its routes for the next leader.
+	defer sp.Abandon()
 	b, err := fabric.New(ctx, fabric.Config{
-		Store:      &fabric.CRDStore{Client: l.direct, Namespace: o.Namespace},
+		Store:      &fabric.CRDStore{Client: l.direct, Namespace: o.Namespace, LeaderToken: token},
 		Originator: sp, ResyncInterval: o.ResyncInterval, Log: o.Log.With("component", "backend"),
 	})
 	if err != nil {
