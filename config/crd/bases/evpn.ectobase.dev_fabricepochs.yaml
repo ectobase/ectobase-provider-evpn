@@ -1,0 +1,75 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: fabricepochs.evpn.ectobase.dev
+spec:
+  group: evpn.ectobase.dev
+  names:
+    kind: FabricEpoch
+    listKind: FabricEpochList
+    plural: fabricepochs
+    singular: fabricepoch
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.epoch
+      name: Epoch
+      type: integer
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          FabricEpoch is the evpn controller's leader-token counter, in the
+          controller's namespace next to the FabricSubjects: a controller replica
+          that became the leader raises it, and writes with the value it got, so
+          the FabricSubjects refuse its predecessor's writes. It is separate from
+          the leader-election Lease, whose leaseTransitions restart at 0 when the
+          Lease is deleted. Deleted itself, the next leader creates it again
+          above the highest token stored in a FabricSubject.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: FabricEpochSpec is the last leader token handed out.
+            properties:
+              epoch:
+                description: |-
+                  Epoch is the leader token of the latest leader: each new leader
+                  raises it by one (an update at the version it read) and writes it
+                  into the FabricSubjects (spec.leaderToken).
+                format: int64
+                minimum: 0
+                type: integer
+            required:
+            - epoch
+            type: object
+            x-kubernetes-validations:
+            - message: the epoch never lowers
+              rule: self.epoch >= oldSelf.epoch
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: the one FabricEpoch is named leader
+          rule: self.metadata.name == 'leader'
+    served: true
+    storage: true
+    subresources: {}

@@ -3,8 +3,8 @@
 
 // Package v1alpha1 is the evpn.ectobase.dev/v1alpha1 API: the tenant's
 // Network, and the provider's own records: NetworkLease and
-// NetworkAddressClaim (IPAM), NetworkVNIClaim (VNIs) and FabricSubject
-// (the backend).
+// NetworkAddressClaim (IPAM), NetworkVNIClaim (VNIs), FabricSubject and
+// FabricEpoch (the backend and its leader token).
 // Central's kube-apiserver serves them as CRDs (config/crd).
 // +kubebuilder:object:generate=true
 // +groupName=evpn.ectobase.dev
@@ -60,6 +60,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&NetworkAddressClaim{}, &NetworkAddressClaimList{},
 		&NetworkVNIClaim{}, &NetworkVNIClaimList{},
 		&FabricSubject{}, &FabricSubjectList{},
+		&FabricEpoch{}, &FabricEpochList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
