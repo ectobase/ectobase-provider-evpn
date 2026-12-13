@@ -8,6 +8,7 @@ import (
 )
 
 // NetworkSpec is a tenant's L2 network.
+// +kubebuilder:validation:XValidation:rule="has(self.mtu) == has(oldSelf.mtu) && (!has(self.mtu) || self.mtu == oldSelf.mtu)",message="mtu is immutable: the grants' contexts carry it"
 type NetworkSpec struct {
 	// CIDR is the network's IPv4 prefix (a network address, /16 to /30),
 	// from which every interface gets its address. Networks are separate L2
@@ -19,8 +20,9 @@ type NetworkSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || cidr(self) == cidr(self).masked()",message="cidr must be a network address: its host bits zero"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="cidr is immutable"
 	CIDR string `json:"cidr"`
-	// MTU of the network's interfaces. Default: the fabric MTU minus the
-	// VXLAN overhead of 50 bytes (the controller's --fabric-mtu).
+	// MTU of the network's interfaces, at most the fabric MTU minus the
+	// VXLAN overhead of 50 bytes (the controller's --fabric-mtu), which is
+	// the default. Immutable.
 	// +optional
 	// +kubebuilder:validation:Minimum=576
 	// +kubebuilder:validation:Maximum=9000
@@ -37,7 +39,8 @@ type NetworkStatus struct {
 	// +kubebuilder:validation:Maximum=65535
 	// +kubebuilder:validation:XValidation:rule="oldSelf == 0 || self == oldSelf",message="vni is set once"
 	VNI int32 `json:"vni,omitempty"`
-	// MTU is the MTU in effect: spec.mtu, or the default.
+	// MTU is the MTU in effect: spec.mtu (capped at the fabric MTU minus
+	// 50), or the default; set once.
 	// +optional
 	MTU int32 `json:"mtu,omitempty"`
 	// Conditions: Ready once the network has its VNI.

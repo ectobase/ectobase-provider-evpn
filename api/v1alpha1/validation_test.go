@@ -303,3 +303,32 @@ func TestNetworkVNIClaimIsTheVNI(t *testing.T) {
 		t.Fatalf("changing the claim: %v", err)
 	}
 }
+
+// TestNetworkMTUIsImmutable: grants' contexts carry the MTU from their
+// Prepare, so a Network's MTU never changes: set, changed or removed.
+func TestNetworkMTUIsImmutable(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ns := kubetest.Namespace(t, c)
+	ctx := context.Background()
+	with, without := network(ns, "with", "10.10.0.0/24", 1400), network(ns, "without", "10.10.0.0/24", 0)
+	for _, n := range []*evpnv1alpha1.Network{with, without} {
+		if err := c.Create(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, change := range map[string]func(){
+		"changed": func() { with.Spec.MTU = 1300 },
+		"removed": func() { with.Spec.MTU = 0 },
+		"set":     func() { without.Spec.MTU = 1300 },
+	} {
+		with.Spec.MTU, without.Spec.MTU = 1400, 0
+		change()
+		n := with
+		if name == "set" {
+			n = without
+		}
+		if err := c.Update(ctx, n); err == nil || !strings.Contains(err.Error(), "mtu is immutable") {
+			t.Errorf("mtu %s: %v", name, err)
+		}
+	}
+}

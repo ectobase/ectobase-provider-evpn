@@ -222,3 +222,17 @@ func TestNetworksAcrossReplicasGetDistinctVNIs(t *testing.T) {
 		seen[n.Status.VNI] = name
 	}
 }
+
+// TestNetworkMTUIsCappedByTheFabric: a Network's MTU is at most the fabric
+// MTU minus the VXLAN overhead, whatever spec.mtu asks.
+func TestNetworkMTUIsCappedByTheFabric(t *testing.T) {
+	c := runNetworks(t, VNIRange{First: 800, Last: 899})
+	ns := kubetest.Namespace(t, c)
+	n := &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "jumbo"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24", MTU: 9000}}
+	if err := c.Create(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitNetwork(t, c, ns, "jumbo", "Ready", ready); got.Status.MTU != 1450 {
+		t.Fatalf("MTU %d, want the fabric's 1500 minus 50", got.Status.MTU)
+	}
+}

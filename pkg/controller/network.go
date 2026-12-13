@@ -77,9 +77,13 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 	want := n.DeepCopy()
-	want.Status.MTU = n.Spec.MTU
 	if want.Status.MTU == 0 {
+		// Set once: grants' contexts carry it, so a changed --fabric-mtu
+		// applies to new Networks only.
 		want.Status.MTU = r.FabricMTU - VXLANOverhead
+		if n.Spec.MTU != 0 && n.Spec.MTU < want.Status.MTU {
+			want.Status.MTU = n.Spec.MTU
+		}
 	}
 	var requeue time.Duration
 	held := true

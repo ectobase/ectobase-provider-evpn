@@ -75,8 +75,9 @@ spec:
                   rule: self == oldSelf
               mtu:
                 description: |-
-                  MTU of the network's interfaces. Default: the fabric MTU minus the
-                  VXLAN overhead of 50 bytes (the controller's --fabric-mtu).
+                  MTU of the network's interfaces, at most the fabric MTU minus the
+                  VXLAN overhead of 50 bytes (the controller's --fabric-mtu), which is
+                  the default. Immutable.
                 format: int32
                 maximum: 9000
                 minimum: 576
@@ -84,6 +85,10 @@ spec:
             required:
             - cidr
             type: object
+            x-kubernetes-validations:
+            - message: 'mtu is immutable: the grants'' contexts carry it'
+              rule: has(self.mtu) == has(oldSelf.mtu) && (!has(self.mtu) || self.mtu
+                == oldSelf.mtu)
           status:
             description: NetworkStatus is what the provider allocated for a Network.
             properties:
@@ -148,7 +153,9 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               mtu:
-                description: 'MTU is the MTU in effect: spec.mtu, or the default.'
+                description: |-
+                  MTU is the MTU in effect: spec.mtu (capped at the fabric MTU minus
+                  50), or the default; set once.
                 format: int32
                 type: integer
               vni:
