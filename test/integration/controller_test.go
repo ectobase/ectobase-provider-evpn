@@ -232,9 +232,16 @@ func TestControllerDrivesTheFabricAsLeader(t *testing.T) {
 		t.Fatal("Run returned no error after it lost the Lease")
 	}
 	t.Logf("Run returned: %v", run.err)
-	n, err := run.rr.Established(ctx)
-	if err != nil || n != 1 {
-		t.Fatalf("after Run returned %d sessions are established (%v): the deposed leader's speaker still runs", n, err)
+	// The speaker is stopped when Run returns; the reflector sees its
+	// session close a moment later.
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		n, err := run.rr.Established(ctx)
+		if err == nil && n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("3 s after Run returned %d sessions are established (%v): the deposed leader's speaker still runs", n, err)
+		}
 	}
 }
 
