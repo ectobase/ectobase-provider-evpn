@@ -107,8 +107,8 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	if err != nil {
 		return nil, err
 	}
-	if lease.Spec.Network != n.Name {
-		return nil, fmt.Errorf("%w: interface %s is leased on network %s", poollet.ErrInvalid, iface, lease.Spec.Network)
+	if lease.Spec.Network != n.Name || !slices.ContainsFunc(lease.OwnerReferences, func(o metav1.OwnerReference) bool { return o.UID == n.UID }) {
+		return nil, fmt.Errorf("%w: interface %s is leased on network %s, not on this one (uid %s)", poollet.ErrInvalid, iface, lease.Spec.Network, n.UID)
 	}
 	if !slices.Contains(lease.Spec.Grants, string(g.UID)) {
 		lease.Spec.Grants = append(lease.Spec.Grants, string(g.UID))

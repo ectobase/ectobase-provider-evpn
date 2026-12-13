@@ -10,6 +10,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -102,4 +103,25 @@ func TestPrepareRacingANetworkRecreation(t *testing.T) {
 		t.Fatalf("Prepare racing the Network's recreation: %v, want ErrInvalid", err)
 	}
 	expectNothingLeased(t, c, ns, "m1", "eth0")
+}
+
+// TestPrepareRefusesALeaseOfAnotherNetworkOfTheName: a lease is the
+// Network's by owner as well as by name: one left by an earlier Network of
+// the same name is not this one's.
+func TestPrepareRefusesALeaseOfAnotherNetworkOfTheName(t *testing.T) {
+	h, c, ns := hooksFor(t)
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	old := n.DeepCopy()
+	old.UID = "an-earlier-blue"
+	lease := &evpnv1alpha1.NetworkLease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: LeaseName("m1", "eth0"), Labels: map[string]string{evpnv1alpha1.LabelNetwork: "blue"}, OwnerReferences: ownedBy(old)},
+		Spec:       evpnv1alpha1.NetworkLeaseSpec{Network: "blue", MachineID: "m1", Interface: "eth0", MAC: "02:ec:00:00:00:01", IP: "10.10.0.2"},
+	}
+	if err := c.Create(context.Background(), lease); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
+		t.Fatalf("Prepare on an earlier blue's lease: %v, want ErrInvalid", err)
+	}
 }
