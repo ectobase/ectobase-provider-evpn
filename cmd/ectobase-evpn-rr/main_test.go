@@ -47,8 +47,28 @@ func TestFlags(t *testing.T) {
 	if err := os.WriteFile(pw, []byte("s3cret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=" + pw, "--ttl-security-hops=2"}); err != nil || c.Password != "s3cret" || c.TTLSecurityHops != 2 {
-		t.Fatalf("auth: %q, %d, %v", c.Password, c.TTLSecurityHops, err)
+	opw := filepath.Join(t.TempDir(), "opw")
+	if err := os.WriteFile(opw, []byte("0r1g1n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=" + pw, "--originator-password-file=" + opw, "--ttl-security-hops=2"}); err != nil ||
+		c.Password != "s3cret" || c.OriginatorPassword != "0r1g1n" || c.TTLSecurityHops != 2 {
+		t.Fatalf("auth: %q, %q, %d, %v", c.Password, c.OriginatorPassword, c.TTLSecurityHops, err)
+	}
+	// The clients' password alone would leave the originators' sessions
+	// open, and one password for both would let a client pass for an
+	// originator: both refused.
+	for _, bad := range [][]string{
+		{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=" + pw},
+		{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=" + pw, "--originator-password-file=" + pw},
+		{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=" + pw, "--originator-password-file=/nonexistent"},
+	} {
+		if _, _, err := parseFlags(bad); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+	if c, _, err := parseFlags([]string{"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--originator-password-file=" + opw}); err != nil || c.Password != "" || c.OriginatorPassword != "0r1g1n" {
+		t.Fatalf("an originator password alone: %q, %q, %v", c.Password, c.OriginatorPassword, err)
 	}
 	for _, bad := range [][]string{{"--clients=10.0.0.0/8", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8"}, {"--router-id=10.255.0.1", "--clients=nope", "--originator=10.0.0.5"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=x"}, {"--what"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=0"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--asn=4294967296"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=2"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--hold-time=9", "--keepalive=4"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--bgp-password-file=/nonexistent"}, {"--router-id=10.255.0.1", "--clients=10.0.0.0/8", "--originator=10.0.0.5", "--ttl-security-hops=255"}} {
 		if _, _, err := parseFlags(bad); err == nil {

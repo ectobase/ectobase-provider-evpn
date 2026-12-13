@@ -32,7 +32,7 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	var c rr.Config
 	var listen, clients, originators cliflag.Strings
 	var asn, grt, deferral, hold, keepalive, ttlHops uint
-	var passwordFile string
+	var passwordFile, originatorPasswordFile string
 	var port int
 	var level slog.Level
 	fs.StringVar(&c.RouterID, "router-id", "", "BGP identifier and cluster id (an IPv4 address). Required.")
@@ -45,7 +45,8 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	fs.UintVar(&deferral, "deferral-time", rr.DefaultDeferralTime, "Seconds to wait at most, after a start, for the originators' End-of-RIB.")
 	fs.UintVar(&hold, "hold-time", 0, "BGP hold time in seconds: 0 (GoBGP's 90) or at least 3.")
 	fs.UintVar(&keepalive, "keepalive", 0, "BGP keepalive interval in seconds, at most a third of the hold time; 0: a third of it.")
-	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of every session (one line); every agent and controller needs the same. Default: none.")
+	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the clients' sessions (one line); every agent needs the same. Requires --originator-password-file. Default: none.")
+	fs.StringVar(&originatorPasswordFile, "originator-password-file", "", "File with the TCP-MD5 password of the originators' sessions (one line), another than the clients': the controller replicas need it, the agents never get it. Default: none.")
 	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: accept sessions only from peers at most this many hops away (1: directly connected), which must use it too; 0: off.")
 	fs.TextVar(&level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	if err := fs.Parse(args); err != nil {
@@ -73,7 +74,17 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	if err != nil {
 		return rr.Config{}, 0, fmt.Errorf("--bgp-password-file: %w", err)
 	}
-	c.Password, c.TTLSecurityHops = pw, uint8(ttlHops)
+	opw, err := cliflag.PasswordFile(originatorPasswordFile)
+	if err != nil {
+		return rr.Config{}, 0, fmt.Errorf("--originator-password-file: %w", err)
+	}
+	if pw != "" && opw == "" {
+		return rr.Config{}, 0, errors.New("--bgp-password-file needs --originator-password-file: the originators' sessions would not be authenticated")
+	}
+	if pw != "" && pw == opw {
+		return rr.Config{}, 0, errors.New("--originator-password-file has the clients' password: a client could pass for an originator")
+	}
+	c.Password, c.OriginatorPassword, c.TTLSecurityHops = pw, opw, uint8(ttlHops)
 	for _, o := range originators {
 		a, err := netip.ParseAddr(o)
 		if err != nil {
@@ -94,7 +105,7 @@ func parseFlags(args []string) (rr.Config, slog.Level, error) {
 func runMain(args []string) int {
 	c, level, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30] [--hold-time=90] [--keepalive=30] [--bgp-password-file=PATH] [--ttl-security-hops=N]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30] [--hold-time=90] [--keepalive=30] [--bgp-password-file=PATH --originator-password-file=PATH] [--ttl-security-hops=N]")
 		return 0
 	}
 	if err != nil {

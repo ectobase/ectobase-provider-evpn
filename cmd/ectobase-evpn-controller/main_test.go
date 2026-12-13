@@ -205,7 +205,8 @@ func kubeconfig(t *testing.T, cen *centraltest.Central, user string) string {
 // TestRunDrivesTheFabricWithItsRBAC runs the controller as the binary
 // does, with --kubeconfig acting as the ServiceAccount of the example RBAC
 // manifest (and only its permissions), leader election in --namespace,
-// and a reflector that wants a password and GTSM: a Network gets its VNI,
+// and a reflector that wants passwords (the originators' for the
+// controller, the clients' for the host) and GTSM: a Network gets its VNI,
 // a grant is prepared and, once bound, its route reaches a host through
 // the reflector; a Fence with the host's address is enforced and leaves
 // no route; the deleted grant releases its lease.
@@ -217,13 +218,13 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	ns := nsObj.Name
 	user := applyRBAC(t, c, ns)
 
-	const password = "fabric-secret"
+	const password, clientPassword = "originator-secret", "client-secret"
 	local, recvAddr := bgptest.Loopback(t), bgptest.Loopback(t)
 	port := bgptest.FreePort(t)
 	reflector, err := rr.Start(ctx, rr.Config{
 		RouterID: "10.255.255.254", ListenAddresses: []string{"127.0.0.1"}, Port: port,
 		Clients: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, Originators: []netip.Addr{netip.MustParseAddr(local)},
-		HoldTime: 9, KeepaliveInterval: 3, DeferralTime: 120, Password: password, TTLSecurityHops: 1,
+		HoldTime: 9, KeepaliveInterval: 3, DeferralTime: 120, Password: clientPassword, OriginatorPassword: password, TTLSecurityHops: 1,
 	})
 	must(t, err)
 	t.Cleanup(reflector.Stop)
@@ -263,7 +264,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		}
 	}
 	host := bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, ReceiveOnly: true,
-		Password: password, TTLSecurityHops: 1, HoldTime: 9, KeepaliveInterval: 3})
+		Password: clientPassword, TTLSecurityHops: 1, HoldTime: 9, KeepaliveInterval: 3})
 
 	must(t, c.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
 	eventually(t, "blue Ready", func() bool {

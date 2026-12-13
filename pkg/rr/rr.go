@@ -6,8 +6,9 @@
 // Every peer in its client ranges is a route-reflector client (dynamic
 // neighbours) whose own routes are rejected: hosts originate nothing. The
 // backends that originate the routes (Config.Originators) are static,
-// passive neighbours. Sessions can be authenticated (TCP-MD5,
-// Config.Password) and limited to nearby peers (GTSM,
+// passive neighbours. Sessions can be authenticated (TCP-MD5: the
+// clients with Config.Password, the originators with their own
+// Config.OriginatorPassword) and limited to nearby peers (GTSM,
 // Config.TTLSecurityHops). Graceful restart is on both ways:
 //   - as a helper, it keeps a restarting client's routes for the client's
 //     restart time;
@@ -85,9 +86,15 @@ type Config struct {
 	// its clients' End-of-RIB before it sends them routes. Default
 	// DefaultDeferralTime.
 	DeferralTime uint32
-	// Password, when set, authenticates every session with TCP-MD5 (RFC
-	// 2385): the reflector and every speaker need the same one.
+	// Password, when set, authenticates the clients' sessions with TCP-MD5
+	// (RFC 2385): every client needs the same one.
 	Password string
+	// OriginatorPassword, when set, authenticates the originators'
+	// sessions (TCP-MD5): the controller replicas need it, the clients
+	// never learn it, so a client cannot pass for an originator. Separate
+	// from Password; empty: the originators' sessions are not
+	// authenticated.
+	OriginatorPassword string
 	// TTLSecurityHops, when not 0, turns on GTSM (RFC 5082): it sends with
 	// TTL 255 and takes only packets that crossed at most this many hops
 	// (1: directly connected). Its peers must use it too.
@@ -151,7 +158,7 @@ func Start(ctx context.Context, cfg Config) (*RR, error) {
 	}
 	for _, a := range cfg.Originators {
 		peer := &api.Peer{
-			Conf:            &api.PeerConf{NeighborAddress: a.String(), PeerAsn: cfg.ASN, AuthPassword: cfg.Password},
+			Conf:            &api.PeerConf{NeighborAddress: a.String(), PeerAsn: cfg.ASN, AuthPassword: cfg.OriginatorPassword},
 			TtlSecurity:     pg.TtlSecurity,
 			Transport:       &api.Transport{PassiveMode: true},
 			RouteReflector:  pg.RouteReflector,

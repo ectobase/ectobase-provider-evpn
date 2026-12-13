@@ -114,3 +114,20 @@ func TestTTLSecurity(t *testing.T) {
 	bgptest.Speaker(t, speakerCfg(addr, bgptest.Loopback(t)))
 	established(t, r, 2)
 }
+
+// TestOriginatorPassword (re-review m2): the originators (static peers)
+// have their own password, which the clients never learn: an originator
+// with the clients' password gets no session, nor does a client with the
+// originators'.
+func TestOriginatorPassword(t *testing.T) {
+	o1, o2 := bgptest.Loopback(t), bgptest.Loopback(t)
+	r, addr := start(t, rr.Config{Originators: []netip.Addr{netip.MustParseAddr(o1), netip.MustParseAddr(o2)}, Password: "clients", OriginatorPassword: "originators"})
+	withPassword := func(cfg speaker.Config, pw string) speaker.Config { cfg.Password = pw; return cfg }
+	bgptest.Speaker(t, withPassword(speakerCfg(addr, o1), "clients"), routes.Fabric([]routes.Route{forged})...)
+	bgptest.Speaker(t, withPassword(speakerCfg(addr, o2), "originators"), routes.Fabric([]routes.Route{origin})...)
+	host := bgptest.Speaker(t, withPassword(speakerCfg(addr, bgptest.Loopback(t)), "clients"))
+	eventually(t, host, routes.Fabric([]routes.Route{origin}))
+	bgptest.Speaker(t, withPassword(speakerCfg(addr, bgptest.Loopback(t)), "originators"))
+	established(t, r, 2)
+	eventually(t, host, routes.Fabric([]routes.Route{origin}))
+}

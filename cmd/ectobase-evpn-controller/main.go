@@ -74,7 +74,7 @@ func parseFlags(args []string) (*config, error) {
 	fs.UintVar(&grt, "bgp-graceful-restart-time", controller.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095): how long the reflectors keep a lost leader's routes.")
 	fs.UintVar(&hold, "bgp-hold-time", controller.DefaultHoldTime, "BGP hold time in seconds, at least 3.")
 	fs.UintVar(&keepalive, "bgp-keepalive", controller.DefaultKeepalive, "BGP keepalive interval in seconds, 1 to a third of the hold time.")
-	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line); the reflectors' and every speaker's must be the same. Default: none.")
+	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the reflectors' --originator-password-file, never the agents' password. Default: none.")
 	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&o.RuntimeEndpoint, "runtime-endpoint", controller.DefaultRuntimeEndpoint, "Unix socket of the in-process NetworkRuntime backend.")
 	fs.DurationVar(&o.ResyncInterval, "resync-interval", 10*time.Second, "How often grants are committed again and the routes synced.")
