@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -369,7 +370,49 @@ func TestTapNameCollisionIsAConflict(t *testing.T) {
 	st.Attachments["a7"] = a
 	must(t, st.save(dir))
 	n, _ = newNode(t, dir, dataplane.NewFake())
-	if _, err := n.Attach(context.Background(), attachVNI("a8", 7, "m8")); eristatus.Reason(err) != eristatus.ReasonConflict {
+	req := attachVNI("a8", 7, "m8")
+	req.Mac = "02:ec:00:00:08:01" // not a7's: the tap name alone conflicts
+	if _, err := n.Attach(context.Background(), req); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("an attachment whose tap name another holds: %v, want CONFLICT", err)
 	}
 }
+
+// TestAttachRefusesAMACAnotherSubjectUsesHere: two subjects' local
+// attachments never share a MAC on one VNI (one bridge would hold one
+// static entry for both taps); the second Attach is CONFLICT. The same
+// MAC in uppercase is the same MAC. Another VNI, the same subject (a
+// second attachment of a migration), or once the first is detached, it is
+// free.
+func TestAttachRefusesAMACAnotherSubjectUsesHere(t *testing.T) {
+	n, _ := newNode(t, t.TempDir(), dataplane.NewFake())
+	_, err := n.Attach(context.Background(), attachVNI("a7", 7, "m7"))
+	must(t, err)
+	other := attachVNI("o7", 7, "m8")
+	if _, err := n.Attach(context.Background(), other); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Attach of a MAC another subject uses on the VNI: %v, want CONFLICT", err)
+	}
+	upper := attachVNI("u7", 7, "m9")
+	upper.Mac = "02:EC:00:00:07:01"
+	if _, err := n.Attach(context.Background(), upper); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Attach of the MAC in uppercase: %v, want CONFLICT", err)
+	}
+	if vnis := slices.Collect(maps.Keys(n.Locals())); !reflect.DeepEqual(vnis, []uint32{7}) || len(n.Locals()[7]) != 1 {
+		t.Fatalf("the refused attachments were plumbed: %v", n.Locals())
+	}
+	elsewhere := attachVNI("o8", 8, "m10")
+	elsewhere.Mac = "02:ec:00:00:07:01"
+	_, err = n.Attach(context.Background(), elsewhere)
+	must(t, err)
+	same := attachVNI("a7-target", 7, "m7")
+	same.Epoch, same.Mode = 2, corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+	_, err = n.Attach(context.Background(), same)
+	must(t, err)
+	for _, id := range []string{"a7", "a7-target"} {
+		_, err = n.Detach(context.Background(), &networknodev1alpha1.DetachRequest{AttachmentId: id, Subject: subj7, Epoch: 1})
+		must(t, err)
+	}
+	_, err = n.Attach(context.Background(), other)
+	must(t, err)
+}
+
+var subj7 = &corev1alpha1.NetworkSubject{MachineId: "m7", Interface: "eth0"}

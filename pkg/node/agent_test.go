@@ -158,7 +158,9 @@ func TestRunAndAttachDoNotRace(t *testing.T) {
 		if i == 5 {
 			time.Sleep(20 * time.Millisecond) // Run is in Watch
 		}
-		_, err := n.Attach(context.Background(), attachVNI(fmt.Sprintf("r%d", i), 7, fmt.Sprintf("m%d", i)))
+		req := attachVNI(fmt.Sprintf("r%d", i), 7, fmt.Sprintf("m%d", i))
+		req.Mac = fmt.Sprintf("02:ec:00:01:00:%02x", i) // a MAC of its own
+		_, err := n.Attach(context.Background(), req)
 		must(t, err)
 	}
 	cancel()

@@ -358,7 +358,8 @@ func (n *Node) response(a Attachment) *networknodev1alpha1.AttachResponse {
 	}
 }
 
-// Attach plumbs a tap for the attachment: only DEVICE_KIND_TAP.
+// Attach plumbs a tap for the attachment: only DEVICE_KIND_TAP. A MAC
+// another subject's local attachment uses on the VNI is CONFLICT.
 func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest) (*networknodev1alpha1.AttachResponse, error) {
 	id := req.GetAttachmentId()
 	if id == "" {
@@ -410,6 +411,11 @@ func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest)
 			}
 			a = old
 			return nil
+		}
+		for other, o := range st.Attachments {
+			if o.Context.VNI == want.Context.VNI && (o.MachineID != want.MachineID || o.Interface != want.Interface) && sameMAC(o.MAC, want.MAC) {
+				return eristatus.Conflict("mac %s is in use on VNI %d by attachment %s of subject %s/%s", want.MAC, want.Context.VNI, other, o.MachineID, o.Interface)
+			}
 		}
 		a = want
 		st.Attachments[id] = want
@@ -513,4 +519,12 @@ func (n *Node) unplumb(id string, a Attachment) error {
 		}
 	}
 	return n.cfg.Dataplane.DeleteVNI(a.Context.VNI)
+}
+
+// sameMAC reports whether a and b are one Ethernet address, whatever
+// their spelling.
+func sameMAC(a, b string) bool {
+	x, errX := net.ParseMAC(a)
+	y, errY := net.ParseMAC(b)
+	return errX == nil && errY == nil && slices.Equal(x, y)
 }
