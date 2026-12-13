@@ -67,9 +67,18 @@ func (c Context) Validate() error {
 	return nil
 }
 
-// Prefix is the interface's address with its prefix length.
-func (c Context) Prefix() netip.Prefix {
-	return netip.PrefixFrom(netip.MustParseAddr(c.IP), c.PrefixLen)
+// Prefix is the interface's address with its prefix length; an error for
+// a context whose IP is not IPv4 or whose prefix length is out of range.
+func (c Context) Prefix() (netip.Prefix, error) {
+	ip, err := netip.ParseAddr(c.IP)
+	if err != nil || !ip.Is4() {
+		return netip.Prefix{}, fmt.Errorf("evpn context: ip %q is not an IPv4 address", c.IP)
+	}
+	p := netip.PrefixFrom(ip, c.PrefixLen)
+	if !p.IsValid() {
+		return netip.Prefix{}, fmt.Errorf("evpn context: prefixLen %d is not in 0..32", c.PrefixLen)
+	}
+	return p, nil
 }
 
 // ParseMAC parses a unicast Ethernet MAC address and returns it in its

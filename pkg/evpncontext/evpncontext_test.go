@@ -21,8 +21,13 @@ func TestRoundTrip(t *testing.T) {
 	if want := `{"vni":10001,"mac":"02:ec:00:00:00:01","ip":"10.10.0.2","prefixLen":24,"mtu":1450}`; string(c.Encode()) != want {
 		t.Fatalf("Encode = %s, want %s", c.Encode(), want)
 	}
-	if p := c.Prefix().String(); p != "10.10.0.2/24" {
-		t.Fatalf("Prefix = %s", p)
+	if p, err := c.Prefix(); err != nil || p.String() != "10.10.0.2/24" {
+		t.Fatalf("Prefix = %s, %v", p, err)
+	}
+	for _, bad := range []Context{{IP: "x", PrefixLen: 24}, {IP: "fd00::1", PrefixLen: 24}, {IP: "10.10.0.2", PrefixLen: 33}, {IP: "10.10.0.2", PrefixLen: -1}} {
+		if p, err := bad.Prefix(); err == nil {
+			t.Errorf("Prefix of %+v = %s, want an error", bad, p)
+		}
 	}
 }
 
