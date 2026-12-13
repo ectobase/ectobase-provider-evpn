@@ -1,0 +1,77 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// FabricAttachment is one attachment the backend committed for a subject.
+type FabricAttachment struct {
+	// ID is the ERI attachment_id: the central NetworkAttachment's UID.
+	ID string `json:"id"`
+	// Epoch it was committed at.
+	Epoch int64 `json:"epoch"`
+	// Node is the VTEP address of the host it is plumbed on: the routes'
+	// next hop.
+	Node string `json:"node"`
+	// MAC and IP are the interface's.
+	MAC string `json:"mac"`
+	// +optional
+	IP string `json:"ip,omitempty"`
+	// VNI is its Network's.
+	VNI int32 `json:"vni"`
+	// Context is the Commit's opaque context, kept to tell a changed Commit
+	// (CONFLICT) from a repeated one.
+	// +optional
+	Context []byte `json:"context,omitempty"`
+	// Released: withdrawn. Kept so that a Promote of the released holder
+	// stays a no-op (ERI §7.4).
+	// +optional
+	Released bool `json:"released,omitempty"`
+	// Suppressed: a Fence cut its node off by address (host_addresses). It
+	// is never originated again, and its Commit is FENCED.
+	// +optional
+	Suppressed bool `json:"suppressed,omitempty"`
+}
+
+// FabricSubjectSpec is the backend's durable state of one network subject.
+type FabricSubjectSpec struct {
+	// MachineID and Interface are the subject.
+	MachineID string `json:"machineID"`
+	Interface string `json:"interface"`
+	// Tracker is the subject's eri/subject SubjectState (epochs, holders,
+	// fence watermark, tombstones), as JSON.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	Tracker *runtime.RawExtension `json:"tracker,omitempty"`
+	// Attachments are the committed attachments, by id.
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	Attachments []FabricAttachment `json:"attachments,omitempty"`
+}
+
+// FabricSubject is the evpn backend's record of one network subject
+// (machine UID + interface), in the provider's system namespace: what the
+// backend restores, and re-originates from, after a restart.
+// +kubebuilder:object:root=true
+// +kubebuilder:printcolumn:name="Machine",type=string,JSONPath=`.spec.machineID`
+// +kubebuilder:printcolumn:name="Interface",type=string,JSONPath=`.spec.interface`
+type FabricSubject struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec FabricSubjectSpec `json:"spec"`
+}
+
+// FabricSubjectList is a list of FabricSubjects.
+// +kubebuilder:object:root=true
+type FabricSubjectList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []FabricSubject `json:"items"`
+}

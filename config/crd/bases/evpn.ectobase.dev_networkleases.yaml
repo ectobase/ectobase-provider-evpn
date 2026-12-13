@@ -1,0 +1,98 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: networkleases.evpn.ectobase.dev
+spec:
+  group: evpn.ectobase.dev
+  names:
+    kind: NetworkLease
+    listKind: NetworkLeaseList
+    plural: networkleases
+    singular: networklease
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.network
+      name: Network
+      type: string
+    - jsonPath: .spec.mac
+      name: MAC
+      type: string
+    - jsonPath: .spec.ip
+      name: IP
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NetworkLease is the provider's IPAM record of one machine interface. It
+          is named <machine UID>.<interface>, owned by its Network, and labelled
+          evpn.ectobase.dev/network=<network>.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              NetworkLeaseSpec is one machine interface's address on a Network: the
+              same at every epoch, so a live migration keeps it.
+            properties:
+              grants:
+                description: |-
+                  Grants are the UIDs of the NetworkAttachments holding the lease; the
+                  lease goes with the last.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              interface:
+                type: string
+              ip:
+                description: IP is the interface's IPv4 address in the Network's CIDR.
+                type: string
+              mac:
+                description: MAC is the interface's MAC address.
+                type: string
+              machineID:
+                description: |-
+                  MachineID and Interface are the network subject: the Machine UID and
+                  the interface name.
+                type: string
+              network:
+                description: Network is the Network's name, in the lease's namespace.
+                type: string
+            required:
+            - interface
+            - ip
+            - mac
+            - machineID
+            - network
+            type: object
+            x-kubernetes-validations:
+            - message: only grants may change
+              rule: self.network == oldSelf.network && self.machineID == oldSelf.machineID
+                && self.interface == oldSelf.interface && self.mac == oldSelf.mac
+                && self.ip == oldSelf.ip
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}

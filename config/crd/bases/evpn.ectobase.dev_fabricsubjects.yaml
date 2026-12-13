@@ -1,0 +1,128 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: fabricsubjects.evpn.ectobase.dev
+spec:
+  group: evpn.ectobase.dev
+  names:
+    kind: FabricSubject
+    listKind: FabricSubjectList
+    plural: fabricsubjects
+    singular: fabricsubject
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.machineID
+      name: Machine
+      type: string
+    - jsonPath: .spec.interface
+      name: Interface
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          FabricSubject is the evpn backend's record of one network subject
+          (machine UID + interface), in the provider's system namespace: what the
+          backend restores, and re-originates from, after a restart.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: FabricSubjectSpec is the backend's durable state of one network
+              subject.
+            properties:
+              attachments:
+                description: Attachments are the committed attachments, by id.
+                items:
+                  description: FabricAttachment is one attachment the backend committed
+                    for a subject.
+                  properties:
+                    context:
+                      description: |-
+                        Context is the Commit's opaque context, kept to tell a changed Commit
+                        (CONFLICT) from a repeated one.
+                      format: byte
+                      type: string
+                    epoch:
+                      description: Epoch it was committed at.
+                      format: int64
+                      type: integer
+                    id:
+                      description: 'ID is the ERI attachment_id: the central NetworkAttachment''s
+                        UID.'
+                      type: string
+                    ip:
+                      type: string
+                    mac:
+                      description: MAC and IP are the interface's.
+                      type: string
+                    node:
+                      description: |-
+                        Node is the VTEP address of the host it is plumbed on: the routes'
+                        next hop.
+                      type: string
+                    released:
+                      description: |-
+                        Released: withdrawn. Kept so that a Promote of the released holder
+                        stays a no-op (ERI §7.4).
+                      type: boolean
+                    suppressed:
+                      description: |-
+                        Suppressed: a Fence cut its node off by address (host_addresses). It
+                        is never originated again, and its Commit is FENCED.
+                      type: boolean
+                    vni:
+                      description: VNI is its Network's.
+                      format: int32
+                      type: integer
+                  required:
+                  - epoch
+                  - id
+                  - mac
+                  - node
+                  - vni
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
+              interface:
+                type: string
+              machineID:
+                description: MachineID and Interface are the subject.
+                type: string
+              tracker:
+                description: |-
+                  Tracker is the subject's eri/subject SubjectState (epochs, holders,
+                  fence watermark, tombstones), as JSON.
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+            required:
+            - interface
+            - machineID
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}
