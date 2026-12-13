@@ -1,9 +1,10 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package ctlsock listens on the binaries' control sockets: the VolumeNode
-// and the in-process VolumeRuntime. Whoever can connect to one controls
-// the provider's volumes, so they are their owner's alone.
+// Package ctlsock listens on the binaries' control sockets: the
+// controller's in-process NetworkRuntime (the fabric backend) and the host
+// agent's NetworkNode. Whoever can connect to one controls the fabric's
+// routes or a host's interfaces, so they are their owner's alone.
 package ctlsock
 
 import (
