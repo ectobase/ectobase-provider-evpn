@@ -332,7 +332,8 @@ func TestAnAmbiguousPutIsReadBack(t *testing.T) {
 	// A first Commit (a create) whose write was lost.
 	st.Lose = errors.New("timeout")
 	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
-	otherReq := &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: mac}
+	otherCtx := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
+	otherReq := &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: otherCtx, Node: nodeA, Mac: "02:ec:00:00:00:02"}
 	if _, err := b.Commit(context.Background(), otherReq); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Commit whose write was lost: %v, want Unavailable", err)
 	}
@@ -405,4 +406,29 @@ func TestNoVerbWhileNotLeading(t *testing.T) {
 		t.Fatalf("%d writes while not leading", st.puts-puts)
 	}
 	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+}
+
+// TestCommitRefusesAMACAnotherSubjectUses (re-review m1): two subjects'
+// live attachments never share a MAC on one VNI (their routes would
+// compete as one host's moves); the second Commit is CONFLICT. Another
+// VNI, or once the first is withdrawn, it is free.
+func TestCommitRefusesAMACAnotherSubjectUses(t *testing.T) {
+	b, _, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	commitOther := func(machine, id string, vni uint32) error {
+		c := evpncontext.Context{VNI: vni, MAC: mac, IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
+		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"},
+			Epoch: 1, Mode: active, Context: c, Node: nodeB, Mac: mac})
+		return err
+	}
+	if err := commitOther("m2", "o1", 10001); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Commit of a MAC another subject uses on the VNI: %v, want CONFLICT", err)
+	}
+	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	must(t, commitOther("m3", "o3", 10002))
+	_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a1", Subject: subj, Epoch: 1})
+	must(t, err)
+	if err := commitOther("m2", "o1", 10001); err != nil {
+		t.Fatalf("Commit of the MAC once the other subject's attachment was withdrawn: %v", err)
+	}
 }

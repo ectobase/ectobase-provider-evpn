@@ -426,6 +426,9 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 			}
 			return nil
 		}
+		if other := b.macUser(s.Key(), want); other != "" {
+			return eristatus.Conflict("mac %s is in use on VNI %d by subject %s", want.MAC, want.VNI, other)
+		}
 		s.Attachments[id] = want
 		return nil
 	})
@@ -433,6 +436,23 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 		return nil, err
 	}
 	return &networkruntimev1alpha1.CommitResponse{}, nil
+}
+
+// macUser returns the key of another subject than key whose routes carry
+// a's MAC on a's VNI (a live attachment: neither withdrawn, fenced,
+// suppressed nor superseded), "" if none. Called with mu held.
+func (b *Backend) macUser(key string, a evpnv1alpha1.FabricAttachment) string {
+	for k, s := range b.subjects {
+		if k == key {
+			continue
+		}
+		for _, r := range s.routes() {
+			if r.VNI == uint32(a.VNI) && r.MAC == a.MAC {
+				return k
+			}
+		}
+	}
+	return ""
 }
 
 // Withdraw withdraws an attachment's route. Like every cleanup verb it
