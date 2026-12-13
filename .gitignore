@@ -2,3 +2,6 @@
 *.coverprofile
 result
 result-*
+# The aggregated apiserver writes its serving certificates into its working
+# directory (test/integration) when the integration test runs it.
+apiserver.local.config/
