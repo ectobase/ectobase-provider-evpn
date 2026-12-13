@@ -21,6 +21,12 @@
 # the reflectors, the same --ttl-security-hops: a speaker without them gets
 # no session. --asn and --graceful-restart-time must match the fabric's.
 #
+# It writes its devices' sysctls (/proc/sys/net/ipv{4,6}/conf/<dev>/:
+# no IPv6 on them, the bridges' arp_ignore and rp_filter), so it must not
+# run with ProtectKernelTunables=yes, and it needs the tc modules of its
+# taps' guards and the bridges' host drop (sch_ingress, cls_bpf,
+# act_gact), loaded below in case module loading is blocked later.
+#
 # The host's own DHCP client or network manager must leave the agent's
 # devices alone: ecto*, br-*, vx-* (for dhcpcd: denyinterfaces).
 # The underlay's MTU must be at least the Networks' MTU plus 50.
@@ -33,6 +39,9 @@ Wants=network-online.target
 [Service]
 ExecStartPre=-/sbin/modprobe vxlan
 ExecStartPre=-/sbin/modprobe tun
+ExecStartPre=-/sbin/modprobe sch_ingress
+ExecStartPre=-/sbin/modprobe cls_bpf
+ExecStartPre=-/sbin/modprobe act_gact
 ExecStart=/usr/bin/ectobase-evpn-node --vtep-address=192.0.2.11 --rr=192.0.2.1 --rr=192.0.2.2 --bgp-password-file=/etc/ectobase/evpn-bgp-password --ttl-security-hops=1
 KillMode=process
 Restart=always
