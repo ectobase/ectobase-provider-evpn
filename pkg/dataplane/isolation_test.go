@@ -199,6 +199,24 @@ func TestGuestCannotReachTheHost(t *testing.T) {
 	if received() {
 		t.Error("the host took a guest's UDP datagram for its own address, sent in an L2 broadcast")
 	}
+	// The bridge's tc drop alone: with the bridge's rp_filter loose too
+	// (the host's own settings would take a datagram from the guest's
+	// subnet), a datagram sent to the bridge's MAC reaches the host's
+	// stack only through the bridge's ingress, which drops it.
+	var brMAC string
+	in(t, host, func() {
+		must(t, sysctl("ipv4/conf/br-100/rp_filter", "0"))
+		br, err := netlink.LinkByName("br-100")
+		must(t, err)
+		brMAC = br.Attrs().HardwareAddr.String()
+	})
+	if out, err := run(t, g.pid, "ip", "neigh", "replace", "192.0.2.1", "lladdr", brMAC, "dev", "eth0", "nud", "permanent"); err != nil {
+		t.Fatal(out)
+	}
+	send()
+	if received() {
+		t.Error("the host took a guest's UDP datagram for its own address, sent to the bridge's MAC with the bridge's rp_filter 0")
+	}
 }
 
 // intercepted counts the IPv4 frames for ip that x receives while v pings
