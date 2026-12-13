@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -146,5 +147,78 @@ func TestADeletedNetworkDropsItsClaims(t *testing.T) {
 	}
 	if claims := claimsOf(t, c, ns, "m", "eth0"); len(claims) != 0 {
 		t.Fatalf("claims %+v outlived their network", claims)
+	}
+}
+
+// vniClaim returns the claim of vni, or nil.
+func vniClaim(t *testing.T, c client.Client, vni int32) *evpnv1alpha1.NetworkVNIClaim {
+	t.Helper()
+	claim := &evpnv1alpha1.NetworkVNIClaim{}
+	err := c.Get(context.Background(), client.ObjectKey{Name: evpnv1alpha1.VNIClaimName(vni)}, claim)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return claim
+}
+
+// TestAVNIIsClaimedAndFreedWithItsNetwork: a Network's VNI is claimed in
+// its name; the claim goes with the Network.
+func TestAVNIIsClaimedAndFreedWithItsNetwork(t *testing.T) {
+	c := runNetworks(t, VNIRange{First: 500, Last: 599})
+	ns := kubetest.Namespace(t, c)
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
+	claim := vniClaim(t, c, n.Status.VNI)
+	if claim == nil || !claim.Holds(n) || claim.Spec.Network.Namespace != ns || claim.Spec.Network.Name != "blue" {
+		t.Fatalf("the claim of VNI %d: %+v", n.Status.VNI, claim)
+	}
+	if err := c.Delete(context.Background(), n); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); vniClaim(t, c, n.Status.VNI) != nil; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the VNI claim outlived its Network")
+		}
+	}
+}
+
+// TestAClaimedVNIIsSkipped: a VNI another Network claims is not given,
+// whatever the Networks' status shows: the claims are the apiserver's
+// record, which two controller replicas share.
+func TestAClaimedVNIIsSkipped(t *testing.T) {
+	c := runNetworks(t, VNIRange{First: 600, Last: 699})
+	ns := kubetest.Namespace(t, c)
+	taken := &evpnv1alpha1.NetworkVNIClaim{ObjectMeta: metav1.ObjectMeta{Name: evpnv1alpha1.VNIClaimName(600)},
+		Spec: evpnv1alpha1.NetworkVNIClaimSpec{VNI: 600, Network: evpnv1alpha1.NetworkReference{Namespace: "elsewhere", Name: "red", UID: "red-uid"}}}
+	if err := c.Create(context.Background(), taken); err != nil {
+		t.Fatal(err)
+	}
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	if n := waitNetwork(t, c, ns, "blue", "Ready", ready); n.Status.VNI != 601 {
+		t.Fatalf("VNI %d, want 601: 600 is claimed", n.Status.VNI)
+	}
+}
+
+// TestNetworksAcrossReplicasGetDistinctVNIs: two Network controllers (a
+// leader handover) allocate at once; every Network gets its own VNI.
+func TestNetworksAcrossReplicasGetDistinctVNIs(t *testing.T) {
+	c := runNetworks(t, VNIRange{First: 700, Last: 719})
+	runNetworks(t, VNIRange{First: 700, Last: 719})
+	ns := kubetest.Namespace(t, c)
+	const count = 20
+	for i := range count {
+		newNetwork(t, c, ns, fmt.Sprintf("n%d", i), "10.10.0.0/24")
+	}
+	seen := map[int32]string{}
+	for i := range count {
+		name := fmt.Sprintf("n%d", i)
+		n := waitNetwork(t, c, ns, name, "Ready", ready)
+		if other, ok := seen[n.Status.VNI]; ok {
+			t.Fatalf("%s and %s have VNI %d", other, name, n.Status.VNI)
+		}
+		seen[n.Status.VNI] = name
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -71,8 +72,8 @@ func (h *Hooks) network(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	if !n.DeletionTimestamp.IsZero() {
 		return nil, netip.Prefix{}, fmt.Errorf("%w: network %s is being deleted", poollet.ErrInvalid, n.Name)
 	}
-	if n.Status.VNI == 0 || n.Status.MTU == 0 {
-		return nil, netip.Prefix{}, fmt.Errorf("network %s has no VNI yet", n.Name)
+	if n.Status.VNI == 0 || n.Status.MTU == 0 || !meta.IsStatusConditionTrue(n.Status.Conditions, evpnv1alpha1.ConditionReady) {
+		return nil, netip.Prefix{}, fmt.Errorf("network %s is not ready: no VNI yet, or not its own", n.Name)
 	}
 	cidr, err := netip.ParsePrefix(n.Spec.CIDR)
 	if err != nil {

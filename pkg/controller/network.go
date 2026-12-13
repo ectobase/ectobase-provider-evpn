@@ -6,7 +6,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -27,11 +26,12 @@ import (
 // Network MTU is the fabric MTU minus this.
 const VXLANOverhead = 50
 
-// NetworkReconciler gives each Network a VNI from the range and its MTU,
-// and keeps it, by finalizer, while a NetworkLease of it exists.
+// NetworkReconciler gives each Network a VNI from the range, claimed by a
+// NetworkVNIClaim, and its MTU, and keeps it, by finalizer, while a
+// NetworkLease of it exists; then it drops its claims.
 type NetworkReconciler struct {
 	client.Client
-	// Reader reads the leases uncached.
+	// Reader reads the leases and the VNI claims uncached.
 	Reader client.Reader
 	// VNIs is the operator's range, inclusive.
 	VNIs VNIRange
@@ -40,20 +40,14 @@ type NetworkReconciler struct {
 	// ExhaustedRetry is how soon a Network that found no free VNI tries
 	// again. Default 30 s.
 	ExhaustedRetry time.Duration
-
-	mu sync.Mutex
-	// assumed are VNIs given to Networks whose status the cache may not
-	// show yet, by Network UID.
-	assumed map[types.UID]int32
 }
 
 // VNIRange is an inclusive range of VNIs.
 type VNIRange struct{ First, Last int32 }
 
-// SetupWithManager registers the reconciler: one worker, so two Networks
-// never take one VNI.
+// SetupWithManager registers the reconciler, with one worker. VNIs are
+// unique by their claims (NetworkVNIClaim), across workers and replicas.
 func (r *NetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.assumed = map[types.UID]int32{}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("network").
 		For(&evpnv1alpha1.Network{}).
@@ -88,7 +82,19 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		want.Status.MTU = r.FabricMTU - VXLANOverhead
 	}
 	var requeue time.Duration
-	if want.Status.VNI == 0 {
+	held := true
+	if want.Status.VNI != 0 {
+		// Set before the claims, or the claim deleted: claim it again.
+		var err error
+		if held, err = r.holds(ctx, n, want.Status.VNI); err != nil {
+			return ctrl.Result{}, err
+		}
+		if !held {
+			meta.SetStatusCondition(&want.Status.Conditions, metav1.Condition{Type: evpnv1alpha1.ConditionReady, Status: metav1.ConditionFalse,
+				Reason: evpnv1alpha1.ReasonVNIConflict, ObservedGeneration: n.Generation,
+				Message: fmt.Sprintf("VNI %d is claimed by another Network", want.Status.VNI)})
+		}
+	} else {
 		vni, err := r.allocate(ctx, n)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -104,7 +110,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		want.Status.VNI = vni
 	}
-	if want.Status.VNI != 0 {
+	if want.Status.VNI != 0 && held {
 		meta.SetStatusCondition(&want.Status.Conditions, metav1.Condition{Type: evpnv1alpha1.ConditionReady, Status: metav1.ConditionTrue,
 			Reason: evpnv1alpha1.ReasonAllocated, ObservedGeneration: n.Generation, Message: fmt.Sprintf("VNI %d", want.Status.VNI)})
 	}
@@ -129,47 +135,68 @@ func equalStatus(a, b evpnv1alpha1.NetworkStatus) bool {
 	return true
 }
 
-// allocate returns the lowest VNI of the range no Network has, or 0 when
-// every one is taken.
+// allocate returns the VNI the Network holds a claim of, or claims the
+// lowest VNI of the range no Network claims; 0 when every one is claimed.
+// The claims (uncached) make the VNIs unique however many controller
+// replicas allocate at once: a claim another Network holds is skipped for
+// the next VNI.
 func (r *NetworkReconciler) allocate(ctx context.Context, n *evpnv1alpha1.Network) (int32, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var list evpnv1alpha1.NetworkList
-	if err := r.List(ctx, &list); err != nil {
+	var claims evpnv1alpha1.NetworkVNIClaimList
+	if err := r.Reader.List(ctx, &claims); err != nil {
 		return 0, err
 	}
-	used := map[int32]bool{}
-	live := map[types.UID]bool{}
-	for _, o := range list.Items {
-		live[o.UID] = true
-		if o.Status.VNI != 0 {
-			used[o.Status.VNI] = true
-			delete(r.assumed, o.UID)
+	taken := map[int32]bool{}
+	for _, c := range claims.Items {
+		if c.Holds(n) {
+			return c.Spec.VNI, nil
 		}
-	}
-	for uid, v := range r.assumed {
-		if !live[uid] {
-			delete(r.assumed, uid)
-			continue
-		}
-		used[v] = true
-	}
-	if v, ok := r.assumed[n.UID]; ok {
-		return v, nil
+		taken[c.Spec.VNI] = true
 	}
 	for v := r.VNIs.First; v <= r.VNIs.Last; v++ {
-		if !used[v] {
-			r.assumed[n.UID] = v
-			return v, nil
+		if taken[v] {
+			continue
+		}
+		if held, err := r.claim(ctx, n, v); err != nil || held {
+			return v, err
 		}
 	}
 	return 0, nil
 }
 
+// holds reports whether n holds the claim of vni, claiming it if no one
+// does.
+func (r *NetworkReconciler) holds(ctx context.Context, n *evpnv1alpha1.Network, vni int32) (bool, error) {
+	c := &evpnv1alpha1.NetworkVNIClaim{}
+	err := r.Reader.Get(ctx, client.ObjectKey{Name: evpnv1alpha1.VNIClaimName(vni)}, c)
+	if apierrors.IsNotFound(err) {
+		return r.claim(ctx, n, vni)
+	}
+	return err == nil && c.Holds(n), err
+}
+
+// claim creates the claim of vni for n, and reports whether n holds it:
+// false when another Network does.
+func (r *NetworkReconciler) claim(ctx context.Context, n *evpnv1alpha1.Network, vni int32) (bool, error) {
+	c := &evpnv1alpha1.NetworkVNIClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: evpnv1alpha1.VNIClaimName(vni), Labels: map[string]string{evpnv1alpha1.LabelNetwork: n.Name}},
+		Spec: evpnv1alpha1.NetworkVNIClaimSpec{VNI: vni, Network: evpnv1alpha1.NetworkReference{
+			Namespace: n.Namespace, Name: n.Name, UID: string(n.UID),
+		}},
+	}
+	err := r.Create(ctx, c)
+	if !apierrors.IsAlreadyExists(err) {
+		return err == nil, err
+	}
+	if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(c), c); err != nil {
+		return false, client.IgnoreNotFound(err) // gone again: the next VNI
+	}
+	return c.Holds(n), nil
+}
+
 // finalize lets a deleted Network go once no NetworkLease of it is left,
-// deleting the NetworkAddressClaims of it that are (a Prepare that never
-// finished leaves claims without a lease; nothing claims on a Network
-// being deleted).
+// deleting its NetworkVNIClaim and the NetworkAddressClaims of it that are
+// left (a Prepare that never finished leaves claims without a lease;
+// nothing claims on a Network being deleted).
 func (r *NetworkReconciler) finalize(ctx context.Context, n *evpnv1alpha1.Network) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(n, evpnv1alpha1.FinalizerNetwork) {
 		return ctrl.Result{}, nil
@@ -183,6 +210,18 @@ func (r *NetworkReconciler) finalize(ctx context.Context, n *evpnv1alpha1.Networ
 	}
 	if err := r.DeleteAllOf(ctx, &evpnv1alpha1.NetworkAddressClaim{}, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
 		return ctrl.Result{}, err
+	}
+	var vnis evpnv1alpha1.NetworkVNIClaimList
+	if err := r.Reader.List(ctx, &vnis, client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
+		return ctrl.Result{}, err
+	}
+	for _, c := range vnis.Items {
+		if !c.Holds(n) {
+			continue
+		}
+		if err := r.Delete(ctx, &c, client.Preconditions{UID: &c.UID}); client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	patch := client.MergeFromWithOptions(n.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	controllerutil.RemoveFinalizer(n, evpnv1alpha1.FinalizerNetwork)
