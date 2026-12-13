@@ -5,10 +5,14 @@ package node
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -31,22 +35,48 @@ var vtep = netip.MustParseAddr("192.0.2.1")
 type fakeDHCP struct {
 	mu      sync.Mutex
 	running map[string]dhcpd.Lease
+	servers map[string]*fakeServer
 }
 
-type closer func() error
+// fakeServer is a DHCP server of fakeDHCP; kill makes it die.
+type fakeServer struct {
+	f    *fakeDHCP
+	tap  string
+	done chan struct{}
+	once sync.Once
+}
 
-func (c closer) Close() error { return c() }
+func (s *fakeServer) Done() <-chan struct{} { return s.done }
+
+func (s *fakeServer) kill() {
+	s.once.Do(func() {
+		s.f.mu.Lock()
+		defer s.f.mu.Unlock()
+		if s.f.servers[s.tap] == s {
+			delete(s.f.running, s.tap)
+		}
+		close(s.done)
+	})
+}
+
+func (s *fakeServer) Close() error { s.kill(); return nil }
 
 func (f *fakeDHCP) serve(tap string, l dhcpd.Lease, _ *slog.Logger) (io.Closer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.running[tap] = l
-	return closer(func() error {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		delete(f.running, tap)
-		return nil
-	}), nil
+	if f.servers == nil {
+		f.servers = map[string]*fakeServer{}
+	}
+	s := &fakeServer{f: f, tap: tap, done: make(chan struct{})}
+	f.running[tap], f.servers[tap] = l, s
+	return s, nil
+}
+
+// server returns the server running on tap.
+func (f *fakeDHCP) server(tap string) *fakeServer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.servers[tap]
 }
 
 func (f *fakeDHCP) taps() []string {
@@ -212,5 +242,134 @@ func TestAnotherVTEPIsRefusedWhileAttached(t *testing.T) {
 	n.Close()
 	if _, err := New(other); err != nil {
 		t.Fatalf("a restart with another VTEP and no attachment: %v", err)
+	}
+}
+
+// attachVNI is an ACTIVE Attach of machine's eth0 on VNI vni.
+func attachVNI(id string, vni uint32, machine string) *networknodev1alpha1.AttachRequest {
+	c := gctx
+	c.VNI = vni
+	c.MAC = fmt.Sprintf("02:ec:00:00:%02x:01", vni)
+	return &networknodev1alpha1.AttachRequest{AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"}, Epoch: 1,
+		Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Context: c.Encode(), AcceptedDeviceKinds: tapOK}
+}
+
+// failOn makes the Fake fail the calls named, until cleared.
+func failOn(dp *dataplane.Fake, calls ...string) {
+	dp.Fail = func(call string) error {
+		if slices.Contains(calls, call) {
+			return errors.New("injected: " + call)
+		}
+		return nil
+	}
+}
+
+// TestNewReadoptsWhatItCan: a restart where one attachment cannot be
+// plumbed starts anyway, with every other attachment plumbed; Repair
+// plumbs the broken one once it can.
+func TestNewReadoptsWhatItCan(t *testing.T) {
+	dir, dp := t.TempDir(), dataplane.NewFake()
+	n, _ := newNode(t, dir, dp)
+	for _, v := range []uint32{7, 8} {
+		_, err := n.Attach(context.Background(), attachVNI(fmt.Sprintf("a%d", v), v, fmt.Sprintf("m%d", v)))
+		must(t, err)
+	}
+	n.Close()
+	must(t, dp.DeleteTap(TapName("a7")))
+	failOn(dp, "EnsureVNI 7")
+	n, d := newNode(t, dir, dp)
+	if got := d.taps(); !reflect.DeepEqual(got, []string{TapName("a8")}) {
+		t.Fatalf("after a restart with VNI 7 broken, DHCP on %v; want only a8's", got)
+	}
+	if err := n.Repair(); err == nil {
+		t.Fatal("Repair succeeded while VNI 7 is broken")
+	}
+	dp.Fail = nil
+	must(t, n.Repair())
+	if taps, _ := dp.Taps(); len(taps) != 2 || len(d.taps()) != 2 {
+		t.Fatalf("after the repair: taps %v, DHCP on %v", taps, d.taps())
+	}
+}
+
+// TestDetachRetriesTheDeletion: a Detach whose tap could not be deleted
+// keeps the attachment, and its retry deletes the tap.
+func TestDetachRetriesTheDeletion(t *testing.T) {
+	dp := dataplane.NewFake()
+	n, _ := newNode(t, t.TempDir(), dp)
+	_, err := n.Attach(context.Background(), attachVNI("a7", 7, "m7"))
+	must(t, err)
+	req := &networknodev1alpha1.DetachRequest{AttachmentId: "a7", Subject: &corev1alpha1.NetworkSubject{MachineId: "m7", Interface: "eth0"}, Epoch: 1}
+	failOn(dp, "DeleteTap "+TapName("a7"))
+	if _, err := n.Detach(context.Background(), req); err == nil {
+		t.Fatal("the injected failure did not fail Detach")
+	}
+	dp.Fail = nil
+	_, err = n.Detach(context.Background(), req)
+	must(t, err)
+	if taps, _ := dp.Taps(); len(taps) != 0 {
+		t.Fatalf("the retried Detach left the tap: %v", taps)
+	}
+	if vnis, _ := dp.VNIs(); len(vnis) != 0 {
+		t.Fatalf("the retried Detach left the VNI: %v", vnis)
+	}
+}
+
+// TestADeadDHCPServerIsRestarted: a DHCP server that died is started
+// again by the next Attach of its attachment or by Repair.
+func TestADeadDHCPServerIsRestarted(t *testing.T) {
+	n, d := newNode(t, t.TempDir(), dataplane.NewFake())
+	_, err := n.Attach(context.Background(), attachVNI("a7", 7, "m7"))
+	must(t, err)
+	d.server(TapName("a7")).kill()
+	_, err = n.Attach(context.Background(), attachVNI("a7", 7, "m7"))
+	must(t, err)
+	if got := d.taps(); len(got) != 1 {
+		t.Fatal("the dead DHCP server was not started again by Attach")
+	}
+	d.server(TapName("a7")).kill()
+	must(t, n.Repair())
+	if got := d.taps(); len(got) != 1 {
+		t.Fatal("the dead DHCP server was not started again by Repair")
+	}
+}
+
+// TestUnchangedStateIsNotWritten: a verb that changes nothing (a repeated
+// Attach or Promote) does not write node.json.
+func TestUnchangedStateIsNotWritten(t *testing.T) {
+	dir := t.TempDir()
+	n, _ := newNode(t, dir, dataplane.NewFake())
+	_, err := n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
+	must(t, err)
+	before, err := os.Stat(filepath.Join(dir, "node.json"))
+	must(t, err)
+	_, err = n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
+	must(t, err)
+	_, err = n.Promote(context.Background(), &networknodev1alpha1.PromoteRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
+	must(t, err)
+	after, err := os.Stat(filepath.Join(dir, "node.json"))
+	must(t, err)
+	if !os.SameFile(before, after) {
+		t.Fatal("a verb that changed nothing wrote node.json")
+	}
+}
+
+// TestTapNameCollisionIsAConflict: an attachment whose tap name another
+// attachment holds (two ids of one hash) is refused, not attached on that
+// tap.
+func TestTapNameCollisionIsAConflict(t *testing.T) {
+	dir := t.TempDir()
+	n, _ := newNode(t, dir, dataplane.NewFake())
+	_, err := n.Attach(context.Background(), attachVNI("a7", 7, "m7"))
+	must(t, err)
+	n.Close()
+	st, err := loadState(dir)
+	must(t, err)
+	a := st.Attachments["a7"]
+	a.Tap = TapName("a8") // forged: a7's id hashed to a8's tap name
+	st.Attachments["a7"] = a
+	must(t, st.save(dir))
+	n, _ = newNode(t, dir, dataplane.NewFake())
+	if _, err := n.Attach(context.Background(), attachVNI("a8", 7, "m8")); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("an attachment whose tap name another holds: %v, want CONFLICT", err)
 	}
 }

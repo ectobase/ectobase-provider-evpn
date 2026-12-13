@@ -4,6 +4,7 @@
 package node
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,4 +131,11 @@ func (st *State) clone() *State {
 	out := newState()
 	_ = json.Unmarshal(b, out)
 	return out
+}
+
+// equal reports whether st and o are the same state.
+func (st *State) equal(o *State) bool {
+	a, errA := json.Marshal(st)
+	b, errB := json.Marshal(o)
+	return errA == nil && errB == nil && bytes.Equal(a, b)
 }

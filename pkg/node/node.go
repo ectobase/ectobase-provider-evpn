@@ -53,7 +53,9 @@ type Config struct {
 	TapQueues int
 	// Dataplane plumbs the kernel. Required.
 	Dataplane dataplane.Dataplane
-	// DHCP serves a lease on a tap. Default dhcpd.Serve.
+	// DHCP serves a lease on a tap. Default dhcpd.Serve. A server with a
+	// Done() <-chan struct{} method (dhcpd.Server) that is closed has died
+	// and is started again.
 	DHCP func(tap string, l dhcpd.Lease, log *slog.Logger) (io.Closer, error)
 	Log  *slog.Logger
 }
@@ -67,7 +69,11 @@ type Node struct {
 	mu    sync.Mutex
 	state *State
 	dhcp  map[string]io.Closer
-	// changed is called, without mu, after the local attachments changed.
+	// broken are the attachments whose plumbing failed, and why: Repair
+	// plumbs them again.
+	broken map[string]error
+	// changed is called, without mu, after the local attachments changed;
+	// it is set and read under mu.
 	changed func()
 }
 
@@ -80,7 +86,10 @@ func TapName(attachmentID string) string {
 
 // New restores the agent's state and re-adopts what it plumbed: each
 // attachment's VNI devices, tap and DHCP server; taps and VNI devices of
-// no attachment are removed.
+// no attachment are removed. An attachment it cannot plumb, or a sweep
+// that fails, is logged and stops nothing: the other attachments are
+// served, and Repair (the agent, every interval) plumbs it again. Only a
+// state it cannot read, or another VTEP, refuses to start.
 func New(cfg Config) (*Node, error) {
 	if !cfg.VTEP.Is4() || cfg.StateDir == "" || cfg.Dataplane == nil {
 		return nil, errors.New("node: an IPv4 VTEP, StateDir and Dataplane are required")
@@ -102,7 +111,7 @@ func New(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
+		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, broken: map[string]error{}, changed: func() {},
 		identity: identity.Server{Services: []string{networknodev1alpha1.NetworkNode_ServiceDesc.ServiceName}},
 	}
 	if _, err := st.tracker(); err != nil {
@@ -112,18 +121,68 @@ func New(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("node.json holds %d attachments plumbed with VTEP %s: VTEP %s would change their node, which stays for an attachment's life (ERI §7.6); detach them first", len(st.Attachments), st.VTEP, cfg.VTEP)
 	}
 	for _, id := range slices.Sorted(maps.Keys(st.Attachments)) {
-		if err := n.plumb(st.Attachments[id]); err != nil {
-			return nil, fmt.Errorf("re-adopting attachment %s: %w", id, err)
+		if err := n.plumb(id, st.Attachments[id]); err != nil {
+			cfg.Log.Error("re-adopting an attachment failed; it is retried", "attachment", id, "error", err)
 		}
 	}
 	if err := n.sweep(); err != nil {
-		return nil, err
+		cfg.Log.Error("removing devices of no attachment", "error", err)
 	}
 	return n, nil
 }
 
 // OnChange sets the function called after the local attachments changed.
-func (n *Node) OnChange(fn func()) { n.changed = fn }
+// It may be set while the Node serves.
+func (n *Node) OnChange(fn func()) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.changed = fn
+}
+
+// notify calls the OnChange function. Called without mu.
+func (n *Node) notify() {
+	n.mu.Lock()
+	fn := n.changed
+	n.mu.Unlock()
+	fn()
+}
+
+// Repair plumbs again the attachments whose plumbing failed (at New, or
+// in an Attach), and starts again each DHCP server that died. It returns
+// what still fails.
+func (n *Node) Repair() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var errs []error
+	for _, id := range slices.Sorted(maps.Keys(n.state.Attachments)) {
+		a := n.state.Attachments[id]
+		if _, broken := n.broken[id]; !broken && alive(n.dhcp[a.Tap]) {
+			continue
+		}
+		if err := n.plumb(id, a); err != nil {
+			errs = append(errs, fmt.Errorf("attachment %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// alive reports whether a DHCP server runs: it exists, and has not died
+// (a server without Done is taken as running).
+func alive(c io.Closer) bool {
+	if c == nil {
+		return false
+	}
+	d, ok := c.(interface{ Done() <-chan struct{} })
+	if !ok {
+		return true
+	}
+	select {
+	case <-d.Done():
+		return false
+	default:
+		return true
+	}
+}
 
 // Register installs the node and its Identity on s.
 func (n *Node) Register(s *grpc.Server) {
@@ -172,8 +231,19 @@ func lease(a Attachment) (dhcpd.Lease, error) {
 	return dhcpd.Lease{MAC: hw, Prefix: prefix, MTU: uint16(a.Context.MTU), ServerMAC: ServerMAC(a.Context.VNI)}, nil
 }
 
-// plumb makes a's VNI devices, tap and DHCP server exist. Idempotent.
-func (n *Node) plumb(a Attachment) error {
+// plumb makes the VNI devices, tap and DHCP server of attachment id
+// exist, and records whether it failed (Repair). Idempotent. Called with
+// mu held.
+func (n *Node) plumb(id string, a Attachment) error {
+	if err := n.plumbOnce(a); err != nil {
+		n.broken[id] = err
+		return err
+	}
+	delete(n.broken, id)
+	return nil
+}
+
+func (n *Node) plumbOnce(a Attachment) error {
 	l, err := lease(a)
 	if err != nil {
 		return err
@@ -188,8 +258,13 @@ func (n *Node) plumb(a Attachment) error {
 	}); err != nil {
 		return err
 	}
-	if _, ok := n.dhcp[a.Tap]; ok {
-		return nil
+	if old, ok := n.dhcp[a.Tap]; ok {
+		if alive(old) {
+			return nil
+		}
+		n.cfg.Log.Error("the DHCP server of a tap died; starting it again", "tap", a.Tap)
+		_ = old.Close()
+		delete(n.dhcp, a.Tap)
 	}
 	s, err := n.cfg.DHCP(a.Tap, l, n.cfg.Log)
 	if err != nil {
@@ -249,7 +324,7 @@ func subjectKey(s *corev1alpha1.NetworkSubject) (string, error) {
 }
 
 // commit runs fn on a copy of the state and its tracker and saves the copy
-// when fn succeeded. Called with mu held.
+// when fn succeeded and changed it. Called with mu held.
 func (n *Node) commit(fn func(*State, *subject.Tracker) error) error {
 	next := n.state.clone()
 	t, err := next.tracker()
@@ -265,6 +340,9 @@ func (n *Node) commit(fn func(*State, *subject.Tracker) error) error {
 		if s, ok := t.Snapshot(k); ok {
 			next.Subjects[k] = s
 		}
+	}
+	if next.equal(n.state) {
+		return nil // a repeated verb: nothing to write
 	}
 	if err := next.save(n.cfg.StateDir); err != nil {
 		return status.Errorf(codes.Unavailable, "saving node.json: %v", err)
@@ -320,6 +398,11 @@ func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest)
 		if old, ok := st.Attachments[id]; ok && (old.MachineID != want.MachineID || old.Interface != want.Interface) {
 			return eristatus.Conflict("attachment %s already exists for another subject", id)
 		}
+		for other, o := range st.Attachments {
+			if other != id && o.Tap == want.Tap {
+				return eristatus.Conflict("attachment %s would get tap %s, which attachment %s has (their ids hash alike)", id, want.Tap, other)
+			}
+		}
 		if err := t.Acquire(key, id, req.GetEpoch(), mode); err != nil {
 			return err
 		}
@@ -335,7 +418,7 @@ func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest)
 		return nil
 	})
 	if err == nil {
-		if perr := n.plumb(a); perr != nil {
+		if perr := n.plumb(id, a); perr != nil {
 			err = status.Errorf(codes.Unavailable, "plumbing attachment %s: %v", id, perr)
 		}
 	}
@@ -343,7 +426,7 @@ func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest)
 	if err != nil {
 		return nil, err
 	}
-	n.changed()
+	n.notify()
 	return n.response(a), nil
 }
 
@@ -380,51 +463,57 @@ func (n *Node) Promote(_ context.Context, req *networknodev1alpha1.PromoteReques
 	if err != nil {
 		return nil, err
 	}
-	n.changed()
+	n.notify()
 	return &networknodev1alpha1.PromoteResponse{}, nil
 }
 
 // Detach removes the attachment's tap and DHCP server, and its VNI's
-// devices with the VNI's last attachment. Like every cleanup verb it never
-// fails, but for the state not being saved or the kernel refusing.
+// devices with the VNI's last attachment, and then forgets it: a Detach
+// that fails keeps the attachment, and its retry deletes again. Like every
+// cleanup verb it never fails, but for the kernel refusing or the state not
+// being saved.
 func (n *Node) Detach(_ context.Context, req *networknodev1alpha1.DetachRequest) (*networknodev1alpha1.DetachResponse, error) {
 	id := req.GetAttachmentId()
 	n.mu.Lock()
-	var gone *Attachment
+	if a, ok := n.state.Attachments[id]; ok {
+		if err := n.unplumb(id, a); err != nil {
+			n.mu.Unlock()
+			return nil, status.Errorf(codes.Unavailable, "unplumbing attachment %s: %v", id, err)
+		}
+	}
 	err := n.commit(func(st *State, t *subject.Tracker) error {
 		if a, ok := st.Attachments[id]; ok {
 			t.Release(a.MachineID+"/"+a.Interface, id)
 			delete(st.Attachments, id)
 			st.Released[id] = Released{MachineID: a.MachineID, Interface: a.Interface, Epoch: a.Epoch}
-			gone = &a
 		} else if key, err := subjectKey(req.GetSubject()); err == nil {
 			t.Release(key, id)
 		}
 		return nil
 	})
-	if err == nil && gone != nil {
-		if c, ok := n.dhcp[gone.Tap]; ok {
-			_ = c.Close()
-			delete(n.dhcp, gone.Tap)
-		}
-		err = n.cfg.Dataplane.DeleteTap(gone.Tap)
-		last := true
-		for _, a := range n.state.Attachments {
-			if a.Context.VNI == gone.Context.VNI {
-				last = false
-			}
-		}
-		if err == nil && last {
-			err = n.cfg.Dataplane.DeleteVNI(gone.Context.VNI)
-		}
-		if err != nil {
-			err = status.Errorf(codes.Unavailable, "unplumbing attachment %s: %v", id, err)
-		}
-	}
 	n.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	n.changed()
+	n.notify()
 	return &networknodev1alpha1.DetachResponse{}, nil
+}
+
+// unplumb removes attachment id's DHCP server and tap, and its VNI's
+// devices when no other attachment has the VNI. Called with mu held.
+func (n *Node) unplumb(id string, a Attachment) error {
+	if c, ok := n.dhcp[a.Tap]; ok {
+		_ = c.Close()
+		delete(n.dhcp, a.Tap)
+	}
+	delete(n.broken, id)
+	if err := n.cfg.Dataplane.DeleteTap(a.Tap); err != nil {
+		return err
+	}
+	for other, o := range n.state.Attachments {
+		if other != id && o.Context.VNI == a.Context.VNI {
+			return nil
+		}
+	}
+	return n.cfg.Dataplane.DeleteVNI(a.Context.VNI)
 }

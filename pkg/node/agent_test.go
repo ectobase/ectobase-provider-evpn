@@ -5,12 +5,15 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 
+	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
@@ -76,5 +79,129 @@ func TestReconcileProgramsTheFDBOnceSynced(t *testing.T) {
 	must(t, a.Reconcile(context.Background()))
 	if got, _ := dp.ReadFDB(7); len(got.Unicast) != 0 || len(got.Flood) != 0 {
 		t.Fatalf("withdrawn routes left entries: %+v", got)
+	}
+}
+
+// TestOneBrokenVNIDoesNotStopTheOthers: a VNI whose FDB cannot be read or
+// written fails alone; every other VNI is programmed, and Reconcile
+// reports the failure.
+func TestOneBrokenVNIDoesNotStopTheOthers(t *testing.T) {
+	dp := dataplane.NewFake()
+	n, _ := newNode(t, t.TempDir(), dp)
+	for _, v := range []uint32{7, 8, 9} {
+		_, err := n.Attach(context.Background(), attachVNI(fmt.Sprintf("a%d", v), v, fmt.Sprintf("m%d", v)))
+		must(t, err)
+	}
+	var rs []routes.Route
+	for _, v := range []uint32{7, 8, 9} {
+		rs = append(rs, routes.Route{Kind: routes.MACIP, VNI: v, Node: "192.0.2.2", MAC: fmt.Sprintf("02:ec:00:00:%02x:02", v), IP: "10.1.0.6", LocalPref: routes.PrefActive, Epoch: 1})
+	}
+	failOn(dp, "ReadFDB 7", "WriteFDB 8")
+	a := &Agent{Node: n, Fabric: &fabric{rs: rs, synced: true}, Dataplane: dp, VTEP: vtep}
+	if err := a.Reconcile(context.Background()); err == nil {
+		t.Fatal("Reconcile hid the broken VNIs")
+	}
+	dp.Fail = nil
+	if got, _ := dp.ReadFDB(9); got.Unicast[rs[2].MAC] != "192.0.2.2" {
+		t.Fatalf("VNI 9 was not programmed because VNIs 7 and 8 failed: %+v", got)
+	}
+}
+
+// TestReconcilesSoonAfterSync: the fabric becomes synced without an event
+// (an End-of-RIB: GoBGP records it after notifying its watchers, and no
+// best path changes); the agent programs the FDB within a second, not at
+// its next tick.
+func TestReconcilesSoonAfterSync(t *testing.T) {
+	dp := dataplane.NewFake()
+	n, _ := newNode(t, t.TempDir(), dp)
+	_, err := n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
+	must(t, err)
+	remote := routes.Route{Kind: routes.MACIP, VNI: 7, Node: "192.0.2.2", MAC: "02:ec:00:00:00:02", IP: "10.1.0.6", LocalPref: routes.PrefActive, Epoch: 1}
+	f := &fabric{rs: []routes.Route{remote}}
+	a := &Agent{Node: n, Fabric: f, Dataplane: dp, VTEP: vtep, Interval: time.Minute}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = a.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	time.Sleep(100 * time.Millisecond)
+	f.mu.Lock()
+	f.synced = true
+	f.mu.Unlock()
+	for end := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if got, _ := dp.ReadFDB(7); got.Unicast[remote.MAC] == remote.Node {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("the FDB was not programmed within 1 s of the fabric's sync")
+		}
+	}
+}
+
+// slowWatch is a fabric whose Watch takes a moment, as GoBGP's does.
+type slowWatch struct{ *fabric }
+
+func (s slowWatch) Watch(context.Context, func()) error {
+	time.Sleep(100 * time.Millisecond)
+	return nil
+}
+
+// TestRunAndAttachDoNotRace: the Node serves before or while the agent
+// starts; Attach calls the agent's kick (run with -race).
+func TestRunAndAttachDoNotRace(t *testing.T) {
+	dp := dataplane.NewFake()
+	n, _ := newNode(t, t.TempDir(), dp)
+	a := &Agent{Node: n, Fabric: slowWatch{&fabric{synced: true}}, Dataplane: dp, VTEP: vtep, Interval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = a.Run(ctx); close(done) }()
+	for i := range 20 {
+		if i == 5 {
+			time.Sleep(20 * time.Millisecond) // Run is in Watch
+		}
+		_, err := n.Attach(context.Background(), attachVNI(fmt.Sprintf("r%d", i), 7, fmt.Sprintf("m%d", i)))
+		must(t, err)
+	}
+	cancel()
+	<-done
+}
+
+// TestProgramsSoonAfterTheReflectorsEndOfRIB: with a real receive-only
+// speaker, a reflector and an originator, the FDB is programmed within a
+// second of the speaker becoming synced (the agent's interval is a
+// minute).
+func TestProgramsSoonAfterTheReflectorsEndOfRIB(t *testing.T) {
+	b := bgptest.Loopback(t)
+	_, addr := bgptest.RR(t, b)
+	remote := routes.Route{Kind: routes.MACIP, VNI: 7, Node: "192.0.2.2", MAC: "02:ec:00:00:00:02", IP: "10.1.0.6", LocalPref: routes.PrefActive, Epoch: 1}
+	bgptest.Speaker(t, speaker.Config{RouterID: b, LocalAddress: b, RRs: []string{addr}, OriginateOnly: true}, remote, routes.Route{Kind: routes.IMET, VNI: 7, Node: "192.0.2.2"})
+	dp := dataplane.NewFake()
+	n, _ := newNode(t, t.TempDir(), dp)
+	_, err := n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
+	must(t, err)
+	h := bgptest.Loopback(t)
+	sp, err := speaker.Start(context.Background(), speaker.Config{RouterID: h, LocalAddress: h, RRs: []string{addr}, ReceiveOnly: true})
+	must(t, err)
+	t.Cleanup(sp.Close)
+	a := &Agent{Node: n, Fabric: sp, Dataplane: dp, VTEP: vtep, Interval: time.Minute}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = a.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	must(t, sp.Connect(context.Background()))
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if ok, _ := sp.Synced(context.Background()); ok {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the speaker never synced")
+		}
+	}
+	for end := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if got, _ := dp.ReadFDB(7); got.Unicast[remote.MAC] == remote.Node {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("the FDB was not programmed within 1 s of the speaker's sync")
+		}
 	}
 }
