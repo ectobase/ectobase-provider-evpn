@@ -47,5 +47,5 @@ envtest-assets: ## Download envtest's kube-apiserver and etcd into bin/k8s and p
 	@$(GO) tool setup-envtest use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path
 
 .PHONY: test
-test: ## Run every test, rootless: namespaced ones under unshare, envtest ones with its binaries
-	KUBEBUILDER_ASSETS="$$($(MAKE) -s envtest-assets)" $(GO) test -timeout $(TEST_TIMEOUT) ./... $(testargs)
+test: ## Run every test, rootless: namespaced ones under unshare (failing where it is missing), envtest ones with its binaries
+	ECTOBASE_EVPN_REQUIRE_NETNS=1 KUBEBUILDER_ASSETS="$$($(MAKE) -s envtest-assets)" $(GO) test -timeout $(TEST_TIMEOUT) ./... $(testargs)
