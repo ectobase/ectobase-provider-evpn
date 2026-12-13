@@ -6,6 +6,8 @@ package speaker_test
 import (
 	"context"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,4 +144,50 @@ func TestFourOctetAS(t *testing.T) {
 	r := macip("192.0.2.1", 1, routes.PrefActive)
 	must(t, backend.Sync(context.Background(), routes.Fabric([]routes.Route{r})))
 	eventually(t, host, []routes.Route{r, imet("192.0.2.1")})
+}
+
+// received waits until sp has received r from another originator.
+func received(t *testing.T, sp *speaker.Speaker, r routes.Route) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		got, err := sp.Routes(context.Background())
+		if err == nil && slices.Contains(got, r) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%+v never arrived (have %+v)", r, got)
+		}
+	}
+}
+
+// TestSyncContinuesPastARefusedAdd: a speaker that received another
+// originator's route of a MAC at a higher MAC Mobility sequence number
+// (the old leader's migration target after a failover, or an injected
+// route) cannot add that MAC's lower epoch: GoBGP refuses it. Sync still
+// withdraws what is no longer desired and adds every other route, and
+// reports the refused one.
+func TestSyncContinuesPastARefusedAdd(t *testing.T) {
+	old, b := bgptest.Loopback(t), bgptest.Loopback(t)
+	_, addr := bgptest.RR(t, old, b)
+	oldLeader, backend, host := start(t, addr, old), start(t, addr, b), start(t, addr, bgptest.Loopback(t))
+	ctx := context.Background()
+
+	high := macip("192.0.2.2", 5, routes.PrefTarget)
+	must(t, oldLeader.Sync(ctx, []routes.Route{high}))
+	received(t, backend, high)
+
+	gone := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: "192.0.2.3", MAC: "02:ec:00:00:00:03", IP: "10.10.0.3", LocalPref: routes.PrefActive, Epoch: 1}
+	must(t, backend.Sync(ctx, []routes.Route{gone}))
+	eventually(t, host, []routes.Route{high, gone})
+
+	refused := macip("192.0.2.1", 1, routes.PrefActive)
+	other := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: "192.0.2.1", MAC: "02:ec:00:00:00:04", IP: "10.10.0.4", LocalPref: routes.PrefActive, Epoch: 1}
+	err := backend.Sync(ctx, []routes.Route{refused, other, imet("192.0.2.1")})
+	if err == nil || !strings.Contains(err.Error(), refused.Key()) {
+		t.Fatalf("Sync = %v, want the refused %s reported", err, refused.Key())
+	}
+	if got, want := backend.Announced(), routes.Sorted([]routes.Route{other, imet("192.0.2.1")}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Announced = %+v, want %+v: the withdrawal and the other adds happen anyway", got, want)
+	}
+	eventually(t, host, []routes.Route{high, other, imet("192.0.2.1")})
 }

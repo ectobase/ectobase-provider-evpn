@@ -9,9 +9,12 @@ package speaker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -123,12 +126,20 @@ func splitHostPort(addr string) (string, uint32, error) {
 	return host, uint32(port), nil
 }
 
-// Sync makes the speaker originate exactly desired. New and changed routes
-// are added first, by ascending epoch (GoBGP refuses a MAC/IP route whose
-// MAC Mobility sequence number is below another route's of that MAC);
-// unchanged ones are not touched (re-adding one below a newer epoch of its
-// MAC fails the same way); then routes no longer desired are withdrawn by
-// uuid (a withdrawal by path runs the same check).
+// Sync makes the speaker originate exactly desired, as far as GoBGP lets
+// it:
+//   - first it withdraws, by uuid, every route no longer desired (a
+//     withdrawal by uuid skips GoBGP's MAC Mobility check);
+//   - then it adds new and changed routes by ascending epoch; unchanged
+//     ones are not touched (re-adding one below a newer epoch of its MAC
+//     would fail).
+//
+// GoBGP refuses a MAC/IP route whose MAC Mobility sequence number is below
+// that of any path of its MAC and route target in its RIB, received paths
+// included (another originator's: the previous leader's after a failover).
+// A refused add is skipped: the other routes are added all the same, and
+// the error returned names every refused route. Announced tells what the
+// speaker holds.
 func (sp *Speaker) Sync(ctx context.Context, desired []routes.Route) error {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -136,33 +147,37 @@ func (sp *Speaker) Sync(ctx context.Context, desired []routes.Route) error {
 	for _, r := range desired {
 		want[r.Key()] = r
 	}
+	var errs []error
+	for _, k := range slices.Sorted(maps.Keys(sp.announced)) {
+		if _, ok := want[k]; ok {
+			continue
+		}
+		if err := sp.s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{sp.announced[k].uuid}}); err != nil {
+			errs = append(errs, fmt.Errorf("speaker: withdrawing %s: %w", k, err))
+			continue
+		}
+		delete(sp.announced, k)
+	}
 	for _, r := range routes.Sorted(desired) {
 		if a, ok := sp.announced[r.Key()]; ok && a.route == r {
 			continue
 		}
 		p, err := r.Path(sp.asn)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("speaker: %s: %w", r.Key(), err))
+			continue
 		}
 		resp, err := sp.s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{p}})
 		if err == nil && len(resp) == 1 {
 			err = resp[0].Error
 		}
 		if err != nil {
-			return fmt.Errorf("speaker: adding %s: %w", r.Key(), err)
+			errs = append(errs, fmt.Errorf("speaker: adding %s: %w", r.Key(), err))
+			continue
 		}
 		sp.announced[r.Key()] = announced{route: r, uuid: resp[0].UUID}
 	}
-	for k, a := range sp.announced {
-		if _, ok := want[k]; ok {
-			continue
-		}
-		if err := sp.s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{a.uuid}}); err != nil {
-			return fmt.Errorf("speaker: withdrawing %s: %w", k, err)
-		}
-		delete(sp.announced, k)
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Announced returns the routes the speaker originates.
