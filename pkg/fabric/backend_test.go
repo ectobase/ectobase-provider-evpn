@@ -6,7 +6,9 @@ package fabric
 import (
 	"context"
 	"errors"
-	"reflect"
+	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 
@@ -21,28 +23,56 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
-// recorder is an Originator that keeps what it was given.
+// recorder is an Originator that holds what it was given, as a speaker
+// does, but for the keys in stuck: a route of such a key stays as it was
+// (a refused add or withdrawal), and Sync reports it.
 type recorder struct {
-	mu   sync.Mutex
-	last []routes.Route
-	fail error
+	mu    sync.Mutex
+	held  map[string]routes.Route
+	stuck map[string]bool
 }
 
 func (r *recorder) Sync(_ context.Context, desired []routes.Route) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.fail != nil {
-		return r.fail
+	next := map[string]routes.Route{}
+	for _, d := range desired {
+		next[d.Key()] = d
 	}
-	r.last = desired
-	return nil
+	var errs []error
+	for k := range r.stuck {
+		old, had := r.held[k]
+		d, want := next[k]
+		if had != want || old != d {
+			errs = append(errs, fmt.Errorf("%s is stuck", k))
+		}
+		if had {
+			next[k] = old
+		} else {
+			delete(next, k)
+		}
+	}
+	r.held = next
+	return errors.Join(errs...)
 }
 
-func (r *recorder) routes() []routes.Route {
+func (r *recorder) Announced() []routes.Route {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.last
+	return routes.Sorted(slices.Collect(maps.Values(r.held)))
 }
+
+// stick makes the routes of key stay as they are (nil: none).
+func (r *recorder) stick(keys ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stuck = map[string]bool{}
+	for _, k := range keys {
+		r.stuck[k] = true
+	}
+}
+
+func (r *recorder) routes() []routes.Route { return r.Announced() }
 
 // countingStore counts Puts.
 type countingStore struct {
@@ -91,7 +121,7 @@ func route(node string, epoch, pref uint32) routes.Route {
 
 func expectRoutes(t *testing.T, rec *recorder, macip ...routes.Route) {
 	t.Helper()
-	if want := routes.Fabric(macip); !reflect.DeepEqual(rec.routes(), want) {
+	if want := routes.Fabric(macip); !slices.Equal(rec.routes(), want) {
 		t.Fatalf("originated:\n %+v\nwant:\n %+v", rec.routes(), want)
 	}
 }
@@ -243,4 +273,38 @@ func TestCommitValidates(t *testing.T) {
 			t.Errorf("%s: %v, want InvalidArgument", name, err)
 		}
 	}
+}
+
+// TestARetriedVerbChecksTheSpeaker: a verb whose routes the speaker could
+// not take is Unavailable, and stays so when retried, although the stored
+// state does not change any more, until the speaker holds them: a Fence is
+// never reported done while its route is still announced.
+func TestARetriedVerbChecksTheSpeaker(t *testing.T) {
+	b, _, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	r := route(nodeA, 1, routes.PrefActive)
+	fence := func() error {
+		_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+		return err
+	}
+	rec.stick(r.Key())
+	for i := range 2 {
+		if err := fence(); status.Code(err) != codes.Unavailable {
+			t.Fatalf("Fence #%d while the speaker keeps the route: %v, want Unavailable", i+1, err)
+		}
+	}
+	rec.stick()
+	must(t, fence())
+	expectRoutes(t, rec)
+
+	r3 := route(nodeB, 3, routes.PrefActive)
+	rec.stick(r3.Key())
+	for i := range 2 {
+		if err := commit(b, "a3", 3, active, nodeB); status.Code(err) != codes.Unavailable {
+			t.Fatalf("Commit #%d while the speaker refuses the route: %v, want Unavailable", i+1, err)
+		}
+	}
+	rec.stick()
+	must(t, commit(b, "a3", 3, active, nodeB))
+	expectRoutes(t, rec, r3)
 }

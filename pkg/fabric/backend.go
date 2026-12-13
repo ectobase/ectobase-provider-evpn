@@ -43,7 +43,11 @@ import (
 
 // Originator originates the fabric's routes: a speaker.
 type Originator interface {
+	// Sync originates desired, as far as it can, and reports what it
+	// could not.
 	Sync(ctx context.Context, desired []routes.Route) error
+	// Announced returns the routes it originates.
+	Announced() []routes.Route
 }
 
 // Config configures a Backend.
@@ -69,7 +73,9 @@ type Backend struct {
 }
 
 // New loads every subject from the store and originates their routes, so a
-// restarted backend serves only once the fabric shows its state again.
+// restarted backend serves only once its speaker holds its state again. A
+// route the speaker refuses does not stop it (Run retries it); a verb of
+// that route's subject is Unavailable until the speaker holds it.
 func New(ctx context.Context, cfg Config) (*Backend, error) {
 	if cfg.Store == nil || cfg.Originator == nil {
 		return nil, errors.New("fabric: Store and Originator are required")
@@ -93,7 +99,7 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		b.subjects[s.Key()] = s
 	}
 	if err := b.sync(ctx); err != nil {
-		return nil, fmt.Errorf("fabric: originating the restored routes: %w", err)
+		cfg.Log.Error("originating the restored routes", "error", err)
 	}
 	return b, nil
 }
@@ -152,8 +158,10 @@ func subjectKey(s *corev1alpha1.NetworkSubject) (machineID, iface string, err er
 }
 
 // mutate runs fn on a copy of the subject (a new one if unknown) and its
-// tracker; if fn changed either, it stores the copy, keeps it, and syncs
-// the routes. fn's error is returned as is, and changes nothing.
+// tracker; if fn changed either, it stores the copy and keeps it. Changed
+// or not, the speaker must then hold the subject's routes (enforce), so a
+// retried verb whose routes did not go out the first time is not OK. fn's
+// error is returned as is, and changes nothing.
 func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*subject.Tracker, *Subject) error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -170,23 +178,68 @@ func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*
 		return err
 	}
 	next.setTracker(t)
-	if same(cur, next) || !known && next.empty() {
-		return nil
+	if !same(cur, next) && (known || !next.empty()) {
+		if err := b.store(ctx, next); err != nil {
+			return err
+		}
 	}
-	return b.store(ctx, next)
+	return b.enforce(ctx, routeKeys(cur, next))
 }
 
-// store stores s, keeps it and syncs the routes. Called with mu held.
+// store stores s and keeps it. Called with mu held.
 func (b *Backend) store(ctx context.Context, s *Subject) error {
 	stored, err := b.cfg.Store.Put(ctx, s)
 	if err != nil {
 		return status.Errorf(codes.Unavailable, "storing subject %s: %v", s.Key(), err)
 	}
 	b.subjects[s.Key()] = stored
-	if err := b.sync(ctx); err != nil {
-		return status.Errorf(codes.Unavailable, "originating the routes: %v", err)
-	}
 	return nil
+}
+
+// routeKeys returns the keys of the MAC/IP routes the attachments of ss
+// may have.
+func routeKeys(ss ...*Subject) []string {
+	var keys []string
+	for _, s := range ss {
+		for _, a := range s.Attachments {
+			keys = append(keys, routes.Route{Kind: routes.MACIP, VNI: uint32(a.VNI), Node: a.Node, MAC: a.MAC, IP: a.IP}.Key())
+		}
+	}
+	return keys
+}
+
+// enforce makes sure the speaker holds exactly the desired routes of keys,
+// syncing the routes when it does not: a verb is done only once its
+// routes are. Called with mu held.
+func (b *Backend) enforce(ctx context.Context, keys []string) error {
+	if b.holds(keys) {
+		return nil
+	}
+	err := b.sync(ctx)
+	if b.holds(keys) {
+		return nil
+	}
+	return status.Errorf(codes.Unavailable, "the fabric's speaker does not hold the routes: %v", err)
+}
+
+// holds reports whether the speaker originates exactly the desired routes
+// of keys. Called with mu held.
+func (b *Backend) holds(keys []string) bool {
+	want, have := map[string]routes.Route{}, map[string]routes.Route{}
+	for _, r := range b.desired() {
+		want[r.Key()] = r
+	}
+	for _, r := range b.cfg.Originator.Announced() {
+		have[r.Key()] = r
+	}
+	for _, k := range keys {
+		w, wok := want[k]
+		h, hok := have[k]
+		if wok != hok || w != h {
+			return false
+		}
+	}
+	return true
 }
 
 func grantMode(m corev1alpha1.GrantMode) (subject.Mode, error) {
@@ -320,7 +373,8 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 }
 
 // suppress marks every attachment whose node is one of addrs suppressed,
-// in every subject, and stores those it changed.
+// in every subject, stores those it changed, and makes sure the speaker
+// no longer originates any of them (a retried Fence included).
 func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 	nodes := map[string]bool{}
 	for _, a := range addrs {
@@ -333,9 +387,13 @@ func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var fenced []*Subject
 	for _, cur := range b.subjects {
 		next := cur.clone()
 		for id, a := range next.Attachments {
+			if nodes[a.Node] {
+				fenced = append(fenced, &Subject{Attachments: map[string]evpnv1alpha1.FabricAttachment{id: a}})
+			}
 			if nodes[a.Node] && !a.Suppressed && !a.Released {
 				a.Suppressed = true
 				next.Attachments[id] = a
@@ -349,7 +407,7 @@ func (b *Backend) suppress(ctx context.Context, addrs []string) error {
 		}
 		b.cfg.Log.Info("fenced a node by address: its attachments are suppressed", "subject", next.Key())
 	}
-	return nil
+	return b.enforce(ctx, routeKeys(fenced...))
 }
 
 // Unfence lifts the subject's fence; suppressed attachments stay so.
