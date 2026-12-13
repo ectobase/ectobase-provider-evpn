@@ -1,0 +1,234 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package speaker is a fabric speaker: a GoBGP server that peers iBGP with
+// the route reflectors over L2VPN-EVPN, with graceful restart. The backend
+// originates its routes through Sync; a host agent only receives, through
+// Routes, Synced and Watch.
+package speaker
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	api "github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
+	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"github.com/osrg/gobgp/v4/pkg/server"
+
+	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
+)
+
+// Config configures a speaker.
+type Config struct {
+	// ASN is the fabric's AS. Default rr.DefaultASN.
+	ASN uint32
+	// RouterID is the speaker's BGP identifier: unique in the fabric.
+	// Required.
+	RouterID string
+	// LocalAddress is the source address of its sessions; "" lets the
+	// kernel choose.
+	LocalAddress string
+	// RRs are the route reflectors, host or host:port (default port
+	// rr.DefaultPort). Required.
+	RRs []string
+	// GracefulRestartTime (seconds) it advertises. Default
+	// rr.DefaultGracefulRestartTime.
+	GracefulRestartTime uint32
+	// Restarting: it comes back from a restart (the backend after a
+	// restart or a leader change); it marks its sessions restarting, so the
+	// reflectors keep its routes until its End-of-RIB.
+	Restarting bool
+	// HoldTime and KeepaliveInterval (seconds); 0: GoBGP's 90 and 30.
+	HoldTime, KeepaliveInterval uint64
+	Log                         *slog.Logger
+}
+
+// Speaker is a running fabric speaker.
+type Speaker struct {
+	s   *server.BgpServer
+	asn uint32
+
+	mu sync.Mutex
+	// announced are the routes it originates, by key, with the uuid GoBGP
+	// gave each: a route is withdrawn by its uuid (Sync).
+	announced map[string]announced
+}
+
+type announced struct {
+	route routes.Route
+	uuid  uuid.UUID
+}
+
+// Start starts a speaker and adds its route reflectors as peers.
+func Start(ctx context.Context, cfg Config) (*Speaker, error) {
+	if cfg.RouterID == "" || len(cfg.RRs) == 0 {
+		return nil, fmt.Errorf("speaker: RouterID and RRs are required")
+	}
+	if cfg.ASN == 0 {
+		cfg.ASN = rr.DefaultASN
+	}
+	if cfg.GracefulRestartTime == 0 {
+		cfg.GracefulRestartTime = rr.DefaultGracefulRestartTime
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.DiscardHandler)
+	}
+	s := server.NewBgpServer(server.LoggerOption(cfg.Log, nil))
+	go s.Serve()
+	if err := s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{Asn: cfg.ASN, RouterId: cfg.RouterID, ListenPort: -1}}); err != nil {
+		s.Stop()
+		return nil, fmt.Errorf("speaker: starting BGP: %w", err)
+	}
+	for _, addr := range cfg.RRs {
+		host, port, err := splitHostPort(addr)
+		if err != nil {
+			s.Stop()
+			return nil, err
+		}
+		peer := &api.Peer{
+			Conf:            &api.PeerConf{NeighborAddress: host, PeerAsn: cfg.ASN},
+			Transport:       &api.Transport{LocalAddress: cfg.LocalAddress, RemotePort: port},
+			AfiSafis:        rr.AfiSafis(),
+			GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: cfg.GracefulRestartTime, LocalRestarting: cfg.Restarting},
+			Timers:          &api.Timers{Config: &api.TimersConfig{ConnectRetry: 1, HoldTime: cfg.HoldTime, KeepaliveInterval: cfg.KeepaliveInterval}},
+		}
+		if err := s.AddPeer(ctx, &api.AddPeerRequest{Peer: peer}); err != nil {
+			s.Stop()
+			return nil, fmt.Errorf("speaker: route reflector %s: %w", addr, err)
+		}
+	}
+	return &Speaker{s: s, asn: cfg.ASN, announced: map[string]announced{}}, nil
+}
+
+func splitHostPort(addr string) (string, uint32, error) {
+	host, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		if net.ParseIP(addr) == nil {
+			return "", 0, fmt.Errorf("speaker: route reflector %q is not an IP address or IP:port", addr)
+		}
+		return addr, rr.DefaultPort, nil
+	}
+	port, err := strconv.ParseUint(p, 10, 16)
+	if err != nil || net.ParseIP(host) == nil {
+		return "", 0, fmt.Errorf("speaker: route reflector %q is not an IP address or IP:port", addr)
+	}
+	return host, uint32(port), nil
+}
+
+// Sync makes the speaker originate exactly desired. New and changed routes
+// are added first, by ascending epoch (GoBGP refuses a MAC/IP route whose
+// MAC Mobility sequence number is below another route's of that MAC);
+// unchanged ones are not touched (re-adding one below a newer epoch of its
+// MAC fails the same way); then routes no longer desired are withdrawn by
+// uuid (a withdrawal by path runs the same check).
+func (sp *Speaker) Sync(ctx context.Context, desired []routes.Route) error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	want := make(map[string]routes.Route, len(desired))
+	for _, r := range desired {
+		want[r.Key()] = r
+	}
+	for _, r := range routes.Sorted(desired) {
+		if a, ok := sp.announced[r.Key()]; ok && a.route == r {
+			continue
+		}
+		p, err := r.Path(sp.asn)
+		if err != nil {
+			return err
+		}
+		resp, err := sp.s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{p}})
+		if err == nil && len(resp) == 1 {
+			err = resp[0].Error
+		}
+		if err != nil {
+			return fmt.Errorf("speaker: adding %s: %w", r.Key(), err)
+		}
+		sp.announced[r.Key()] = announced{route: r, uuid: resp[0].UUID}
+	}
+	for k, a := range sp.announced {
+		if _, ok := want[k]; ok {
+			continue
+		}
+		if err := sp.s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{a.uuid}}); err != nil {
+			return fmt.Errorf("speaker: withdrawing %s: %w", k, err)
+		}
+		delete(sp.announced, k)
+	}
+	return nil
+}
+
+// Announced returns the routes the speaker originates.
+func (sp *Speaker) Announced() []routes.Route {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	out := make([]routes.Route, 0, len(sp.announced))
+	for _, a := range sp.announced {
+		out = append(out, a.route)
+	}
+	return routes.Sorted(out)
+}
+
+// Routes returns the fabric's routes the speaker received: the best path
+// of each destination, parsed; paths that are not the fabric's are left
+// out.
+func (sp *Speaker) Routes(ctx context.Context) ([]routes.Route, error) {
+	var out []routes.Route
+	err := sp.s.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_EVPN}, func(_ bgp.NLRI, paths []*apiutil.Path) {
+		for _, p := range paths {
+			if !p.Best {
+				continue
+			}
+			if r, ok := routes.Parse(p, sp.asn); ok {
+				out = append(out, r)
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return routes.Sorted(out), nil
+}
+
+// Synced reports whether the speaker holds a full view of the fabric: a
+// session to some route reflector is established and has delivered its
+// End-of-RIB. A reflector sends its End-of-RIB only once its originators
+// (the backends) sent theirs, or its deferral time ran out (rr.Config).
+func (sp *Speaker) Synced(ctx context.Context) (bool, error) {
+	synced := false
+	err := sp.s.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+		if p.GetState().GetSessionState() != api.PeerState_SESSION_STATE_ESTABLISHED {
+			return
+		}
+		for _, a := range p.GetAfiSafis() {
+			if a.GetMpGracefulRestart().GetState().GetEndOfRibReceived() {
+				synced = true
+			}
+		}
+	})
+	return synced, err
+}
+
+// Watch calls fn after every change of the best paths and of a session's
+// state, until ctx is done. fn must not block.
+func (sp *Speaker) Watch(ctx context.Context, fn func()) error {
+	return sp.s.WatchEvent(ctx, server.WatchEventMessageCallbacks{
+		OnBestPath:   func([]*apiutil.Path, time.Time) { fn() },
+		OnPeerUpdate: func(*apiutil.WatchEventMessage_PeerEvent, time.Time) { fn() },
+	}, server.WatchBestPath(false), server.WatchPeer())
+}
+
+// Close stops the speaker. It sends its peers a NOTIFICATION: they drop
+// its routes at once. A process that wants them kept for the restart time
+// exits without calling Close.
+func (sp *Speaker) Close() {
+	_ = sp.s.StopBgp(context.Background(), &api.StopBgpRequest{})
+	sp.s.Stop()
+}
