@@ -16,7 +16,8 @@
 # - core's networkpoollet (pkg/networkpoollet's doc): NetworkAttachments,
 #   patched by server-side apply with their status; Fences read and their
 #   status patched (its own enforcer entry); Machines read (get, past the
-#   cache);
+#   cache), by the networkpoollet and by the IPAM, which keeps a lease
+#   while its Machine wants it;
 # - events, for the manager's leader-election events.
 # In --namespace only (Role): the FabricSubjects (the backend's state), the
 # FabricEpoch (the leader-token counter; deleted, the next leader creates

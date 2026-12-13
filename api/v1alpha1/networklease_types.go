@@ -10,6 +10,7 @@ import (
 // NetworkLeaseSpec is one machine interface's address on a Network: the
 // same at every epoch, so a live migration keeps it.
 // +kubebuilder:validation:XValidation:rule="self.network == oldSelf.network && self.machineID == oldSelf.machineID && self.interface == oldSelf.interface && self.mac == oldSelf.mac && self.ip == oldSelf.ip",message="only grants may change"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.machine) || (has(self.machine) && self.machine == oldSelf.machine)",message="machine is set once"
 type NetworkLeaseSpec struct {
 	// Network is the Network's name, in the lease's namespace.
 	// +kubebuilder:validation:MinLength=1
@@ -30,8 +31,17 @@ type NetworkLeaseSpec struct {
 	// +kubebuilder:validation:MaxLength=15
 	// +kubebuilder:validation:XValidation:rule="isIP(self) && ip.isCanonical(self) && ip(self).family() == 4",message="ip must be a canonical IPv4 address"
 	IP string `json:"ip"`
-	// Grants are the UIDs of the NetworkAttachments holding the lease; the
-	// lease goes with the last.
+	// Machine is the Machine's name, in the lease's namespace. The lease
+	// stays, with or without grants, while that Machine (with the UID
+	// MachineID) wants it: it exists, is not being deleted, and has the
+	// interface on the Network. Empty on a lease that predates the field:
+	// such a lease goes with its last grant.
+	// +optional
+	Machine string `json:"machine,omitempty"`
+	// Grants are the UIDs of the NetworkAttachments holding the lease. A
+	// recovery or an offline migration releases the old epoch's grant
+	// before it prepares the new one's, so the lease outlives its last
+	// grant while its Machine wants it.
 	// +optional
 	// +listType=set
 	Grants []string `json:"grants,omitempty"`

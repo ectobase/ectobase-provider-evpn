@@ -41,6 +41,12 @@ type NetworkReconciler struct {
 	// ExhaustedRetry is how soon a Network that found no free VNI tries
 	// again. Default 30 s.
 	ExhaustedRetry time.Duration
+	// Hooks, when set, collect the Network's leases without grants whose
+	// Machine no longer wants them (Hooks.Machines): on every pass, and
+	// every CollectInterval (default DefaultCollectInterval) while the
+	// Network has such a lease.
+	Hooks           *Hooks
+	CollectInterval time.Duration
 }
 
 // VNIRange is an inclusive range of VNIs.
@@ -131,7 +137,37 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 	}
+	if next, err := r.collect(ctx, n); err != nil {
+		return ctrl.Result{}, err
+	} else if next > 0 && (requeue == 0 || next < requeue) {
+		requeue = next
+	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// DefaultCollectInterval is how often a Network with leases without grants
+// looks at their Machines again.
+const DefaultCollectInterval = time.Minute
+
+// collect drops the Network's leases without grants that their Machine no
+// longer wants (Hooks.Collect), and returns when to look again: 0 when no
+// lease without grants is left.
+func (r *NetworkReconciler) collect(ctx context.Context, n *evpnv1alpha1.Network) (time.Duration, error) {
+	if r.Hooks == nil {
+		return 0, nil
+	}
+	kept, err := r.Hooks.Collect(ctx, n)
+	if err != nil || kept == 0 {
+		return 0, err
+	}
+	return r.collectInterval(), nil
+}
+
+func (r *NetworkReconciler) collectInterval() time.Duration {
+	if r.CollectInterval > 0 {
+		return r.CollectInterval
+	}
+	return DefaultCollectInterval
 }
 
 func equalStatus(a, b evpnv1alpha1.NetworkStatus) bool {
@@ -248,17 +284,25 @@ func (r *NetworkReconciler) claim(ctx context.Context, n *evpnv1alpha1.Network, 
 // finalize lets a deleted Network go once no NetworkLease of it is left,
 // deleting its NetworkVNIClaim and the NetworkAddressClaims of it that are
 // left (a Prepare that never finished leaves claims without a lease;
-// nothing claims on a Network being deleted).
+// nothing claims on a Network being deleted). It first drops the leases
+// without grants whose Machine no longer wants them: a lease a Machine
+// still wants keeps the Network, so a Machine on a Network being deleted
+// can still be recovered or migrated (Prepare takes a new grant of a
+// subject leased already); the Network goes once its last Machine went or
+// dropped the interface.
 func (r *NetworkReconciler) finalize(ctx context.Context, n *evpnv1alpha1.Network) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(n, evpnv1alpha1.FinalizerNetwork) {
 		return ctrl.Result{}, nil
+	}
+	if _, err := r.collect(ctx, n); err != nil {
+		return ctrl.Result{}, err
 	}
 	var leases evpnv1alpha1.NetworkLeaseList
 	if err := r.Reader.List(ctx, &leases, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
 		return ctrl.Result{}, err
 	}
 	if len(leases.Items) > 0 {
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: min(10*time.Second, r.collectInterval())}, nil
 	}
 	if err := r.DeleteAllOf(ctx, &evpnv1alpha1.NetworkAddressClaim{}, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
 		return ctrl.Result{}, err

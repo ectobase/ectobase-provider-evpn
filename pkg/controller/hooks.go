@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/poollet"
@@ -33,6 +34,9 @@ type Hooks struct {
 	// Fabric is the value of the evpn.ectobase.dev/fabric label of the
 	// MachinePools whose hosts run the agent.
 	Fabric string
+	// Machines tells whether a lease's Machine still wants it. Nil: none
+	// does, and a lease goes with its last grant.
+	Machines Machines
 
 	// mu serializes Prepare and Release within this replica: a fast path
 	// that keeps its own Prepares from racing for one candidate. Uniqueness
@@ -101,7 +105,7 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease)
 	if apierrors.IsNotFound(err) {
 		var created bool
-		if lease, created, err = h.allocate(ctx, n, cidr, machineID, iface, string(g.UID)); err == nil && created {
+		if lease, created, err = h.allocate(ctx, n, cidr, machineID, iface, g); err == nil && created {
 			if err = h.unlessGone(ctx, n, lease); err == nil {
 				err = h.bindClaims(ctx, n, lease)
 			}
@@ -113,8 +117,14 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	if lease.Spec.Network != n.Name || !slices.ContainsFunc(lease.OwnerReferences, func(o metav1.OwnerReference) bool { return o.UID == n.UID }) {
 		return nil, fmt.Errorf("%w: interface %s is leased on network %s, not on this one (uid %s)", poollet.ErrInvalid, iface, lease.Spec.Network, n.UID)
 	}
-	if !slices.Contains(lease.Spec.Grants, string(g.UID)) {
-		lease.Spec.Grants = append(lease.Spec.Grants, string(g.UID))
+	machine := g.Labels[runtimev1alpha1.LabelMachine]
+	if !slices.Contains(lease.Spec.Grants, string(g.UID)) || lease.Spec.Machine == "" && machine != "" {
+		if !slices.Contains(lease.Spec.Grants, string(g.UID)) {
+			lease.Spec.Grants = append(lease.Spec.Grants, string(g.UID))
+		}
+		if lease.Spec.Machine == "" {
+			lease.Spec.Machine = machine
+		}
 		if err := h.Client.Update(ctx, lease); err != nil {
 			return nil, err
 		}
@@ -131,7 +141,7 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 // (a Prepare that failed before its lease) is its address. When another
 // replica created the subject's lease meanwhile, that lease is returned
 // and the subject's claims that it does not use are dropped.
-func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr netip.Prefix, machineID, iface, grant string) (lease *evpnv1alpha1.NetworkLease, created bool, err error) {
+func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr netip.Prefix, machineID, iface string, g *runtimev1alpha1.NetworkAttachment) (lease *evpnv1alpha1.NetworkLease, created bool, err error) {
 	var list evpnv1alpha1.NetworkAddressClaimList
 	if err := h.Reader.List(ctx, &list, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
 		return nil, false, err
@@ -184,7 +194,7 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 			Labels:          map[string]string{evpnv1alpha1.LabelNetwork: n.Name},
 			OwnerReferences: ownedBy(n),
 		},
-		Spec: evpnv1alpha1.NetworkLeaseSpec{Network: n.Name, MachineID: machineID, Interface: iface, MAC: mac, IP: ip, Grants: []string{grant}},
+		Spec: evpnv1alpha1.NetworkLeaseSpec{Network: n.Name, MachineID: machineID, Interface: iface, Machine: g.Labels[runtimev1alpha1.LabelMachine], MAC: mac, IP: ip, Grants: []string{string(g.UID)}},
 	}
 	created = true
 	if err := h.Client.Create(ctx, lease); apierrors.IsAlreadyExists(err) {
@@ -349,9 +359,13 @@ func ownedBy(n *evpnv1alpha1.Network) []metav1.OwnerReference {
 	return []metav1.OwnerReference{{APIVersion: evpnv1alpha1.GroupVersion.String(), Kind: evpnv1alpha1.KindNetwork, Name: n.Name, UID: n.UID, BlockOwnerDeletion: ptr.To(true)}}
 }
 
-// Release removes the grant from its subject's lease, and the lease with
-// its last grant, then the subject's claims. A subject without a lease
-// (a Prepare that never finished) loses its claims.
+// Release removes the grant from its subject's lease. The lease stays
+// while its Machine wants it (Machines), without grants if this was the
+// last: a recovery or an offline migration releases the old epoch's grant
+// (core prunes it at once, a Fence covering it) before it prepares the new
+// epoch's, which must get the same MAC and IP. Otherwise the lease goes
+// with its last grant, then the subject's claims. A subject without a
+// lease (a Prepare that never finished) loses its claims.
 func (h *Hooks) Release(ctx context.Context, g *runtimev1alpha1.NetworkAttachment) error {
 	machineID, iface, err := subject(g)
 	if err != nil {
@@ -366,19 +380,87 @@ func (h *Hooks) Release(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 		return err
 	}
 	grants := slices.DeleteFunc(slices.Clone(lease.Spec.Grants), func(s string) bool { return s == string(g.UID) })
-	switch {
-	case len(grants) == len(lease.Spec.Grants):
+	if len(grants) == len(lease.Spec.Grants) {
 		return nil
-	case len(grants) == 0:
-		// The lease goes first: claims without a lease are dropped by
-		// the next Release; a lease without claims could be doubled.
-		err := h.Client.Delete(ctx, lease, client.Preconditions{UID: &lease.UID, ResourceVersion: &lease.ResourceVersion})
-		if client.IgnoreNotFound(err) != nil {
-			return err
-		}
-		return h.dropUnleased(ctx, g.Namespace, machineID, iface)
-	default:
+	}
+	if len(grants) > 0 {
 		lease.Spec.Grants = grants
 		return h.Client.Update(ctx, lease)
 	}
+	wanted, err := h.wanted(ctx, lease)
+	if err != nil {
+		return err
+	}
+	if wanted {
+		lease.Spec.Grants = nil
+		return h.Client.Update(ctx, lease)
+	}
+	_, err = h.drop(ctx, lease)
+	return err
+}
+
+// wanted reports whether the lease's Machine still wants it.
+func (h *Hooks) wanted(ctx context.Context, lease *evpnv1alpha1.NetworkLease) (bool, error) {
+	if h.Machines == nil || lease.Spec.Machine == "" {
+		return false, nil
+	}
+	return h.Machines.Wants(ctx, lease)
+}
+
+// drop deletes the lease at the version it was read at, then the
+// subject's claims the lease does not use (again: a Prepare on another
+// replica). The lease goes first: claims without a lease are dropped by
+// the next Release or collection; a lease without claims could be
+// doubled. It reports false when the lease changed meanwhile (a Prepare
+// added a grant): it stays.
+func (h *Hooks) drop(ctx context.Context, lease *evpnv1alpha1.NetworkLease) (bool, error) {
+	err := h.Client.Delete(ctx, lease, client.Preconditions{UID: &lease.UID, ResourceVersion: &lease.ResourceVersion})
+	if apierrors.IsConflict(err) {
+		return false, nil
+	}
+	if client.IgnoreNotFound(err) != nil {
+		return false, err
+	}
+	return true, h.dropUnleased(ctx, lease.Namespace, lease.Spec.MachineID, lease.Spec.Interface)
+}
+
+// Collect drops the Network's leases without grants that their Machine no
+// longer wants (gone, being deleted, another UID, or without the
+// interface on this Network), read uncached, with their claims. It
+// returns how many leases without grants it kept.
+func (h *Hooks) Collect(ctx context.Context, n *evpnv1alpha1.Network) (int, error) {
+	var leases evpnv1alpha1.NetworkLeaseList
+	if err := h.Reader.List(ctx, &leases, client.InNamespace(n.Namespace), client.MatchingLabels{evpnv1alpha1.LabelNetwork: n.Name}); err != nil {
+		return 0, err
+	}
+	kept := 0
+	for i := range leases.Items {
+		lease := &leases.Items[i]
+		if len(lease.Spec.Grants) > 0 {
+			continue
+		}
+		dropped, err := h.collect(ctx, lease)
+		if err != nil {
+			return kept, err
+		}
+		if !dropped {
+			kept++
+		}
+	}
+	return kept, nil
+}
+
+// collect drops one lease without grants unless its Machine wants it.
+func (h *Hooks) collect(ctx context.Context, lease *evpnv1alpha1.NetworkLease) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	wanted, err := h.wanted(ctx, lease)
+	if err != nil || wanted {
+		return false, err
+	}
+	dropped, err := h.drop(ctx, lease)
+	if dropped {
+		log.FromContext(ctx).Info("dropped a lease without grants: its Machine no longer wants it", "lease", lease.Name, "machine", lease.Spec.Machine, "ip", lease.Spec.IP, "mac", lease.Spec.MAC)
+	}
+	return dropped, err
 }

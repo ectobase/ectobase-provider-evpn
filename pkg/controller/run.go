@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/networkpoollet"
 
@@ -88,6 +89,9 @@ type Options struct {
 	RuntimeEndpoint string
 	// ResyncInterval of the networkpoollet and the backend. Default 10 s.
 	ResyncInterval time.Duration
+	// LeaseCollectInterval is how often a Network with leases without grants
+	// looks at their Machines again. Default DefaultCollectInterval.
+	LeaseCollectInterval time.Duration
 	// DisableLeaderElection turns leader election off (tests).
 	DisableLeaderElection bool
 	// MetricsBindAddress; "0" or empty disables metrics.
@@ -145,10 +149,11 @@ func (o *Options) complete() error {
 	return nil
 }
 
-// Scheme has client-go's and evpn.ectobase.dev's types.
+// Scheme has client-go's, compute.ectobase.dev's (Machines) and evpn.ectobase.dev's types.
 func Scheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
+	utilruntime.Must(computev1alpha1.AddToScheme(s))
 	utilruntime.Must(evpnv1alpha1.AddToScheme(s))
 	return s
 }
@@ -192,7 +197,11 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	l.direct = direct
-	if err := (&NetworkReconciler{Client: mgr.GetClient(), Reader: direct, VNIs: o.VNIs, FabricMTU: o.FabricMTU}).SetupWithManager(mgr); err != nil {
+	// One Hooks for the networkpoollet and the Network controller: its mutex
+	// serializes a collection with the Prepares and Releases of this replica.
+	l.hooks = &Hooks{Client: direct, Reader: direct, Fabric: o.Fabric, Machines: MachineReader{Reader: direct}}
+	if err := (&NetworkReconciler{Client: mgr.GetClient(), Reader: direct, VNIs: o.VNIs, FabricMTU: o.FabricMTU,
+		Hooks: l.hooks, CollectInterval: o.LeaseCollectInterval}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err := mgr.Add(l); err != nil {
@@ -231,6 +240,7 @@ func leaseLock(o Options) (resourcelock.Interface, error) {
 type leader struct {
 	o      Options
 	direct client.Client
+	hooks  *Hooks
 	// lock is the leader-election Lease; nil without leader election.
 	lock *renewLock
 	// started is set when Start begins; done is closed when it returned.
@@ -322,7 +332,7 @@ func (l *leader) Start(ctx context.Context) error {
 	defer stop()
 	err = networkpoollet.Run(ctx, networkpoollet.Options{
 		Class:                 o.Class,
-		Hooks:                 &Hooks{Client: l.direct, Reader: l.direct, Fabric: o.Fabric},
+		Hooks:                 l.hooks,
 		Config:                o.Config,
 		NetworkRuntime:        conn,
 		ResyncInterval:        o.ResyncInterval,

@@ -60,8 +60,10 @@ spec:
             properties:
               grants:
                 description: |-
-                  Grants are the UIDs of the NetworkAttachments holding the lease; the
-                  lease goes with the last.
+                  Grants are the UIDs of the NetworkAttachments holding the lease. A
+                  recovery or an offline migration releases the old epoch's grant
+                  before it prepares the new one's, so the lease outlives its last
+                  grant while its Machine wants it.
                 items:
                   type: string
                 type: array
@@ -85,6 +87,14 @@ spec:
                 x-kubernetes-validations:
                 - message: mac must be a unicast address
                   rule: self.matches('^.[02468ace]')
+              machine:
+                description: |-
+                  Machine is the Machine's name, in the lease's namespace. The lease
+                  stays, with or without grants, while that Machine (with the UID
+                  MachineID) wants it: it exists, is not being deleted, and has the
+                  interface on the Network. Empty on a lease that predates the field:
+                  such a lease goes with its last grant.
+                type: string
               machineID:
                 description: |-
                   MachineID and Interface are the network subject: the Machine UID and
@@ -109,6 +119,9 @@ spec:
               rule: self.network == oldSelf.network && self.machineID == oldSelf.machineID
                 && self.interface == oldSelf.interface && self.mac == oldSelf.mac
                 && self.ip == oldSelf.ip
+            - message: machine is set once
+              rule: '!has(oldSelf.machine) || (has(self.machine) && self.machine ==
+                oldSelf.machine)'
         required:
         - spec
         type: object
