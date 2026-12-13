@@ -4,7 +4,10 @@
 package routes
 
 import (
+	"net"
+	"net/netip"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -104,6 +107,100 @@ func TestParseRoundTrip(t *testing.T) {
 		p.Withdrawal = true
 		if _, ok := Parse(p, asn); ok {
 			t.Fatal("a withdrawal parsed as a route")
+		}
+	}
+}
+
+// TestParseRefusesMalformed: Parse takes only what Validate takes; a path
+// of the fabric's AS that would fail it is not a route.
+func TestParseRefusesMalformed(t *testing.T) {
+	if _, ok := Parse(nil, asn); ok {
+		t.Fatal("a nil path parsed")
+	}
+	setNLRIMAC := func(mac net.HardwareAddr) func(*apiutil.Path) {
+		return func(p *apiutil.Path) {
+			p.Nlri.(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).MacAddress = mac
+		}
+	}
+	setAttrs := func(f func(bgp.PathAttributeInterface) bgp.PathAttributeInterface) func(*apiutil.Path) {
+		return func(p *apiutil.Path) {
+			var out []bgp.PathAttributeInterface
+			for _, a := range p.Attrs {
+				if a = f(a); a != nil {
+					out = append(out, a)
+				}
+			}
+			p.Attrs = out
+		}
+	}
+	nextHop := func(nh string) func(*apiutil.Path) {
+		return setAttrs(func(a bgp.PathAttributeInterface) bgp.PathAttributeInterface {
+			mp, ok := a.(*bgp.PathAttributeMpReachNLRI)
+			if !ok {
+				return a
+			}
+			if nh == "" {
+				return nil
+			}
+			out, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_EVPN, mp.Value, netip.MustParseAddr(nh))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return out
+		})
+	}
+	rtVNI := func(vni uint32) func(*apiutil.Path) {
+		return setAttrs(func(a bgp.PathAttributeInterface) bgp.PathAttributeInterface {
+			ec, ok := a.(*bgp.PathAttributeExtendedCommunities)
+			if !ok {
+				return a
+			}
+			vals := slices.Clone(ec.Value)
+			vals[0] = bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, asn, vni, true)
+			return bgp.NewPathAttributeExtendedCommunities(vals)
+		})
+	}
+	localPref := func(lp uint32) func(*apiutil.Path) {
+		return setAttrs(func(a bgp.PathAttributeInterface) bgp.PathAttributeInterface {
+			if _, ok := a.(*bgp.PathAttributeLocalPref); ok {
+				return bgp.NewPathAttributeLocalPref(lp)
+			}
+			return a
+		})
+	}
+	for name, tc := range map[string]struct {
+		r   Route
+		bad func(*apiutil.Path)
+	}{
+		"ipv6 next hop":        {macip("192.0.2.1", 1, PrefActive), nextHop("fd00::1")},
+		"no next hop":          {macip("192.0.2.1", 1, PrefActive), nextHop("")},
+		"imet ipv6 next hop":   {Route{Kind: IMET, VNI: 7, Node: "192.0.2.1"}, nextHop("fd00::1")},
+		"empty mac":            {macip("192.0.2.1", 1, PrefActive), setNLRIMAC(nil)},
+		"multicast mac":        {macip("192.0.2.1", 1, PrefActive), setNLRIMAC(net.HardwareAddr{0x01, 0, 0x5e, 0, 0, 1})},
+		"vni 0":                {macip("192.0.2.1", 1, PrefActive), rtVNI(0)},
+		"vni above 65535":      {macip("192.0.2.1", 1, PrefActive), rtVNI(70000)},
+		"imet vni above 65535": {Route{Kind: IMET, VNI: 7, Node: "192.0.2.1"}, rtVNI(70000)},
+		"foreign local pref":   {macip("192.0.2.1", 1, PrefActive), localPref(200)},
+	} {
+		p, err := tc.r.Path(asn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc.bad(p)
+		if got, ok := Parse(p, asn); ok {
+			t.Errorf("%s: parsed as %+v", name, got)
+		}
+	}
+}
+
+// TestValidateTakesCanonicalMACs: a MAC/IP route's MAC is lower case with
+// colons, the form Parse returns, so Key matches across the wire.
+func TestValidateTakesCanonicalMACs(t *testing.T) {
+	for _, mac := range []string{"02:EC:00:00:00:01", "02-ec-00-00-00-01", "02ec.0000.0001"} {
+		r := macip("192.0.2.1", 1, PrefActive)
+		r.MAC = mac
+		if err := r.Validate(); err == nil {
+			t.Errorf("MAC %q accepted", mac)
 		}
 	}
 }
@@ -288,6 +385,36 @@ func TestFabric(t *testing.T) {
 	for _, r := range got {
 		if r.Kind == MACIP && r.Epoch != 4 {
 			t.Fatalf("Fabric kept epoch %d of a colliding key, want 4", r.Epoch)
+		}
+	}
+}
+
+// TestFabricCollisionIsOrderFree: of two routes with one key the better
+// wins, whichever comes first.
+func TestFabricCollisionIsOrderFree(t *testing.T) {
+	low, high := macip("192.0.2.1", 1, PrefActive), macip("192.0.2.1", 4, PrefActive)
+	target := macip("192.0.2.1", 9, PrefTarget)
+	for _, in := range [][]Route{{high, low}, {low, high}, {target, high}, {high, target}} {
+		var got []Route
+		for _, r := range Fabric(in) {
+			if r.Kind == MACIP {
+				got = append(got, r)
+			}
+		}
+		if len(got) != 1 || got[0] != high {
+			t.Fatalf("Fabric(%+v) MAC/IP routes = %+v, want %+v alone", in, got, high)
+		}
+	}
+}
+
+// TestForSubjectSkipsUnencodableEpochs: an epoch outside the MAC Mobility
+// sequence number (0..2^32-1) is never originated.
+func TestForSubjectSkipsUnencodableEpochs(t *testing.T) {
+	for _, epoch := range []int64{-1, 1 << 32} {
+		atts := map[string]Attachment{"a": {ID: "a", Epoch: epoch, Node: "192.0.2.1", MAC: "02:ec:00:00:00:01", IP: "10.10.0.2", VNI: 10001}}
+		st := subject.SubjectState{ActiveID: "a", Active: epoch, FencedUpTo: -2}
+		if got := ForSubject(st, atts); len(got) != 0 {
+			t.Errorf("epoch %d: %+v, want no route", epoch, got)
 		}
 	}
 }

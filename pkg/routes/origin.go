@@ -4,6 +4,8 @@
 package routes
 
 import (
+	"math"
+
 	"github.com/ectobase/ectobase/eri/subject"
 )
 
@@ -22,12 +24,15 @@ type Attachment struct {
 // ForSubject returns the MAC/IP routes of one subject: its active holder's
 // at PrefActive and its migration target's at PrefTarget, each only above
 // the fence watermark and while its attachment is neither released nor
-// suppressed. Superseded and fenced holders have none.
+// suppressed. Superseded and fenced holders have none, nor has an epoch
+// the MAC Mobility sequence number cannot carry (outside 0..2^32-1;
+// Commit refuses one).
 func ForSubject(st subject.SubjectState, atts map[string]Attachment) []Route {
 	var out []Route
 	add := func(id string, epoch int64, pref uint32) {
 		a, ok := atts[id]
-		if id == "" || !ok || a.Released || a.Suppressed || epoch <= st.FencedUpTo || a.Epoch != epoch {
+		if id == "" || !ok || a.Released || a.Suppressed || epoch <= st.FencedUpTo || a.Epoch != epoch ||
+			epoch < 0 || epoch > math.MaxUint32 {
 			return
 		}
 		out = append(out, Route{Kind: MACIP, VNI: a.VNI, Node: a.Node, MAC: a.MAC, IP: a.IP, LocalPref: pref, Epoch: uint32(a.Epoch)})

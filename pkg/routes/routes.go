@@ -82,8 +82,13 @@ func (r Route) Validate() error {
 	case IMET:
 		return nil
 	case MACIP:
-		if _, err := evpncontext.ParseMAC(r.MAC); err != nil {
+		if mac, err := evpncontext.ParseMAC(r.MAC); err != nil {
 			return fmt.Errorf("route %s: %w", r.Key(), err)
+		} else if mac != r.MAC {
+			return fmt.Errorf("route %s: mac %q is not canonical (%s)", r.Key(), r.MAC, mac)
+		}
+		if r.LocalPref != PrefActive && r.LocalPref != PrefTarget {
+			return fmt.Errorf("route %s: local preference %d is neither %d nor %d", r.Key(), r.LocalPref, PrefActive, PrefTarget)
 		}
 		if r.IP != "" {
 			if a, err := netip.ParseAddr(r.IP); err != nil || !a.Is4() {
@@ -147,10 +152,11 @@ func (r Route) Path(asn uint32) (*apiutil.Path, error) {
 
 // Parse returns the route a received path carries, and false for a path
 // that is not the fabric's: no route target of asn, not type 2 or 3, or a
-// withdrawal. GoBGP v4 hands paths over decoded (apiutil.Path), so a parse
-// never fails.
+// withdrawal, nor a route Validate refuses (an IPv6 or no next hop, a
+// multicast MAC, a VNI out of range, a foreign LOCAL_PREF). GoBGP v4 hands
+// paths over decoded (apiutil.Path).
 func Parse(p *apiutil.Path, asn uint32) (Route, bool) {
-	if p.Withdrawal {
+	if p == nil || p.Withdrawal {
 		return Route{}, false
 	}
 	evpn, ok := p.Nlri.(*bgp.EVPNNLRI)
@@ -199,7 +205,7 @@ func Parse(p *apiutil.Path, asn uint32) (Route, bool) {
 	default:
 		return Route{}, false
 	}
-	return r, true
+	return r, r.Validate() == nil
 }
 
 // Better reports whether a is preferred over b for the same MAC: the higher
