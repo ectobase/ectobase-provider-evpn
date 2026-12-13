@@ -3,10 +3,12 @@
 
 // Package dataplane is the agent's kernel dataplane: per VNI a bridge
 // br-<vni> and a VXLAN device vx-<vni> (nolearning, the local VTEP,
-// dstport 4789; bridge-port learning off, neigh_suppress on), per
-// attachment a tap enslaved to the bridge, and the forwarding state the
-// fabric's routes call for: the FDB of the VXLAN device and the bridge's
-// neighbour entries.
+// dstport 4789; bridge-port learning and unknown-unicast flooding off,
+// neigh_suppress on), per attachment a tap enslaved to the bridge that
+// passes only its guest's own frames, and the forwarding state the
+// fabric's routes call for: the FDB of the VXLAN device, the bridge's
+// static entries and its neighbour entries. None of the devices takes part
+// in the host's IP stack.
 package dataplane
 
 import (
@@ -19,12 +21,18 @@ import (
 
 // FDB is one VNI's forwarding state.
 type FDB struct {
-	// Flood are the remote VTEPs that get broadcast, unknown unicast and
-	// multicast frames: an all-zero FDB entry appended for each.
+	// Flood are the remote VTEPs that get broadcast and multicast frames:
+	// an all-zero FDB entry appended for each. Unknown unicast is not
+	// flooded into the fabric.
 	Flood []string
 	// Unicast is where each remote MAC lives: an FDB entry of the VXLAN
-	// device with dst, and a static entry of the bridge on the VXLAN port.
+	// device with dst.
 	Unicast map[string]string
+	// Ports is the bridge port of each MAC's static, sticky bridge entry:
+	// the VXLAN device for Unicast's MACs, its tap for a local attachment
+	// that holds its MAC here. Bridge learning is off on every port, so
+	// these are all the bridge knows, and no guest frame moves them.
+	Ports map[string]string
 	// Neigh are the bridge's neighbour entries (IP to MAC), from which it
 	// answers ARP for remote addresses (neigh_suppress).
 	Neigh map[string]string
@@ -32,33 +40,54 @@ type FDB struct {
 
 // Equal reports whether f and g are the same state.
 func (f FDB) Equal(g FDB) bool {
-	return slices.Equal(f.Flood, g.Flood) && maps.Equal(f.Unicast, g.Unicast) && maps.Equal(f.Neigh, g.Neigh)
+	return slices.Equal(f.Flood, g.Flood) && maps.Equal(f.Unicast, g.Unicast) && maps.Equal(f.Ports, g.Ports) && maps.Equal(f.Neigh, g.Neigh)
 }
 
 // Local is an attachment plumbed on this host.
 type Local struct {
 	MAC string
-	// Active: not a migration target waiting for its promotion. An active
-	// local MAC is forwarded on the bridge, never into the fabric.
+	// Tap is its tap: the bridge port of its MAC while it holds the MAC
+	// here.
+	Tap string
+	// Active: not a migration target waiting for its promotion.
 	Active bool
+	// Epoch is its grant's.
+	Epoch uint32
+}
+
+// route is l as a route of this host would be: what a remote route of its
+// MAC is compared with.
+func (l Local) route(self netip.Addr, vni uint32) routes.Route {
+	pref := uint32(routes.PrefTarget)
+	if l.Active {
+		pref = routes.PrefActive
+	}
+	return routes.Route{Kind: routes.MACIP, VNI: vni, Node: self.String(), MAC: l.MAC, LocalPref: pref, Epoch: l.Epoch}
 }
 
 // Desired returns, for each local VNI, the forwarding state the routes
 // call for on the host whose VTEP is self:
 //   - Flood: the nodes of the VNI's IMET routes, other than self;
 //   - Unicast: for each MAC, the node of its best route (routes.Better)
-//     among those of other nodes, unless an active local attachment has
-//     the MAC;
-//   - Neigh: the IP to MAC entry of each such route that has an IP.
+//     among those of other nodes, unless a local attachment of the MAC is
+//     at least as good (Local.route: an active one at PrefActive, a target
+//     at PrefTarget, at its epoch). So a migration target's host sends to
+//     the source until the target is promoted, and the source's host sends
+//     to the target once the target's route is promoted, although the
+//     source's attachment stays until its Detach;
+//   - Ports: the VXLAN device for each of those MACs, the tap of the best
+//     local attachment for every other local MAC;
+//   - Neigh: the IP to MAC entry of each such route that has an IP; two
+//     MACs of one IP: the better route's.
 func Desired(self netip.Addr, locals map[uint32][]Local, rs []routes.Route) map[uint32]FDB {
 	out := make(map[uint32]FDB, len(locals))
-	activeLocal := map[uint32]map[string]bool{}
+	local := map[uint32]map[string]Local{}
 	for vni, ls := range locals {
-		out[vni] = FDB{Unicast: map[string]string{}, Neigh: map[string]string{}}
-		activeLocal[vni] = map[string]bool{}
+		out[vni] = FDB{Unicast: map[string]string{}, Ports: map[string]string{}, Neigh: map[string]string{}}
+		local[vni] = map[string]Local{}
 		for _, l := range ls {
-			if l.Active {
-				activeLocal[vni][l.MAC] = true
+			if old, ok := local[vni][l.MAC]; !ok || routes.Better(l.route(self, vni), old.route(self, vni)) {
+				local[vni][l.MAC] = l
 			}
 		}
 	}
@@ -75,9 +104,6 @@ func Desired(self netip.Addr, locals map[uint32][]Local, rs []routes.Route) map[
 				out[r.VNI] = f
 			}
 		case routes.MACIP:
-			if activeLocal[r.VNI][r.MAC] {
-				continue
-			}
 			if best[r.VNI] == nil {
 				best[r.VNI] = map[string]routes.Route{}
 			}
@@ -88,10 +114,23 @@ func Desired(self netip.Addr, locals map[uint32][]Local, rs []routes.Route) map[
 	}
 	for vni, f := range out {
 		slices.Sort(f.Flood)
-		for mac, r := range best[vni] {
-			f.Unicast[mac] = r.Node
-			if r.IP != "" {
-				f.Neigh[r.IP] = mac
+		byIP := map[string]routes.Route{}
+		for m, r := range best[vni] {
+			if l, ok := local[vni][m]; ok && !routes.Better(r, l.route(self, vni)) {
+				continue
+			}
+			f.Unicast[m] = r.Node
+			f.Ports[m] = VXLANName(vni)
+			if old, ok := byIP[r.IP]; r.IP != "" && (!ok || routes.Better(r, old)) {
+				byIP[r.IP] = r
+			}
+		}
+		for ip, r := range byIP {
+			f.Neigh[ip] = r.MAC
+		}
+		for m, l := range local[vni] {
+			if _, remote := f.Unicast[m]; !remote && l.Tap != "" {
+				f.Ports[m] = l.Tap
 			}
 		}
 		out[vni] = f

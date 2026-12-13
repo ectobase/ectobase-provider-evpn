@@ -147,29 +147,51 @@ func (n *Node) Locals() map[uint32][]dataplane.Local {
 	defer n.mu.Unlock()
 	out := map[uint32][]dataplane.Local{}
 	for _, a := range n.state.Attachments {
-		out[a.Context.VNI] = append(out[a.Context.VNI], dataplane.Local{MAC: a.MAC, Active: a.Active})
+		out[a.Context.VNI] = append(out[a.Context.VNI], dataplane.Local{MAC: a.MAC, Tap: a.Tap, Active: a.Active, Epoch: uint32(a.Epoch)})
 	}
 	return out
 }
 
+// ServerMAC is the MAC of a VNI's DHCP server (dhcpd.Lease.ServerMAC):
+// locally administered, unicast, 0a:ec:00 and the VNI, the same on every
+// host, so a migrated guest's ARP entry of the server stays right.
+func ServerMAC(vni uint32) net.HardwareAddr {
+	return net.HardwareAddr{0x0a, 0xec, 0, byte(vni >> 16), byte(vni >> 8), byte(vni)}
+}
+
+// lease is a's DHCP lease.
+func lease(a Attachment) (dhcpd.Lease, error) {
+	hw, err := net.ParseMAC(a.MAC)
+	if err != nil {
+		return dhcpd.Lease{}, err
+	}
+	prefix, err := a.Context.Prefix()
+	if err != nil {
+		return dhcpd.Lease{}, err
+	}
+	return dhcpd.Lease{MAC: hw, Prefix: prefix, MTU: uint16(a.Context.MTU)}, nil
+}
+
 // plumb makes a's VNI devices, tap and DHCP server exist. Idempotent.
 func (n *Node) plumb(a Attachment) error {
+	l, err := lease(a)
+	if err != nil {
+		return err
+	}
 	dp := n.cfg.Dataplane
 	if err := dp.EnsureVNI(a.Context.VNI, n.cfg.VTEP, a.Context.MTU); err != nil {
 		return err
 	}
-	if err := dp.EnsureTap(a.Tap, a.Context.VNI, a.Context.MTU, a.Queues); err != nil {
+	if err := dp.EnsureTap(dataplane.Tap{
+		Name: a.Tap, VNI: a.Context.VNI, MTU: a.Context.MTU, Queues: a.Queues,
+		Guard: dataplane.Guard{MAC: l.MAC, IP: l.Prefix.Addr(), ServerMAC: ServerMAC(a.Context.VNI), ServerIP: l.ServerID()},
+	}); err != nil {
 		return err
 	}
 	if _, ok := n.dhcp[a.Tap]; ok {
 		return nil
 	}
-	hw, _ := net.ParseMAC(a.MAC)
-	prefix, err := a.Context.Prefix()
-	if err != nil {
-		return err
-	}
-	s, err := n.cfg.DHCP(a.Tap, dhcpd.Lease{MAC: hw, Prefix: prefix, MTU: uint16(a.Context.MTU)}, n.cfg.Log)
+	s, err := n.cfg.DHCP(a.Tap, l, n.cfg.Log)
 	if err != nil {
 		return fmt.Errorf("DHCP on %s: %w", a.Tap, err)
 	}

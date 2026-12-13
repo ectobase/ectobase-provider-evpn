@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -108,7 +109,7 @@ func TestAttachPlumbsATapWithItsLease(t *testing.T) {
 	if l := d.running[TapName("att-1")]; l.Prefix != netip.MustParsePrefix("10.1.0.5/24") || l.MAC.String() != gctx.MAC || l.MTU != 1450 {
 		t.Fatalf("lease %+v", l)
 	}
-	if got := n.Locals(); !reflect.DeepEqual(got, map[uint32][]dataplane.Local{7: {{MAC: gctx.MAC, Active: true}}}) {
+	if got := n.Locals(); !reflect.DeepEqual(got, map[uint32][]dataplane.Local{7: {{MAC: gctx.MAC, Tap: TapName("att-1"), Active: true, Epoch: 1}}}) {
 		t.Fatalf("Locals %+v", got)
 	}
 	again, err := n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
@@ -174,7 +175,10 @@ func TestRestartReadoptsAndSweeps(t *testing.T) {
 	resp, err := n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
 	must(t, err)
 	n.Close()
-	must(t, dp.EnsureTap("ectostray0000", 7, 1450, 1))
+	stray := dataplane.Tap{Name: "ectostray0000", VNI: 7, MTU: 1450, Queues: 1, Guard: dataplane.Guard{
+		MAC: net.HardwareAddr{2, 0xec, 0, 0, 0, 0x99}, IP: netip.MustParseAddr("10.1.0.99"), ServerMAC: ServerMAC(7), ServerIP: netip.MustParseAddr("10.1.0.1"),
+	}}
+	must(t, dp.EnsureTap(stray))
 	n2, d2 := newNode(t, dir, dp)
 	if taps, _ := dp.Taps(); !reflect.DeepEqual(taps, []string{TapName("att-1")}) || !reflect.DeepEqual(d2.taps(), taps) {
 		t.Fatalf("after the restart taps %v, DHCP on %v", taps, d2.taps())

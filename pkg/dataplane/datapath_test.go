@@ -4,13 +4,16 @@
 package dataplane
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -28,6 +31,17 @@ func netnsProc(t *testing.T) int {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	// The process enters its namespace after it started: wait for it, or
+	// its namespace would be the test's own.
+	ours, _ := os.Readlink("/proc/self/ns/net")
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if theirs, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", cmd.Process.Pid)); err == nil && theirs != ours {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the namespace process did not enter its namespace")
+		}
+	}
 	return cmd.Process.Pid
 }
 
@@ -70,8 +84,9 @@ func must(t *testing.T, err error) {
 // each with a guest (a namespace behind a veth on the bridge), programmed by
 // this package from the routes the agent would hold: the guests ping each
 // other; with the flood entries gone they still do (the bridges answer ARP
-// from their neighbour entries); with the remote MAC's entries gone they do
-// not.
+// from their neighbour entries); with the remote MAC's route withdrawn they
+// do not, although the flood entries are back: unknown unicast is not
+// flooded into the fabric.
 func TestTwoVTEPs(t *testing.T) {
 	userns.Require(t)
 	type host struct {
@@ -116,7 +131,7 @@ func TestTwoVTEPs(t *testing.T) {
 	}
 	program := func(h *host, rs []routes.Route) {
 		in(t, h.pid, func() {
-			want := Desired(h.vtep, map[uint32][]Local{100: {{MAC: h.mac, Active: true}}}, rs)[100]
+			want := Desired(h.vtep, map[uint32][]Local{100: {{MAC: h.mac, Tap: "g", Active: true, Epoch: 1}}}, rs)[100]
 			have, err := Netlink{}.ReadFDB(100)
 			must(t, err)
 			must(t, Netlink{}.WriteFDB(100, have, want))
@@ -149,9 +164,16 @@ func TestTwoVTEPs(t *testing.T) {
 	if err := ping(); err != nil {
 		t.Fatalf("ping without flood entries (ARP answered by the bridges): %v", err)
 	}
-	program(hosts[0], nil) // hostB's MAC withdrawn, as after a Fence
+	// hostB's MAC withdrawn, as after a Fence; the flood entries stay.
+	var fenced []routes.Route
+	for _, r := range rs {
+		if r.Kind == routes.IMET || r.Node != hosts[1].vtep.String() {
+			fenced = append(fenced, r)
+		}
+	}
+	program(hosts[0], fenced)
 	if err := ping(); err == nil {
-		t.Fatal("the guests still reach each other with the routes withdrawn")
+		t.Fatal("the guests still reach each other with hostB's MAC withdrawn")
 	}
 }
 

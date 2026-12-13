@@ -20,7 +20,8 @@ import (
 const VXLANPort = 4789
 
 // Netlink is the Dataplane of the running kernel. It needs CAP_NET_ADMIN
-// in the network namespace's user namespace: root, or `unshare -rn`.
+// in the network namespace's user namespace (root, or `unshare -rn`), and
+// writes the devices' sysctls under /proc/sys/net.
 type Netlink struct{}
 
 var _ Dataplane = Netlink{}
@@ -30,47 +31,95 @@ func notFound(err error) bool {
 	return errors.As(err, &nf)
 }
 
-func (Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
-	br, err := netlink.LinkByName(BridgeName(vni))
-	if notFound(err) {
-		err = netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: BridgeName(vni), MTU: int(mtu)}})
-		if err == nil {
-			br, err = netlink.LinkByName(BridgeName(vni))
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("bridge %s: %w", BridgeName(vni), err)
-	}
-	vx, err := netlink.LinkByName(VXLANName(vni))
-	if notFound(err) {
-		err = netlink.LinkAdd(&netlink.Vxlan{
-			LinkAttrs: netlink.LinkAttrs{Name: VXLANName(vni), MTU: int(mtu)},
-			VxlanId:   int(vni), SrcAddr: net.IP(local.AsSlice()), Port: VXLANPort, Learning: false,
-		})
-		if err == nil {
-			vx, err = netlink.LinkByName(VXLANName(vni))
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("vxlan %s: %w", VXLANName(vni), err)
-	}
-	for _, step := range []struct {
-		what string
-		do   func() error
-	}{
-		{"mtu of " + BridgeName(vni), func() error { return setMTU(br, mtu) }},
-		{"mtu of " + VXLANName(vni), func() error { return setMTU(vx, mtu) }},
-		{"master of " + VXLANName(vni), func() error { return netlink.LinkSetMaster(vx, br) }},
-		{"learning off on " + VXLANName(vni), func() error { return netlink.LinkSetLearning(vx, false) }},
-		{"neigh_suppress on " + VXLANName(vni), func() error { return netlink.LinkSetBrNeighSuppress(vx, true) }},
-		{"up " + BridgeName(vni), func() error { return netlink.LinkSetUp(br) }},
-		{"up " + VXLANName(vni), func() error { return netlink.LinkSetUp(vx) }},
-	} {
-		if err := step.do(); err != nil {
-			return fmt.Errorf("%s: %w", step.what, err)
+func marked(l netlink.Link) bool { return l.Attrs().Alias == Mark }
+
+// change is one named change of a device.
+type change struct {
+	what string
+	do   func() error
+}
+
+func apply(steps []change) error {
+	for _, s := range steps {
+		if err := s.do(); err != nil {
+			return fmt.Errorf("%s: %w", s.what, err)
 		}
 	}
 	return nil
+}
+
+// vxlanFits reports whether an adopted VXLAN device is the one EnsureVNI
+// makes.
+func vxlanFits(l netlink.Link, vni uint32, local netip.Addr) bool {
+	v, ok := l.(*netlink.Vxlan)
+	return ok && v.VxlanId == int(vni) && v.SrcAddr.Equal(local.AsSlice()) && v.Port == VXLANPort && !v.Learning
+}
+
+// ensureLink returns the link named name, made by add when it is missing.
+func ensureLink(name, kind string, add func() error) (netlink.Link, error) {
+	l, err := netlink.LinkByName(name)
+	if notFound(err) {
+		if err = add(); err == nil {
+			l, err = netlink.LinkByName(name)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if l.Type() != kind {
+		return nil, fmt.Errorf("%s is a %s, not a %s", name, l.Type(), kind)
+	}
+	return l, nil
+}
+
+func (Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
+	bn, vn := BridgeName(vni), VXLANName(vni)
+	br, err := ensureLink(bn, "bridge", func() error {
+		off := false
+		return netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: bn, MTU: int(mtu)}, MulticastSnooping: &off})
+	})
+	if err != nil {
+		return fmt.Errorf("bridge %s: %w", bn, err)
+	}
+	addVX := func() error {
+		return netlink.LinkAdd(&netlink.Vxlan{
+			LinkAttrs: netlink.LinkAttrs{Name: vn, MTU: int(mtu)},
+			VxlanId:   int(vni), SrcAddr: net.IP(local.AsSlice()), Port: VXLANPort, Learning: false,
+		})
+	}
+	vx, err := ensureLink(vn, "vxlan", addVX)
+	if err == nil && !vxlanFits(vx, vni, local) {
+		// Adopted with another id, source, port or learning: made again
+		// (its FDB goes with it; the next reconcile writes it).
+		if err = netlink.LinkDel(vx); err == nil {
+			vx, err = ensureLink(vn, "vxlan", addVX)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("vxlan %s: %w", vn, err)
+	}
+	return apply([]change{
+		{"marking " + bn, func() error { return setAlias(br) }},
+		{"marking " + vn, func() error { return setAlias(vx) }},
+		{"isolating " + bn, func() error { return isolate(br, true) }},
+		{"isolating " + vn, func() error { return isolate(vx, false) }},
+		{"dropping what " + bn + " delivers to the host", func() error { return dropIngress(br) }},
+		{"mtu of " + bn, func() error { return setMTU(br, mtu) }},
+		{"mtu of " + vn, func() error { return setMTU(vx, mtu) }},
+		{"master of " + vn, func() error { return netlink.LinkSetMaster(vx, br) }},
+		{"learning off on " + vn, func() error { return netlink.LinkSetLearning(vx, false) }},
+		{"unknown-unicast flooding off on " + vn, func() error { return netlink.LinkSetFlood(vx, false) }},
+		{"neigh_suppress on " + vn, func() error { return netlink.LinkSetBrNeighSuppress(vx, true) }},
+		{"up " + bn, func() error { return netlink.LinkSetUp(br) }},
+		{"up " + vn, func() error { return netlink.LinkSetUp(vx) }},
+	})
+}
+
+func setAlias(l netlink.Link) error {
+	if marked(l) {
+		return nil
+	}
+	return netlink.LinkSetAlias(l, Mark)
 }
 
 func setMTU(l netlink.Link, mtu uint32) error {
@@ -89,15 +138,19 @@ func (Netlink) DeleteVNI(vni uint32) error {
 	return nil
 }
 
+// deleteLink deletes the agent's link name: one it did not mark is left.
 func deleteLink(name string) error {
 	l, err := netlink.LinkByName(name)
 	if notFound(err) {
 		return nil
 	}
+	if err == nil && !marked(l) {
+		return nil
+	}
 	if err == nil {
 		err = netlink.LinkDel(l)
 	}
-	if err != nil {
+	if err != nil && !notFound(err) {
 		return fmt.Errorf("deleting %s: %w", name, err)
 	}
 	return nil
@@ -105,54 +158,88 @@ func deleteLink(name string) error {
 
 // EnsureTap creates the tap with the flags cloud-hypervisor opens it with
 // (IFF_TAP|IFF_NO_PI|IFF_VNET_HDR, and IFF_MULTI_QUEUE with more than one
-// queue pair): TUNSETIFF refuses a tap whose multi-queue flag differs.
-func (Netlink) EnsureTap(name string, vni uint32, mtu uint32, queues int) error {
-	if !strings.HasPrefix(name, TapPrefix) {
-		return fmt.Errorf("tap %s: not an agent's tap (%s…)", name, TapPrefix)
+// queue pair): TUNSETIFF refuses a tap whose multi-queue flag differs. An
+// adopted tap of the other multi-queue flag is made again, unless it is
+// in use (a VM has queues of it open): then it stays as it is.
+func (Netlink) EnsureTap(t Tap) error {
+	if !strings.HasPrefix(t.Name, TapPrefix) {
+		return fmt.Errorf("tap %s: not an agent's tap (%s…)", t.Name, TapPrefix)
 	}
-	queues = max(queues, 1)
-	l, err := netlink.LinkByName(name)
-	if notFound(err) {
+	if err := t.Guard.validate(); err != nil {
+		return fmt.Errorf("tap %s: %w", t.Name, err)
+	}
+	queues := max(t.Queues, 1)
+	add := func() error {
 		flags := netlink.TUNTAP_NO_PI | netlink.TUNTAP_VNET_HDR
 		if queues > 1 {
 			flags |= netlink.TUNTAP_MULTI_QUEUE
 		}
-		tap := &netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: int(mtu)}, Mode: netlink.TUNTAP_MODE_TAP, Flags: flags, Queues: queues}
-		err = netlink.LinkAdd(tap)
+		tap := &netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: t.Name, MTU: int(t.MTU)}, Mode: netlink.TUNTAP_MODE_TAP, Flags: flags, Queues: queues}
+		err := netlink.LinkAdd(tap)
 		for _, f := range tap.Fds {
 			_ = f.Close()
 		}
-		if err == nil {
-			l, err = netlink.LinkByName(name)
+		return err
+	}
+	l, err := ensureLink(t.Name, "tuntap", add)
+	if err == nil {
+		tap, _ := l.(*netlink.Tuntap)
+		if mq := tap.Flags&netlink.TUNTAP_MULTI_QUEUE != 0; mq != (queues > 1) && !inUse(tap) {
+			// Adopted with the other multi-queue flag (another
+			// --tap-queues before a restart): cloud-hypervisor could not
+			// open it. Made again, once.
+			if err = netlink.LinkDel(l); err == nil {
+				l, err = ensureLink(t.Name, "tuntap", add)
+			}
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("tap %s: %w", name, err)
+		return fmt.Errorf("tap %s: %w", t.Name, err)
 	}
-	if _, ok := l.(*netlink.Tuntap); !ok {
-		return fmt.Errorf("%s is a %s, not a tap", name, l.Type())
-	}
-	if err := probeTap(name, queues); errors.Is(err, unix.EINVAL) {
-		// Adopted with the other multi-queue flag (another --tap-queues
-		// before a restart): cloud-hypervisor could not open it.
-		if err := netlink.LinkDel(l); err != nil {
-			return fmt.Errorf("tap %s: replacing it: %w", name, err)
-		}
-		return Netlink{}.EnsureTap(name, vni, mtu, queues)
-	}
-	br, err := netlink.LinkByName(BridgeName(vni))
+	br, err := netlink.LinkByName(BridgeName(t.VNI))
 	if err != nil {
-		return fmt.Errorf("tap %s: bridge %s: %w", name, BridgeName(vni), err)
+		return fmt.Errorf("tap %s: bridge %s: %w", t.Name, BridgeName(t.VNI), err)
 	}
-	if err := setMTU(l, mtu); err != nil {
-		return fmt.Errorf("tap %s: mtu: %w", name, err)
+	if err := apply([]change{
+		{"marking", func() error { return setAlias(l) }},
+		{"mtu", func() error { return setMTU(l, t.MTU) }},
+	}); err != nil {
+		return fmt.Errorf("tap %s: %w", t.Name, err)
 	}
-	if l.Attrs().MasterIndex != br.Attrs().Index {
-		if err := netlink.LinkSetMaster(l, br); err != nil {
-			return fmt.Errorf("tap %s: master %s: %w", name, br.Attrs().Name, err)
-		}
+	if err := ensurePort(l, br, t.Guard); err != nil {
+		return fmt.Errorf("tap %s: %w", t.Name, err)
 	}
-	return netlink.LinkSetUp(l)
+	return nil
+}
+
+// ensurePort makes l a guarded port of br, up: no IPv6 on it, the guard on
+// its ingress, bridge learning off, and its guest's MAC a static, sticky
+// entry on it unless the bridge has an entry for the MAC (the FDB's
+// reconcile owns those).
+func ensurePort(l, br netlink.Link, g Guard) error {
+	return apply([]change{
+		{"isolating", func() error { return isolate(l, false) }},
+		{"guard", func() error { return guardIngress(l, g) }},
+		{"master " + br.Attrs().Name, func() error {
+			if l.Attrs().MasterIndex == br.Attrs().Index {
+				return nil
+			}
+			return netlink.LinkSetMaster(l, br)
+		}},
+		{"learning off", func() error { return netlink.LinkSetLearning(l, false) }},
+		{"static entry of " + g.MAC.String(), func() error {
+			if err := netlink.NeighAdd(portEntry(l.Attrs().Index, g.MAC)); err != nil && !errors.Is(err, unix.EEXIST) {
+				return err
+			}
+			return nil
+		}},
+		{"up", func() error { return netlink.LinkSetUp(l) }},
+	})
+}
+
+// portEntry is a static, sticky bridge entry of mac on the port.
+func portEntry(port int, mac net.HardwareAddr) *netlink.Neigh {
+	return &netlink.Neigh{LinkIndex: port, Family: unix.AF_BRIDGE, Flags: netlink.NTF_MASTER | netlink.NTF_STICKY, State: netlink.NUD_NOARP, HardwareAddr: mac}
 }
 
 func (Netlink) DeleteTap(name string) error { return deleteLink(name) }
@@ -164,7 +251,8 @@ func (Netlink) VNIs() ([]uint32, error) {
 	}
 	var out []uint32
 	for _, l := range links {
-		if vni, ok := vniOf(l.Attrs().Name); ok && l.Type() == "vxlan" {
+		vni, ok := vniOf(l.Attrs().Name)
+		if v, isVX := l.(*netlink.Vxlan); ok && isVX && v.VxlanId == int(vni) && marked(l) {
 			out = append(out, vni)
 		}
 	}
@@ -179,7 +267,7 @@ func (Netlink) Taps() ([]string, error) {
 	}
 	var out []string
 	for _, l := range links {
-		if _, ok := l.(*netlink.Tuntap); ok && strings.HasPrefix(l.Attrs().Name, TapPrefix) {
+		if _, ok := l.(*netlink.Tuntap); ok && strings.HasPrefix(l.Attrs().Name, TapPrefix) && marked(l) {
 			out = append(out, l.Attrs().Name)
 		}
 	}
@@ -190,28 +278,43 @@ func (Netlink) Taps() ([]string, error) {
 var zeroMAC = net.HardwareAddr{0, 0, 0, 0, 0, 0}
 
 // ReadFDB reads the VXLAN device's FDB: its self entries with a dst
-// (all-zero: flood; any other MAC: unicast), and the bridge's neighbour
-// entries in state NOARP (the agent's; learned ones are left alone). The
-// bridge's static master entries on the VXLAN port follow the unicast
-// ones; WriteFDB keeps them so.
+// (all-zero: flood; any other MAC: unicast); the bridge's static, sticky
+// entries on any of its ports (Ports); and the bridge's permanent
+// neighbour entries (the agent's: the kernel's own are not permanent).
 func (Netlink) ReadFDB(vni uint32) (FDB, error) {
 	vx, br, err := devices(vni)
 	if err != nil {
 		return FDB{}, err
 	}
-	fdb := FDB{Unicast: map[string]string{}, Neigh: map[string]string{}}
-	entries, err := netlink.NeighList(vx.Attrs().Index, unix.AF_BRIDGE)
+	fdb := FDB{Unicast: map[string]string{}, Ports: map[string]string{}, Neigh: map[string]string{}}
+	links, err := netlink.LinkList()
 	if err != nil {
 		return FDB{}, err
 	}
-	for _, e := range entries {
-		if e.Flags&netlink.NTF_SELF == 0 || e.IP == nil {
+	for _, port := range links {
+		if port.Attrs().MasterIndex != br.Attrs().Index {
 			continue
 		}
-		if e.HardwareAddr.String() == zeroMAC.String() {
-			fdb.Flood = append(fdb.Flood, e.IP.String())
-		} else {
-			fdb.Unicast[e.HardwareAddr.String()] = e.IP.String()
+		entries, err := netlink.NeighList(port.Attrs().Index, unix.AF_BRIDGE)
+		if err != nil {
+			return FDB{}, err
+		}
+		for _, e := range entries {
+			switch {
+			case e.Flags&netlink.NTF_SELF != 0:
+				if port.Attrs().Index != vx.Attrs().Index || e.IP == nil {
+					continue
+				}
+				if e.HardwareAddr.String() == zeroMAC.String() {
+					if !slices.Contains(fdb.Flood, e.IP.String()) {
+						fdb.Flood = append(fdb.Flood, e.IP.String())
+					}
+				} else {
+					fdb.Unicast[e.HardwareAddr.String()] = e.IP.String()
+				}
+			case e.MasterIndex == br.Attrs().Index && e.State == netlink.NUD_NOARP && e.Flags&netlink.NTF_STICKY != 0:
+				fdb.Ports[e.HardwareAddr.String()] = port.Attrs().Name
+			}
 		}
 	}
 	slices.Sort(fdb.Flood)
@@ -220,7 +323,7 @@ func (Netlink) ReadFDB(vni uint32) (FDB, error) {
 		return FDB{}, err
 	}
 	for _, n := range neighs {
-		if n.State&netlink.NUD_NOARP != 0 && n.HardwareAddr != nil {
+		if n.State&netlink.NUD_PERMANENT != 0 && n.HardwareAddr != nil {
 			fdb.Neigh[n.IP.String()] = n.HardwareAddr.String()
 		}
 	}
@@ -239,8 +342,9 @@ func devices(vni uint32) (vx, br netlink.Link, err error) {
 
 // WriteFDB adds what want has and have lacks, and deletes what have has and
 // want lacks: flood entries are appended, unicast entries replaced (a self
-// entry with dst, and a static master entry on the VXLAN port), neighbour
-// entries replaced in state NOARP.
+// entry with dst), the bridge's entries replaced static and sticky on their
+// port (which moves a MAC between ports), neighbour entries replaced
+// permanent (the kernel collects NOARP ones).
 func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 	vx, br, err := devices(vni)
 	if err != nil {
@@ -251,8 +355,15 @@ func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 		return &netlink.Neigh{LinkIndex: idx, Family: unix.AF_BRIDGE, Flags: netlink.NTF_SELF,
 			State: netlink.NUD_PERMANENT | netlink.NUD_NOARP, IP: net.ParseIP(dst), HardwareAddr: mac}
 	}
-	master := func(mac net.HardwareAddr) *netlink.Neigh {
-		return &netlink.Neigh{LinkIndex: idx, Family: unix.AF_BRIDGE, Flags: netlink.NTF_MASTER, State: netlink.NUD_NOARP, HardwareAddr: mac}
+	portIndex := func(name string) (int, error) {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			return 0, err
+		}
+		if l.Attrs().MasterIndex != br.Attrs().Index {
+			return 0, fmt.Errorf("%s is not a port of %s", name, br.Attrs().Name)
+		}
+		return l.Attrs().Index, nil
 	}
 	var errs []error
 	for _, dst := range want.Flood {
@@ -266,25 +377,43 @@ func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 		}
 	}
 	for _, m := range slices.Sorted(maps.Keys(want.Unicast)) {
-		if have.Unicast[m] == want.Unicast[m] {
-			continue
+		if have.Unicast[m] != want.Unicast[m] {
+			mac, _ := net.ParseMAC(m)
+			errs = append(errs, netlink.NeighSet(self(mac, want.Unicast[m])))
 		}
-		mac, _ := net.ParseMAC(m)
-		errs = append(errs, netlink.NeighSet(self(mac, want.Unicast[m])), netlink.NeighSet(master(mac)))
 	}
 	for m, dst := range have.Unicast {
-		if _, ok := want.Unicast[m]; ok {
+		if _, ok := want.Unicast[m]; !ok {
+			mac, _ := net.ParseMAC(m)
+			errs = append(errs, ignoreMissing(netlink.NeighDel(self(mac, dst))))
+		}
+	}
+	for _, m := range slices.Sorted(maps.Keys(want.Ports)) {
+		if have.Ports[m] == want.Ports[m] {
 			continue
 		}
 		mac, _ := net.ParseMAC(m)
-		errs = append(errs, ignoreMissing(netlink.NeighDel(self(mac, dst))), ignoreMissing(netlink.NeighDel(master(mac))))
+		port, err := portIndex(want.Ports[m])
+		if err == nil {
+			err = netlink.NeighSet(portEntry(port, mac))
+		}
+		errs = append(errs, err)
+	}
+	for m, name := range have.Ports {
+		if _, ok := want.Ports[m]; ok {
+			continue
+		}
+		mac, _ := net.ParseMAC(m)
+		if port, err := portIndex(name); err == nil {
+			errs = append(errs, ignoreMissing(netlink.NeighDel(&netlink.Neigh{LinkIndex: port, Family: unix.AF_BRIDGE, Flags: netlink.NTF_MASTER, HardwareAddr: mac})))
+		}
 	}
 	for ip, m := range want.Neigh {
 		if have.Neigh[ip] == m {
 			continue
 		}
 		mac, _ := net.ParseMAC(m)
-		errs = append(errs, netlink.NeighSet(&netlink.Neigh{LinkIndex: br.Attrs().Index, Family: unix.AF_INET, State: netlink.NUD_NOARP, IP: net.ParseIP(ip), HardwareAddr: mac}))
+		errs = append(errs, netlink.NeighSet(&netlink.Neigh{LinkIndex: br.Attrs().Index, Family: unix.AF_INET, State: netlink.NUD_PERMANENT, IP: net.ParseIP(ip), HardwareAddr: mac}))
 	}
 	for ip := range have.Neigh {
 		if _, ok := want.Neigh[ip]; !ok {
@@ -301,23 +430,25 @@ func ignoreMissing(err error) error {
 	return err
 }
 
-// probeTap opens one queue of the tap with the flags cloud-hypervisor
-// uses for queues, and closes it: EINVAL means the tap's multi-queue flag
-// differs; EBUSY, a single-queue tap a VM holds, says nothing.
-func probeTap(name string, queues int) error {
-	flags := uint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
-	if queues > 1 {
-		flags |= unix.IFF_MULTI_QUEUE
+// inUse reports whether someone (a VM) has queues of the tap open. The
+// kernel reports the queues of a multi-queue tap; a single-queue tap is
+// opened once, and refuses a second open (EBUSY) while it is open, so it
+// is probed: the probe of a tap no one has open attaches and detaches at
+// once, and a multi-queue tap is never probed (a probe would attach a
+// queue to a running VM's tap).
+func inUse(tap *netlink.Tuntap) bool {
+	if tap.Flags&netlink.TUNTAP_MULTI_QUEUE != 0 {
+		return tap.Queues+tap.DisabledQueues > 0
 	}
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return true // cannot tell: leave it
 	}
 	defer func() { _ = unix.Close(fd) }()
-	ifr, err := unix.NewIfreq(name)
+	ifr, err := unix.NewIfreq(tap.Name)
 	if err != nil {
-		return err
+		return true
 	}
-	ifr.SetUint16(flags)
-	return unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr)
+	ifr.SetUint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
+	return errors.Is(unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr), unix.EBUSY)
 }

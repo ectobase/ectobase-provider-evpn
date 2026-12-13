@@ -13,22 +13,37 @@ import (
 // Dataplane plumbs the kernel. Every method is idempotent.
 type Dataplane interface {
 	// EnsureVNI creates, or adopts, br-<vni> and vx-<vni> with local as the
-	// VXLAN source and mtu, enslaved and up.
+	// VXLAN source and mtu, enslaved and up, out of the host's IP stack.
+	// An adopted vx-<vni> of another VXLAN id, source, port or learning is
+	// made again.
 	EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error
-	// DeleteVNI deletes both; gone is done.
+	// DeleteVNI deletes both; gone (or not the agent's) is done.
 	DeleteVNI(vni uint32) error
-	// EnsureTap creates, or adopts, the persistent tap name with queues
-	// queue pairs (multi-queue when more than one) and mtu, enslaved to
-	// br-<vni> and up.
-	EnsureTap(name string, vni uint32, mtu uint32, queues int) error
-	// DeleteTap deletes it; gone is done.
+	// EnsureTap creates, or adopts, the persistent tap, enslaved to
+	// br-<vni>, guarded (Guard) and up.
+	EnsureTap(t Tap) error
+	// DeleteTap deletes it; gone (or not the agent's) is done.
 	DeleteTap(name string) error
-	// VNIs lists the VNIs whose devices exist; Taps the agent's taps.
+	// VNIs lists the VNIs whose devices the agent made; Taps the agent's
+	// taps.
 	VNIs() ([]uint32, error)
 	Taps() ([]string, error)
 	// ReadFDB returns a VNI's forwarding state; WriteFDB makes have want.
 	ReadFDB(vni uint32) (FDB, error)
 	WriteFDB(vni uint32, have, want FDB) error
+}
+
+// Tap is an attachment's tap.
+type Tap struct {
+	Name string
+	VNI  uint32
+	MTU  uint32
+	// Queues is its queue pairs: multi-queue with more than one. A tap in
+	// use (a VM has its queues open) keeps the queues it has.
+	Queues int
+	// Guard is what its guest may send; its MAC gets a static entry on
+	// the tap unless the bridge has one for it already (FDB.Ports).
+	Guard Guard
 }
 
 // TapPrefix starts every tap the agent makes.
@@ -38,12 +53,16 @@ const TapPrefix = "ecto"
 func BridgeName(vni uint32) string { return fmt.Sprintf("br-%d", vni) }
 func VXLANName(vni uint32) string  { return fmt.Sprintf("vx-%d", vni) }
 
-// vniOf returns the VNI of a device named by VXLANName.
+// vniOf returns the VNI of a device named by VXLANName: canonical names
+// only (no sign, no leading zeros), VNIs 1 to 2^24-1.
 func vniOf(name string) (uint32, bool) {
 	s, ok := strings.CutPrefix(name, "vx-")
 	if !ok {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(s, 10, 32)
-	return uint32(v), err == nil
+	v, err := strconv.ParseUint(s, 10, 24)
+	if err != nil || v == 0 || strconv.FormatUint(v, 10) != s {
+		return 0, false
+	}
+	return uint32(v), true
 }
