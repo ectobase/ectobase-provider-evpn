@@ -1,0 +1,408 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package node is the evpn host agent's NetworkNode (node tier, through
+// eri/subject): Attach plumbs a tap on its VNI's bridge and serves the
+// attachment's lease by DHCP on it; Detach removes them, and the VNI's
+// devices with its last attachment; Promote is bookkeeping (the fabric
+// flips at the backend), except that a promoted attachment's MAC stops
+// getting fabric FDB entries here. Attach reports the host's VTEP address
+// as AttachResponse.node.
+package node
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"sync"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
+	networknodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networknode/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-evpn/internal/identity"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/dhcpd"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
+)
+
+// Config configures a Node.
+type Config struct {
+	// VTEP is the host's VXLAN source address and fabric identity.
+	// Required.
+	VTEP netip.Addr
+	// StateDir holds node.json. Required.
+	StateDir string
+	// TapQueues is the queue pairs of every tap (the Attach request names
+	// none). Default 1.
+	TapQueues int
+	// Dataplane plumbs the kernel. Required.
+	Dataplane dataplane.Dataplane
+	// DHCP serves a lease on a tap. Default dhcpd.Serve.
+	DHCP func(tap string, l dhcpd.Lease, log *slog.Logger) (io.Closer, error)
+	Log  *slog.Logger
+}
+
+// Node is the NetworkNode server.
+type Node struct {
+	networknodev1alpha1.UnimplementedNetworkNodeServer
+	identity identity.Server
+	cfg      Config
+
+	mu    sync.Mutex
+	state *State
+	dhcp  map[string]io.Closer
+	// changed is called, without mu, after the local attachments changed.
+	changed func()
+}
+
+// TapName is an attachment's tap: ecto and 11 hex digits of its id's
+// SHA-256 (15 bytes, the interface name limit).
+func TapName(attachmentID string) string {
+	sum := sha256.Sum256([]byte(attachmentID))
+	return dataplane.TapPrefix + hex.EncodeToString(sum[:])[:11]
+}
+
+// New restores the agent's state and re-adopts what it plumbed: each
+// attachment's VNI devices, tap and DHCP server; taps and VNI devices of
+// no attachment are removed.
+func New(cfg Config) (*Node, error) {
+	if !cfg.VTEP.Is4() || cfg.StateDir == "" || cfg.Dataplane == nil {
+		return nil, errors.New("node: an IPv4 VTEP, StateDir and Dataplane are required")
+	}
+	if cfg.TapQueues < 1 {
+		cfg.TapQueues = 1
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.DiscardHandler)
+	}
+	if cfg.DHCP == nil {
+		cfg.DHCP = func(tap string, l dhcpd.Lease, log *slog.Logger) (io.Closer, error) { return dhcpd.Serve(tap, l, log) }
+	}
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
+		return nil, err
+	}
+	st, err := loadState(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	n := &Node{
+		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
+		identity: identity.Server{Services: []string{networknodev1alpha1.NetworkNode_ServiceDesc.ServiceName}},
+	}
+	if _, err := st.tracker(); err != nil {
+		return nil, fmt.Errorf("node.json: %w", err)
+	}
+	if st.VTEP != "" && st.VTEP != cfg.VTEP.String() && len(st.Attachments) > 0 {
+		return nil, fmt.Errorf("node.json holds %d attachments plumbed with VTEP %s: VTEP %s would change their node, which stays for an attachment's life (ERI §7.6); detach them first", len(st.Attachments), st.VTEP, cfg.VTEP)
+	}
+	for _, id := range slices.Sorted(maps.Keys(st.Attachments)) {
+		if err := n.plumb(st.Attachments[id]); err != nil {
+			return nil, fmt.Errorf("re-adopting attachment %s: %w", id, err)
+		}
+	}
+	if err := n.sweep(); err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+// OnChange sets the function called after the local attachments changed.
+func (n *Node) OnChange(fn func()) { n.changed = fn }
+
+// Register installs the node and its Identity on s.
+func (n *Node) Register(s *grpc.Server) {
+	identityv1alpha1.RegisterIdentityServer(s, &n.identity)
+	networknodev1alpha1.RegisterNetworkNodeServer(s, n)
+}
+
+// Close stops the DHCP servers; the taps and devices stay.
+func (n *Node) Close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for id, c := range n.dhcp {
+		_ = c.Close()
+		delete(n.dhcp, id)
+	}
+}
+
+// Locals returns the local attachments by VNI, for the FDB.
+func (n *Node) Locals() map[uint32][]dataplane.Local {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := map[uint32][]dataplane.Local{}
+	for _, a := range n.state.Attachments {
+		out[a.Context.VNI] = append(out[a.Context.VNI], dataplane.Local{MAC: a.MAC, Active: a.Active})
+	}
+	return out
+}
+
+// plumb makes a's VNI devices, tap and DHCP server exist. Idempotent.
+func (n *Node) plumb(a Attachment) error {
+	dp := n.cfg.Dataplane
+	if err := dp.EnsureVNI(a.Context.VNI, n.cfg.VTEP, a.Context.MTU); err != nil {
+		return err
+	}
+	if err := dp.EnsureTap(a.Tap, a.Context.VNI, a.Context.MTU, a.Queues); err != nil {
+		return err
+	}
+	if _, ok := n.dhcp[a.Tap]; ok {
+		return nil
+	}
+	hw, _ := net.ParseMAC(a.MAC)
+	prefix, err := a.Context.Prefix()
+	if err != nil {
+		return err
+	}
+	s, err := n.cfg.DHCP(a.Tap, dhcpd.Lease{MAC: hw, Prefix: prefix, MTU: uint16(a.Context.MTU)}, n.cfg.Log)
+	if err != nil {
+		return fmt.Errorf("DHCP on %s: %w", a.Tap, err)
+	}
+	n.dhcp[a.Tap] = s
+	return nil
+}
+
+// sweep removes taps and VNI devices no attachment has.
+func (n *Node) sweep() error {
+	dp := n.cfg.Dataplane
+	taps, err := dp.Taps()
+	if err != nil {
+		return err
+	}
+	vnis, err := dp.VNIs()
+	if err != nil {
+		return err
+	}
+	usedTaps, usedVNIs := map[string]bool{}, map[uint32]bool{}
+	for _, a := range n.state.Attachments {
+		usedTaps[a.Tap], usedVNIs[a.Context.VNI] = true, true
+	}
+	var errs []error
+	for _, t := range taps {
+		if !usedTaps[t] {
+			n.cfg.Log.Info("removing a tap of no attachment", "tap", t)
+			errs = append(errs, dp.DeleteTap(t))
+		}
+	}
+	for _, v := range vnis {
+		if !usedVNIs[v] {
+			n.cfg.Log.Info("removing the devices of a VNI with no attachment", "vni", v)
+			errs = append(errs, dp.DeleteVNI(v))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func grantMode(m corev1alpha1.GrantMode) (subject.Mode, error) {
+	switch m {
+	case corev1alpha1.GrantMode_GRANT_MODE_ACTIVE:
+		return subject.Active, nil
+	case corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET:
+		return subject.MigrationTarget, nil
+	default:
+		return 0, status.Errorf(codes.InvalidArgument, "grant mode %v is not allowed", m)
+	}
+}
+
+func subjectKey(s *corev1alpha1.NetworkSubject) (string, error) {
+	if s.GetMachineId() == "" || s.GetInterface() == "" {
+		return "", status.Error(codes.InvalidArgument, "the subject needs a machine_id and an interface")
+	}
+	return s.GetMachineId() + "/" + s.GetInterface(), nil
+}
+
+// commit runs fn on a copy of the state and its tracker and saves the copy
+// when fn succeeded. Called with mu held.
+func (n *Node) commit(fn func(*State, *subject.Tracker) error) error {
+	next := n.state.clone()
+	t, err := next.tracker()
+	if err != nil {
+		return status.Errorf(codes.Internal, "node.json: %v", err)
+	}
+	if err := fn(next, t); err != nil {
+		return err
+	}
+	next.VTEP = n.cfg.VTEP.String()
+	next.Subjects = map[string]subject.SubjectState{}
+	for _, k := range t.SubjectIDs() {
+		if s, ok := t.Snapshot(k); ok {
+			next.Subjects[k] = s
+		}
+	}
+	if err := next.save(n.cfg.StateDir); err != nil {
+		return status.Errorf(codes.Unavailable, "saving node.json: %v", err)
+	}
+	n.state = next
+	return nil
+}
+
+func (n *Node) response(a Attachment) *networknodev1alpha1.AttachResponse {
+	return &networknodev1alpha1.AttachResponse{
+		Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: a.Tap, Queues: uint32(a.Queues)}}},
+		Mac:    a.MAC,
+		Mtu:    a.Context.MTU,
+		Node:   n.cfg.VTEP.String(),
+	}
+}
+
+// Attach plumbs a tap for the attachment: only DEVICE_KIND_TAP.
+func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest) (*networknodev1alpha1.AttachResponse, error) {
+	id := req.GetAttachmentId()
+	if id == "" {
+		return nil, status.Error(codes.InvalidArgument, "Attach needs an attachment_id")
+	}
+	key, err := subjectKey(req.GetSubject())
+	if err != nil {
+		return nil, err
+	}
+	mode, err := grantMode(req.GetMode())
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(req.GetAcceptedDeviceKinds(), corev1alpha1.DeviceKind_DEVICE_KIND_TAP) {
+		return nil, eristatus.Unsupported("the evpn agent plumbs tap devices only; accepted kinds are %v", req.GetAcceptedDeviceKinds())
+	}
+	gctx, err := evpncontext.Decode(req.GetContext())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	mac := gctx.MAC
+	if req.GetMac() != "" {
+		if mac, err = evpncontext.ParseMAC(req.GetMac()); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
+	want := Attachment{
+		MachineID: req.GetSubject().GetMachineId(), Interface: req.GetSubject().GetInterface(), Epoch: req.GetEpoch(),
+		Active: mode == subject.Active, Context: gctx, MAC: mac, RequestContext: req.GetContext(), RequestMAC: req.GetMac(),
+		Tap: TapName(id), Queues: n.cfg.TapQueues,
+	}
+	n.mu.Lock()
+	var a Attachment
+	err = n.commit(func(st *State, t *subject.Tracker) error {
+		if old, ok := st.Attachments[id]; ok && (old.MachineID != want.MachineID || old.Interface != want.Interface) {
+			return eristatus.Conflict("attachment %s already exists for another subject", id)
+		}
+		if err := t.Acquire(key, id, req.GetEpoch(), mode); err != nil {
+			return err
+		}
+		if old, ok := st.Attachments[id]; ok {
+			if old.Epoch != want.Epoch || string(old.RequestContext) != string(want.RequestContext) || old.RequestMAC != want.RequestMAC {
+				return eristatus.Conflict("attachment %s already exists with a different context or mac", id)
+			}
+			a = old
+			return nil
+		}
+		a = want
+		st.Attachments[id] = want
+		return nil
+	})
+	if err == nil {
+		if perr := n.plumb(a); perr != nil {
+			err = status.Errorf(codes.Unavailable, "plumbing attachment %s: %v", id, perr)
+		}
+	}
+	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	n.changed()
+	return n.response(a), nil
+}
+
+// Promote switches a migration target to active.
+func (n *Node) Promote(_ context.Context, req *networknodev1alpha1.PromoteRequest) (*networknodev1alpha1.PromoteResponse, error) {
+	key, err := subjectKey(req.GetSubject())
+	if err != nil {
+		return nil, err
+	}
+	id := req.GetAttachmentId()
+	n.mu.Lock()
+	err = n.commit(func(st *State, t *subject.Tracker) error {
+		mid, iface, epoch := "", "", int64(0)
+		if a, ok := st.Attachments[id]; ok {
+			mid, iface, epoch = a.MachineID, a.Interface, a.Epoch
+		} else if r, ok := st.Released[id]; ok {
+			mid, iface, epoch = r.MachineID, r.Interface, r.Epoch
+		} else {
+			return status.Errorf(codes.NotFound, "attachment %s is unknown", id)
+		}
+		if mid+"/"+iface != key || epoch != req.GetEpoch() {
+			return eristatus.Conflict("attachment %s is held for subject %s/%s at epoch %d", id, mid, iface, epoch)
+		}
+		if err := t.Promote(key, epoch); err != nil {
+			return err
+		}
+		if a, ok := st.Attachments[id]; ok {
+			a.Active = true
+			st.Attachments[id] = a
+		}
+		return nil
+	})
+	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	n.changed()
+	return &networknodev1alpha1.PromoteResponse{}, nil
+}
+
+// Detach removes the attachment's tap and DHCP server, and its VNI's
+// devices with the VNI's last attachment. Like every cleanup verb it never
+// fails, but for the state not being saved or the kernel refusing.
+func (n *Node) Detach(_ context.Context, req *networknodev1alpha1.DetachRequest) (*networknodev1alpha1.DetachResponse, error) {
+	id := req.GetAttachmentId()
+	n.mu.Lock()
+	var gone *Attachment
+	err := n.commit(func(st *State, t *subject.Tracker) error {
+		if a, ok := st.Attachments[id]; ok {
+			t.Release(a.MachineID+"/"+a.Interface, id)
+			delete(st.Attachments, id)
+			st.Released[id] = Released{MachineID: a.MachineID, Interface: a.Interface, Epoch: a.Epoch}
+			gone = &a
+		} else if key, err := subjectKey(req.GetSubject()); err == nil {
+			t.Release(key, id)
+		}
+		return nil
+	})
+	if err == nil && gone != nil {
+		if c, ok := n.dhcp[gone.Tap]; ok {
+			_ = c.Close()
+			delete(n.dhcp, gone.Tap)
+		}
+		err = n.cfg.Dataplane.DeleteTap(gone.Tap)
+		last := true
+		for _, a := range n.state.Attachments {
+			if a.Context.VNI == gone.Context.VNI {
+				last = false
+			}
+		}
+		if err == nil && last {
+			err = n.cfg.Dataplane.DeleteVNI(gone.Context.VNI)
+		}
+		if err != nil {
+			err = status.Errorf(codes.Unavailable, "unplumbing attachment %s: %v", id, err)
+		}
+	}
+	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	n.changed()
+	return &networknodev1alpha1.DetachResponse{}, nil
+}
