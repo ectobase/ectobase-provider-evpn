@@ -6,12 +6,12 @@
 package eritest
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
 	"google.golang.org/grpc"
 
+	"github.com/ectobase/ectobase-provider-evpn/internal/shorttmp"
 	"github.com/ectobase/ectobase/eri/conformance"
 	"github.com/ectobase/ectobase/eri/socket"
 )
@@ -29,11 +29,7 @@ func Serve(t testing.TB, register func(*grpc.Server)) grpc.ClientConnInterface {
 // ServeOn serves srv as Serve does; the caller may Stop it earlier.
 func ServeOn(t testing.TB, srv *grpc.Server) grpc.ClientConnInterface {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "eri-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shorttmp.Dir(t, "eri") // unix socket paths are short
 	endpoint := "unix://" + filepath.Join(dir, "eri.sock")
 	lis, err := socket.Listen(endpoint)
 	if err != nil {

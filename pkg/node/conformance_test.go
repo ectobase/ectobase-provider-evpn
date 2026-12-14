@@ -6,7 +6,6 @@ package node
 import (
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -19,6 +18,7 @@ import (
 	"github.com/ectobase/ectobase/eri/socket"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/ctlsock"
+	"github.com/ectobase/ectobase-provider-evpn/internal/shorttmp"
 	"github.com/ectobase/ectobase-provider-evpn/internal/userns"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
@@ -69,11 +69,7 @@ func (a *agent) Restart(t *testing.T) {
 // network namespace, restarts included.
 func TestNetworkNodeConformance(t *testing.T) {
 	userns.Require(t)
-	dir, err := os.MkdirTemp("/tmp", "nn-") // unix socket paths are short
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shorttmp.Dir(t, "nn") // unix socket paths are short
 	a := &agent{cfg: Config{VTEP: vtep, StateDir: t.TempDir(), Dataplane: dataplane.Netlink{}}, sock: filepath.Join(dir, "nn.sock")}
 	a.start(t)
 	t.Cleanup(func() { a.mu.Lock(); defer a.mu.Unlock(); a.stop() })

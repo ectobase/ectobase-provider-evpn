@@ -39,6 +39,7 @@ import (
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
 	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/shorttmp"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
@@ -240,9 +241,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	pw := filepath.Join(t.TempDir(), "pw")
 	must(t, os.WriteFile(pw, []byte(password+"\n"), 0o600))
 
-	dir, err := os.MkdirTemp("/tmp", "evpn-ctl-") // unix socket paths are short
-	must(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shorttmp.Dir(t, "ctl") // unix socket paths are short
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s"})

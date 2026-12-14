@@ -23,6 +23,7 @@ import (
 	"github.com/ectobase/ectobase/eri/socket"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/shorttmp"
 	"github.com/ectobase/ectobase-provider-evpn/internal/userns"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
@@ -111,11 +112,7 @@ func TestRunServesAndProgramsTheFabric(t *testing.T) {
 	bgptest.Speaker(t, speaker.Config{RouterID: backendAddr, LocalAddress: backendAddr, RRs: []string{rrAddr}, OriginateOnly: true,
 		Password: password, TTLSecurityHops: 1, HoldTime: 9, KeepaliveInterval: 3}, routes.Fabric([]routes.Route{remote})...)
 
-	dir, err := os.MkdirTemp("/tmp", "evpn-node-") // unix socket paths are short
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shorttmp.Dir(t, "node") // unix socket paths are short
 	endpoint := "unix://" + filepath.Join(dir, "run", "node.sock")
 	c, err := parseFlags([]string{"--vtep-address=" + vtep, "--rr=" + rrAddr, "--endpoint=" + endpoint, "--state-dir=" + t.TempDir(),
 		"--bgp-password-file=" + writePassword(t, password), "--ttl-security-hops=1"})
