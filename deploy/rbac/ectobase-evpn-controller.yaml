@@ -26,8 +26,9 @@
 # leader creates it again above every stored token) and the
 # leader-election Lease.
 #
-# Tenants must get none of networkleases, networkaddressclaims,
-# networkvniclaims, fabricsubjects and fabricepochs: they are the provider's.
+# Tenants must get none of networks/status, networkleases,
+# networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
+# (no write of them): they are the provider's.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

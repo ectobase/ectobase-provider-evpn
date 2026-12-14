@@ -31,6 +31,7 @@ Wants=network-online.target
 [Service]
 ExecStart=/usr/bin/ectobase-evpn-rr --router-id=192.0.2.1 --clients=192.0.2.0/24 --originator=192.0.2.21 --originator=192.0.2.22 --hold-time=9 --keepalive=3 --bgp-password-file=/etc/ectobase/evpn-bgp-password --originator-password-file=/etc/ectobase/evpn-originator-password --ttl-security-hops=1
 Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

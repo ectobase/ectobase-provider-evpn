@@ -61,7 +61,7 @@ func parseFlags(args []string) (*config, error) {
 	fs.Var(&rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
 	fs.UintVar(&asn, "asn", rr.DefaultASN, "The fabric's AS.")
 	fs.UintVar(&grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095).")
-	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line); the reflectors' and every speaker's must be the same. Default: none.")
+	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the clients' password, the reflectors' --bgp-password-file, the same on every agent. The controllers' (the originators') password is another, which no agent gets. Default: none.")
 	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&c.node.StateDir, "state-dir", defaultStateDir, "Agent state (node.json).")
 	fs.IntVar(&c.node.TapQueues, "tap-queues", 1, "Queue pairs of every tap (multi-queue above 1).")

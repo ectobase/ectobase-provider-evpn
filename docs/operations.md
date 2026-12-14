@@ -251,10 +251,13 @@ through impersonation.
   - `networks` and `networks/status`;
   - `networkleases`, `networkaddressclaims` and `networkvniclaims`;
   - core's networkpoollet set: `networkattachments` and their status,
-    `fences` and their status, `machines` (get);
+    `fences` and their status, `machines` (get, and list: the backend
+    deletes the FabricSubjects of gone Machines, and a lease stays while
+    its Machine wants it);
   - events.
 - **Role in `--namespace`:**
-  - `fabricsubjects`;
+  - `fabricsubjects` (read through an informer: list and watch; deleted
+    once their Machine is gone);
   - `fabricepochs`;
   - `coordination.k8s.io` `leases`.
 
@@ -266,6 +269,7 @@ following:
 
 | Resource | What a tenant could do with write access |
 |---|---|
+| `networks/status` | Set a Network's VNI or MTU: put its interfaces on another Network's VNI. |
 | `networkleases`, `networkaddressclaims` | Take or free another interface's address. |
 | `networkvniclaims` | Take or free a VNI. |
 | `fabricsubjects` | Change the backend's state, and with it what the fabric announces. |
