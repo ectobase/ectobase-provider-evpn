@@ -244,13 +244,13 @@ func TestFenceByHostAddress(t *testing.T) {
 	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{nodeA}})
 	must(t, err)
 	expectRoutes(t, rec)
-	if err := commitOther("o1", 1, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
-		t.Fatalf("the other subject's Commit on the fenced node: %v, want FENCED", err)
+	if err := commitOther("o1", 1, nodeA); status.Code(err) != codes.Unavailable {
+		t.Fatalf("the other subject's Commit on the fenced node: %v, want Unavailable", err)
 	}
 	must(t, commitOther("o2", 2, nodeB))
 	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
 	must(t, err)
-	// The Unfence lifts the suppression, but o1 is superseded by o2.
+	// o1 is superseded by o2 whatever the suppression.
 	if err := commitOther("o1", 1, nodeA); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
 		t.Fatalf("the superseded attachment's Commit after the Unfence: %v, want STALE_EPOCH", err)
 	}
@@ -496,7 +496,9 @@ func TestCommitRefusesAMACAnotherSubjectUses(t *testing.T) {
 }
 
 // suppressedPair commits m1's a1 and m2's o1 on nodeA and fences m1 up to
-// epoch 1 with nodeA's address: o1 is suppressed.
+// epoch 1 with nodeA's address: o1 is suppressed, and its Commit is
+// Unavailable (retried until the suppression lifts), not FENCED (which
+// core holds for good).
 func suppressedPair(t *testing.T, b *Backend, rec *recorder) (commitOther func() error) {
 	t.Helper()
 	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
@@ -512,18 +514,30 @@ func suppressedPair(t *testing.T, b *Backend, rec *recorder) (commitOther func()
 	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{nodeA}})
 	must(t, err)
 	expectRoutes(t, rec)
-	if err := commitOther(); eristatus.Reason(err) != eristatus.ReasonFenced {
-		t.Fatalf("the other subject's Commit on the fenced node: %v, want FENCED", err)
+	if err := commitOther(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("the other subject's Commit on the fenced node: %v, want Unavailable", err)
 	}
 	return commitOther
 }
 
 var otherRoute = routes.Route{Kind: routes.MACIP, VNI: 10001, Node: nodeA, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", LocalPref: routes.PrefActive, Epoch: 1}
 
-// TestAnAddressFenceLiftsWithItsUnfence (final review I3): the address
-// suppression of another subject's attachment lasts until every subject
-// whose Fence carried the address is unfenced; the fenced subject's own
-// attachment stays fenced.
+// recover commits machine's next epoch (2) on nodeB: its recovery.
+func recoverOn(t *testing.T, b *Backend, s *corev1alpha1.NetworkSubject, mac string) {
+	t.Helper()
+	c := evpncontext.Context{VNI: 10001, MAC: mac, IP: "10.10.0.9", PrefixLen: 24, MTU: 1450}.Encode()
+	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
+		AttachmentId: s.GetMachineId() + "-e2", Subject: s, Epoch: 2, Mode: active, Context: c, Node: nodeB, Mac: mac,
+	})
+	must(t, err)
+}
+
+// TestAnAddressFenceLiftsWithItsUnfence (final review I3, re-review m2):
+// the address suppression of another subject's attachment lasts until
+// every subject whose Fence carried the address was unfenced after its
+// recovery (a live attachment above the fenced epoch); an Unfence without
+// one (the Fence went because its Machine was deleted) lifts nothing. The
+// fenced subject's own attachment stays fenced.
 func TestAnAddressFenceLiftsWithItsUnfence(t *testing.T) {
 	b, _, rec := newBackend(t)
 	commitOther := suppressedPair(t, b, rec)
@@ -532,28 +546,37 @@ func TestAnAddressFenceLiftsWithItsUnfence(t *testing.T) {
 	must(t, err)
 	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
 	must(t, err)
-	if err := commitOther(); eristatus.Reason(err) != eristatus.ReasonFenced {
-		t.Fatalf("Commit while m3's Fence still carries the address: %v, want FENCED", err)
+	if err := commitOther(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Commit after an Unfence without a recovery: %v, want Unavailable", err)
 	}
-	expectRoutes(t, rec)
-	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: third})
+	recoverOn(t, b, subj, "02:ec:00:00:00:11") // m1 recovers after its Unfence
+	recoverOn(t, b, third, "02:ec:00:00:00:13")
+	if err := commitOther(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Commit while m3's Fence still stands: %v, want Unavailable", err)
+	}
+	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: third}) // m3 recovered before
 	must(t, err)
-	expectRoutes(t, rec, otherRoute)
+	if !slices.Contains(rec.routes(), otherRoute) {
+		t.Fatalf("routes %+v: m2's attachment did not come back", rec.routes())
+	}
 	must(t, commitOther())
-	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
-		t.Fatalf("the fenced subject's own Commit after the Unfence: %v, want FENCED", err)
+	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced && eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+		t.Fatalf("the fenced subject's own Commit after the Unfence: %v, want FENCED or STALE_EPOCH", err)
 	}
 }
 
-// TestAnAddressFenceExpires (final review I3): the address suppression
-// lasts AddressFenceDuration since the last Fence that carried the
-// address, Unfence or not.
+// TestAnAddressFenceExpires (final review I3, re-review m2): the address
+// suppression lasts AddressFenceDuration since the first Fence of each
+// fenced subject that carried the address; an Unfence without a recovery
+// does not end it sooner.
 func TestAnAddressFenceExpires(t *testing.T) {
 	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
 	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
 	b, err := New(context.Background(), Config{Store: st, Originator: rec, AddressFenceDuration: 3 * time.Hour, Now: func() time.Time { return now }})
 	must(t, err)
 	commitOther := suppressedPair(t, b, rec)
+	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
+	must(t, err)
 	now = now.Add(3*time.Hour - time.Second)
 	b.resync(context.Background())
 	expectRoutes(t, rec)
@@ -589,5 +612,57 @@ func TestAnAddressFenceMissingTheVTEPWarns(t *testing.T) {
 	must(t, err)
 	if strings.Contains(logs.String(), "level=WARN") {
 		t.Fatalf("a warning though the addresses include the VTEP:\n%s", logs.String())
+	}
+}
+
+// TestAHostLossCostsLinearWrites (re-review N1): every one of 100
+// interfaces on a lost host is fenced with the host's address; the
+// Fences take one write each, not one per interface of the host, and a
+// repeated Fence writes nothing (nor restarts the address fence's time).
+func TestAHostLossCostsLinearWrites(t *testing.T) {
+	const n = 100
+	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	b, err := New(context.Background(), Config{Store: st, Originator: rec, AddressFenceDuration: time.Hour, Now: func() time.Time { return now }})
+	must(t, err)
+	subject := func(i int) *corev1alpha1.NetworkSubject {
+		return &corev1alpha1.NetworkSubject{MachineId: fmt.Sprintf("m%d", i), Interface: "eth0"}
+	}
+	for i := range n {
+		c := evpncontext.Context{VNI: 10001, MAC: fmt.Sprintf("02:ec:00:00:%02x:%02x", i>>8, i&0xff), IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}
+		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: fmt.Sprintf("a%d", i), Subject: subject(i),
+			Epoch: 1, Mode: active, Context: c.Encode(), Node: nodeA, Mac: c.MAC})
+		must(t, err)
+	}
+	fence := func(i int) {
+		_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subject(i), UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{nodeA}})
+		must(t, err)
+	}
+	puts := st.puts
+	for i := range n {
+		fence(i)
+	}
+	t.Logf("fencing %d interfaces of a lost host: %d writes", n, st.puts-puts)
+	if got := st.puts - puts; got > 2*n {
+		t.Fatalf("fencing %d interfaces of a lost host took %d writes, want O(%d)", n, got, n)
+	}
+	expectRoutes(t, rec)
+	puts = st.puts
+	now = now.Add(30 * time.Minute)
+	for i := range n {
+		fence(i)
+	}
+	if got := st.puts - puts; got != 0 {
+		t.Fatalf("repeated Fences took %d writes, want none", got)
+	}
+	// The repeat restarted no time: the address fence ends an hour after
+	// the first Fences.
+	now = now.Add(30*time.Minute + time.Second)
+	b.resync(context.Background())
+	if len(rec.routes()) != 0 {
+		t.Fatalf("routes %+v: the epoch-fenced attachments came back", rec.routes())
+	}
+	if got := st.puts - puts; got > n {
+		t.Fatalf("the expiry took %d writes, want at most one per fencer", got)
 	}
 }

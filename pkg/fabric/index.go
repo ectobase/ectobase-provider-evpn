@@ -18,7 +18,10 @@ import (
 //   - by MAC/IP key, the subjects that have a route of it (two subjects'
 //     holders on one node with one MAC and IP collide: the better wins);
 //   - by (VNI, node), how many MAC/IP routes call for its IMET route;
-//   - by (VNI, MAC), the subjects with a live route of that MAC.
+//   - by (VNI, MAC), the subjects with a live route of that MAC;
+//   - by node, the subjects with an attachment there, and the subjects
+//     whose address fences cut it off: an attachment on a node with an
+//     address fence is not originated.
 type index struct {
 	subjects map[string]*Subject
 	// routes are each subject's MAC/IP routes, as indexed.
@@ -27,8 +30,10 @@ type index struct {
 	macip   map[string]map[string]routes.Route
 	imet    map[string]*counted
 	macs    map[vniMAC]map[string]int
-	// suppressed are the keys of the subjects with a suppressed attachment.
-	suppressed map[string]bool
+	// onNode are the subjects with an attachment on each node.
+	onNode map[string]map[string]bool
+	// fenced are, by node, the subjects with an address fence of it.
+	fenced map[string]map[string]bool
 }
 
 // counted is an IMET route and how many MAC/IP routes call for it.
@@ -45,7 +50,8 @@ type vniMAC struct {
 func newIndex() *index {
 	return &index{
 		subjects: map[string]*Subject{}, routes: map[string][]routes.Route{}, desired: map[string]routes.Route{},
-		macip: map[string]map[string]routes.Route{}, imet: map[string]*counted{}, macs: map[vniMAC]map[string]int{}, suppressed: map[string]bool{},
+		macip: map[string]map[string]routes.Route{}, imet: map[string]*counted{}, macs: map[vniMAC]map[string]int{},
+		onNode: map[string]map[string]bool{}, fenced: map[string]map[string]bool{},
 	}
 }
 
@@ -53,9 +59,75 @@ func imetOf(r routes.Route) routes.Route {
 	return routes.Route{Kind: routes.IMET, VNI: r.VNI, Node: r.Node}
 }
 
+// cutOff reports whether an address fence stands for node.
+func (x *index) cutOff(node string) bool { return len(x.fenced[node]) > 0 }
+
 // set makes s the subject of key (nil: none) and returns the keys of the
-// routes whose desired state may have changed.
+// routes whose desired state may have changed: its own, and, when its
+// address fences changed, those of every subject on the nodes they cut
+// off or let go.
 func (x *index) set(key string, s *Subject) []string {
+	var nodes []string // whose cut-off changed
+	if old := x.subjects[key]; old != nil {
+		for _, a := range old.Attachments {
+			delete(x.onNode[a.Node], key)
+			if len(x.onNode[a.Node]) == 0 {
+				delete(x.onNode, a.Node)
+			}
+		}
+		for n := range old.AddressFences {
+			was := x.cutOff(n)
+			delete(x.fenced[n], key)
+			if len(x.fenced[n]) == 0 {
+				delete(x.fenced, n)
+			}
+			if was != x.cutOff(n) {
+				nodes = append(nodes, n)
+			}
+		}
+	}
+	changed := x.unroute(key)
+	delete(x.subjects, key)
+	if s != nil {
+		x.subjects[key] = s
+		for _, a := range s.Attachments {
+			if x.onNode[a.Node] == nil {
+				x.onNode[a.Node] = map[string]bool{}
+			}
+			x.onNode[a.Node][key] = true
+		}
+		for n := range s.AddressFences {
+			was := x.cutOff(n)
+			if x.fenced[n] == nil {
+				x.fenced[n] = map[string]bool{}
+			}
+			x.fenced[n][key] = true
+			if was != x.cutOff(n) {
+				nodes = append(nodes, n)
+			}
+		}
+		changed = append(changed, x.route(key)...)
+	}
+	slices.Sort(nodes)
+	for _, n := range slices.Compact(nodes) {
+		for _, k := range slices.Sorted(maps.Keys(x.onNode[n])) {
+			if k != key {
+				changed = append(changed, x.unroute(k)...)
+				changed = append(changed, x.route(k)...)
+			}
+		}
+	}
+	slices.Sort(changed)
+	changed = slices.Compact(changed)
+	for _, k := range changed {
+		x.recompute(k)
+	}
+	return changed
+}
+
+// unroute removes subject key's routes from the index and returns their
+// keys. The desired routes are recomputed by the caller.
+func (x *index) unroute(key string) []string {
 	var changed []string
 	for _, r := range x.routes[key] {
 		k := r.Key()
@@ -79,42 +151,39 @@ func (x *index) set(key string, s *Subject) []string {
 		changed = append(changed, k, ik)
 	}
 	delete(x.routes, key)
-	delete(x.subjects, key)
-	delete(x.suppressed, key)
-	if s != nil {
-		x.subjects[key] = s
-		for _, a := range s.Attachments {
-			if a.Suppressed {
-				x.suppressed[key] = true
-			}
-		}
-		rs := s.routes()
-		if len(rs) > 0 {
-			x.routes[key] = rs
-		}
-		for _, r := range rs {
-			k := r.Key()
-			if x.macip[k] == nil {
-				x.macip[k] = map[string]routes.Route{}
-			}
-			x.macip[k][key] = r
-			ik := imetOf(r).Key()
-			if x.imet[ik] == nil {
-				x.imet[ik] = &counted{route: imetOf(r)}
-			}
-			x.imet[ik].n++
-			vm := vniMAC{r.VNI, r.MAC}
-			if x.macs[vm] == nil {
-				x.macs[vm] = map[string]int{}
-			}
-			x.macs[vm][key]++
-			changed = append(changed, k, ik)
-		}
+	return changed
+}
+
+// route adds subject key's routes, but those of nodes an address fence
+// cuts off, to the index and returns their keys.
+func (x *index) route(key string) []string {
+	s := x.subjects[key]
+	if s == nil {
+		return nil
 	}
-	slices.Sort(changed)
-	changed = slices.Compact(changed)
-	for _, k := range changed {
-		x.recompute(k)
+	rs := slices.DeleteFunc(s.routes(), func(r routes.Route) bool { return x.cutOff(r.Node) })
+	if len(rs) == 0 {
+		return nil
+	}
+	x.routes[key] = rs
+	var changed []string
+	for _, r := range rs {
+		k := r.Key()
+		if x.macip[k] == nil {
+			x.macip[k] = map[string]routes.Route{}
+		}
+		x.macip[k][key] = r
+		ik := imetOf(r).Key()
+		if x.imet[ik] == nil {
+			x.imet[ik] = &counted{route: imetOf(r)}
+		}
+		x.imet[ik].n++
+		vm := vniMAC{r.VNI, r.MAC}
+		if x.macs[vm] == nil {
+			x.macs[vm] = map[string]int{}
+		}
+		x.macs[vm][key]++
+		changed = append(changed, k, ik)
 	}
 	return changed
 }
@@ -150,6 +219,17 @@ func (x *index) user(key string, vni uint32, mac string) string {
 		}
 	}
 	return ""
+}
+
+// fencers returns the keys of the subjects with an address fence.
+func (x *index) fencers() []string {
+	set := map[string]bool{}
+	for _, ks := range x.fenced {
+		for k := range ks {
+			set[k] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
 }
 
 // keysOf returns the keys of every route the attachments of ss may have:

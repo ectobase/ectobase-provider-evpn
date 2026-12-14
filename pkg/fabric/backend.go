@@ -11,11 +11,11 @@
 //   - an IMET route for every (VNI, node) that has a MAC/IP route.
 //
 // A Fence withdraws every route of the subject at or below its epoch, for
-// good, and, with host_addresses, suppresses every attachment whose node
-// is one of them: hosts never originate, so this cuts a lost host off. The
-// suppression of other subjects' attachments is lifted once every subject
-// whose Fence carried the address is unfenced, or Config.AddressFenceDuration
-// after the last such Fence.
+// good, and, with host_addresses, records an address fence of each in the
+// fenced subject: while one stands for a node, no attachment on it is
+// originated (hosts never originate, so this cuts a lost host off). An
+// address fence ends once its subject was unfenced and recovered, or
+// Config.AddressFenceDuration after its first Fence.
 //
 // One backend writes at a time: the leader's, with its leader token
 // (NextLeaderToken). New stamps the token on every stored subject before
@@ -355,8 +355,9 @@ func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*
 			return err
 		}
 		next.setTracker(t)
+		var changed []string
 		if !same(cur, next) && (known || !next.empty()) {
-			if err := b.store(ctx, next); err != nil {
+			if changed, err = b.store(ctx, next); err != nil {
 				if attempt == 0 && errors.Is(err, ErrConflict) && b.refresh(ctx, key) == nil {
 					continue
 				}
@@ -364,22 +365,22 @@ func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*
 				return status.Errorf(codes.Unavailable, "storing subject %s: %v", key, err)
 			}
 		}
-		return b.enforce(ctx, keysOf(cur, next))
+		return b.enforce(ctx, append(keysOf(cur, next), changed...))
 	}
 }
 
-// store stores s and keeps it. A failed write may have taken effect, or
-// lost to someone else's: the subject is stale until read again (refresh).
-// Called with mu held.
-func (b *Backend) store(ctx context.Context, s *Subject) error {
+// store stores s and keeps it, and returns the keys of the routes whose
+// desired state may have changed (index.set). A failed write may have
+// taken effect, or lost to someone else's: the subject is stale until read
+// again (refresh). Called with mu held.
+func (b *Backend) store(ctx context.Context, s *Subject) ([]string, error) {
 	stored, err := b.cfg.Store.Put(ctx, s)
 	if err != nil {
 		b.stale[s.Key()] = true
 		b.failed(err)
-		return err
+		return nil, err
 	}
-	b.x.set(s.Key(), stored)
-	return nil
+	return b.x.set(s.Key(), stored), nil
 }
 
 // refresh reads the subject key again, keeps it as stored, and syncs the
@@ -485,25 +486,30 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 	}
 	want := evpnv1alpha1.FabricAttachment{ID: id, Epoch: req.GetEpoch(), Node: node.String(), MAC: mac, IP: gctx.IP, VNI: int32(gctx.VNI), Context: req.GetContext()}
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
-		if a, ok := s.Attachments[id]; ok && a.Suppressed {
-			return eristatus.Fenced("attachment %s: its node %s was fenced by address", id, a.Node)
-		}
 		if a, ok := s.Attachments[id]; ok && a.Fenced {
 			return eristatus.Fenced("attachment %s at epoch %d was fenced", id, a.Epoch)
 		}
 		if err := t.Acquire(s.Key(), id, req.GetEpoch(), mode); err != nil {
 			return err
 		}
+		// Cut off by another subject's address fence, for now: retried (core
+		// backs off on Unavailable), and committed once the fence lifts.
+		// FENCED would hold the grant for good.
+		if b.x.cutOff(want.Node) {
+			return status.Errorf(codes.Unavailable, "attachment %s: its node %s is cut off by an address fence (a lost host's), until the fenced Machines recovered and were unfenced, or for at most %v", id, want.Node, b.cfg.AddressFenceDuration)
+		}
 		if a, ok := s.Attachments[id]; ok {
 			if a.Epoch != want.Epoch || a.Node != want.Node || a.MAC != want.MAC || string(a.Context) != string(want.Context) {
 				return eristatus.Conflict("attachment %s is already committed with a different node, mac or context", id)
 			}
+			liftRecovered(s)
 			return nil
 		}
 		if other := b.macUser(s.Key(), want); other != "" {
 			return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface (subject %s): give this interface another mac", MACInUse, want.MAC, want.VNI, other)
 		}
 		s.Attachments[id] = want
+		liftRecovered(s)
 		return nil
 	})
 	if err != nil {
@@ -566,119 +572,97 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 }
 
 // Fence revokes the subject's holders up to up_to_epoch, withdrawing their
-// routes, and suppresses every attachment, of every subject, whose node is
-// one of host_addresses: hosts never originate, so this cuts a lost host
-// off. The suppression of another subject's attachment is bounded: it is
-// lifted once every subject whose Fence carried the node's address is
-// unfenced, or Config.AddressFenceDuration after the last such Fence.
+// routes, and, with host_addresses, records an address fence of each in
+// the subject: while one stands, every attachment on that node, of every
+// subject, is cut off (not originated; its Commit Unavailable). Hosts
+// never originate, so this cuts a lost host off. It costs the fenced
+// subject's one write, whatever the number of attachments on the node, and
+// a repeated Fence writes nothing and keeps the fence's start time. The
+// address fence ends once the subject, unfenced, has a live attachment
+// above the fenced epoch (it recovered), or Config.AddressFenceDuration
+// after it began.
 func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRequest) (*networkruntimev1alpha1.FenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
 		return nil, err
 	}
+	nodes := map[string]bool{}
+	for _, a := range req.GetHostAddresses() {
+		if ip, err := netip.ParseAddr(a); err == nil {
+			nodes[ip.Unmap().String()] = true
+		}
+	}
+	upTo := req.GetUpToEpoch()
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
-		if err := t.Fence(s.Key(), req.GetUpToEpoch()); err != nil {
+		if err := t.Fence(s.Key(), upTo); err != nil {
 			return err
 		}
 		// Revoked for good: an Unfence lowers the watermark, and must not
 		// bring them back.
 		for id, a := range s.Attachments {
-			if a.Epoch <= req.GetUpToEpoch() && !a.Released && !a.Fenced {
+			if a.Epoch <= upTo && !a.Released && !a.Fenced {
 				a.Fenced = true
 				s.Attachments[id] = a
 			}
+		}
+		if len(req.GetHostAddresses()) > 0 {
+			b.missed(s, upTo, nodes, req.GetHostAddresses())
+		}
+		for n := range nodes {
+			f, ok := s.AddressFences[n]
+			if !ok {
+				f = evpnv1alpha1.FabricAddressFence{Node: n, Since: metav1.NewTime(b.cfg.Now().UTC().Truncate(time.Second))}
+			}
+			f.UpTo, f.Unfenced = max(f.UpTo, upTo), false
+			if s.AddressFences == nil {
+				s.AddressFences = map[string]evpnv1alpha1.FabricAddressFence{}
+			}
+			s.AddressFences[n] = f
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := b.suppress(ctx, machineID+"/"+iface, req.GetUpToEpoch(), req.GetHostAddresses()); err != nil {
-		return nil, err
-	}
 	return &networkruntimev1alpha1.FenceResponse{}, nil
-}
-
-// suppress marks every attachment whose node is one of addrs suppressed
-// by fencer (the fenced subject's key), now, in every subject, stores
-// those it changed, and makes sure the speaker no longer originates any
-// of them (a retried Fence included).
-func (b *Backend) suppress(ctx context.Context, fencer string, upTo int64, addrs []string) error {
-	if len(addrs) == 0 {
-		return nil
-	}
-	nodes := map[string]bool{}
-	for _, a := range addrs {
-		if ip, err := netip.ParseAddr(a); err == nil {
-			nodes[ip.Unmap().String()] = true
-		}
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.leading(); err != nil {
-		return status.Errorf(codes.Unavailable, "%v", err)
-	}
-	b.missed(fencer, upTo, nodes, addrs)
-	if len(nodes) == 0 {
-		return nil
-	}
-	now := metav1.NewTime(b.cfg.Now())
-	var keys []string
-	for _, k := range slices.Sorted(maps.Keys(b.x.subjects)) {
-		cur := b.x.subjects[k]
-		var next *Subject
-		for id, a := range cur.Attachments {
-			if !nodes[a.Node] {
-				continue
-			}
-			keys = append(keys, keysOf(&Subject{Attachments: map[string]evpnv1alpha1.FabricAttachment{id: a}})...)
-			if a.Released {
-				continue
-			}
-			if next == nil {
-				next = cur.clone()
-			}
-			a = *a.DeepCopy()
-			a.Suppressed, a.SuppressedAt = true, &now
-			if !slices.Contains(a.SuppressedBy, fencer) {
-				a.SuppressedBy = append(a.SuppressedBy, fencer)
-				slices.Sort(a.SuppressedBy)
-			}
-			next.Attachments[id] = a
-		}
-		if next == nil || same(cur, next) {
-			continue
-		}
-		if err := b.store(ctx, next); err != nil {
-			_ = b.refresh(ctx, next.Key())
-			return status.Errorf(codes.Unavailable, "storing subject %s: %v", next.Key(), err)
-		}
-		b.cfg.Log.Info("fenced a node by address: its attachments are suppressed", "subject", next.Key(), "fencedSubject", fencer)
-	}
-	return b.enforce(ctx, keys)
 }
 
 // missed warns of every attachment of the fenced subject, at or below
 // upTo and not withdrawn, whose node (its VTEP) is none of the Fence's host
 // addresses: the address fence does not cut that host off. The poollet's
 // --storage-address must include the host's VTEP address. FenceResponse
-// has no field to carry it, so it is only logged. Called with mu held.
-func (b *Backend) missed(fencer string, upTo int64, nodes map[string]bool, addrs []string) {
-	s, ok := b.x.subjects[fencer]
-	if !ok {
-		return
-	}
+// has no field to carry it, so it is only logged.
+func (b *Backend) missed(s *Subject, upTo int64, nodes map[string]bool, addrs []string) {
 	for _, id := range slices.Sorted(maps.Keys(s.Attachments)) {
 		if a := s.Attachments[id]; a.Epoch <= upTo && !a.Released && !nodes[a.Node] {
 			b.cfg.Log.Warn("an address fence does not include the VTEP of a fenced attachment: that host is not cut off by address (does the poollet's --storage-address list the VTEP address?)",
-				"subject", fencer, "attachment", id, "epoch", a.Epoch, "vtep", a.Node, "hostAddresses", addrs)
+				"subject", s.Key(), "attachment", id, "epoch", a.Epoch, "vtep", a.Node, "hostAddresses", addrs)
+		}
+	}
+}
+
+// liftRecovered ends the subject's unfenced address fences once it has a
+// live attachment above the fenced epoch: it recovered (or migrated) past
+// it, on another host. An Unfence alone does not end them: core also
+// unfences when the Fence goes because its Machine was deleted, and then
+// the lost host is no less lost.
+func liftRecovered(s *Subject) {
+	for n, f := range s.AddressFences {
+		if !f.Unfenced {
+			continue
+		}
+		for _, a := range s.Attachments {
+			if a.Epoch > f.UpTo && !a.Released && !a.Fenced {
+				delete(s.AddressFences, n)
+				break
+			}
 		}
 	}
 }
 
 // Unfence lifts the subject's fence for new holders, and its address
-// fence (the suppression it carried) from every attachment no other
-// fenced subject's address fence holds. Its fenced attachments stay so.
+// fences once it recovered (liftRecovered: now, or at the Commit of its
+// next epoch). Its fenced attachments stay so.
 func (b *Backend) Unfence(ctx context.Context, req *networkruntimev1alpha1.UnfenceRequest) (*networkruntimev1alpha1.UnfenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -686,23 +670,12 @@ func (b *Backend) Unfence(ctx context.Context, req *networkruntimev1alpha1.Unfen
 	}
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
 		t.Unfence(s.Key())
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	fencer := machineID + "/" + iface
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.leading(); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "%v", err)
-	}
-	err = b.lift(ctx, "its fenced subject "+fencer+" was unfenced", func(a *evpnv1alpha1.FabricAttachment) bool {
-		if !slices.Contains(a.SuppressedBy, fencer) {
-			return false
+		for n, f := range s.AddressFences {
+			f.Unfenced = true
+			s.AddressFences[n] = f
 		}
-		a.SuppressedBy = slices.DeleteFunc(slices.Clone(a.SuppressedBy), func(s string) bool { return s == fencer })
-		return true
+		liftRecovered(s)
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -710,75 +683,47 @@ func (b *Backend) Unfence(ctx context.Context, req *networkruntimev1alpha1.Unfen
 	return &networkruntimev1alpha1.UnfenceResponse{}, nil
 }
 
-// expire lifts every address fence older than Config.AddressFenceDuration.
-// A suppression without a time (stored before it had one) starts its
-// time now. Called with mu held.
+// expire ends every address fence older than Config.AddressFenceDuration:
+// one write per subject that has one. Called with mu held.
 func (b *Backend) expire(ctx context.Context) error {
 	now := b.cfg.Now()
-	return b.lift(ctx, "its address fence expired", func(a *evpnv1alpha1.FabricAttachment) bool {
-		switch {
-		case a.SuppressedAt == nil:
-			a.SuppressedAt = &metav1.Time{Time: now}
-			return true
-		case !now.Before(a.SuppressedAt.Add(b.cfg.AddressFenceDuration)):
-			a.SuppressedBy = nil
-			return true
-		}
-		return false
-	})
-}
-
-// lift applies fn to every suppressed attachment and lifts the suppression
-// of those fn left without a fenced subject (SuppressedBy), storing each
-// subject changed and making sure the speaker holds their routes again.
-// A subject it cannot store stays as it was and is read again; the error
-// says so. Called with mu held.
-func (b *Backend) lift(ctx context.Context, why string, fn func(*evpnv1alpha1.FabricAttachment) bool) error {
-	var keys []string
 	var errs []error
-	for _, k := range slices.Sorted(maps.Keys(b.x.suppressed)) {
-		cur, ok := b.x.subjects[k]
-		if !ok || b.stale[k] {
+	var keys []string
+	for _, k := range b.x.fencers() {
+		cur := b.x.subjects[k]
+		if cur == nil || b.stale[k] {
 			continue
 		}
 		next := cur.clone()
-		changed, lifted := false, false
-		for id, a := range next.Attachments {
-			if !a.Suppressed || !fn(&a) {
-				continue
+		for n, f := range next.AddressFences {
+			if !now.Before(f.Since.Add(b.cfg.AddressFenceDuration)) {
+				delete(next.AddressFences, n)
+				b.cfg.Log.Info("an address fence expired", "subject", k, "node", n, "since", f.Since.Time)
 			}
-			if len(a.SuppressedBy) == 0 {
-				a.Suppressed, a.SuppressedBy, a.SuppressedAt = false, nil, nil
-				lifted = true
-			}
-			next.Attachments[id] = a
-			changed = true
 		}
-		if !changed {
+		if same(cur, next) {
 			continue
 		}
-		if err := b.store(ctx, next); err != nil {
+		changed, err := b.store(ctx, next)
+		if err != nil {
 			_ = b.refresh(ctx, k)
 			errs = append(errs, fmt.Errorf("storing subject %s: %w", k, err))
 			continue
 		}
-		if lifted {
-			b.cfg.Log.Info("lifted an address fence of a subject's attachments", "subject", k, "reason", why)
-		}
-		keys = append(keys, keysOf(cur, next)...)
+		keys = append(keys, changed...)
 	}
 	if err := b.enforce(ctx, keys); err != nil {
 		errs = append(errs, err)
 	}
-	if len(errs) > 0 {
-		return status.Errorf(codes.Unavailable, "%v", errors.Join(errs...))
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // collectable reports whether s holds nothing live: every attachment is
-// withdrawn.
+// withdrawn, and no address fence of it stands.
 func collectable(s *Subject) bool {
+	if len(s.AddressFences) > 0 {
+		return false // it cuts a lost host off until it ends
+	}
 	for _, a := range s.Attachments {
 		if !a.Released {
 			return false

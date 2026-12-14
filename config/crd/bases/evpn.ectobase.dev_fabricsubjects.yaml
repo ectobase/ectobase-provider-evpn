@@ -50,6 +50,47 @@ spec:
             description: FabricSubjectSpec is the backend's durable state of one network
               subject.
             properties:
+              addressFences:
+                description: |-
+                  AddressFences are the address fences this subject's Fences carried
+                  (host_addresses), one per node address: while one stands, every
+                  attachment on that node, of every subject, is cut off (not
+                  originated, its Commit Unavailable).
+                items:
+                  description: FabricAddressFence is one node address a subject's
+                    Fence cut off.
+                  properties:
+                    node:
+                      description: Node is the address (an attachment's node, its
+                        VTEP).
+                      type: string
+                    since:
+                      description: |-
+                        Since is when the subject's first Fence with the address came; a
+                        repeated Fence leaves it. The fence ends the backend's address-fence
+                        duration after it.
+                      format: date-time
+                      type: string
+                    unfenced:
+                      description: |-
+                        Unfenced: the subject was unfenced since. The fence then ends as soon
+                        as the subject has a live attachment above UpTo (it recovered); an
+                        Unfence without one (its Machine was deleted) does not end it.
+                      type: boolean
+                    upTo:
+                      description: UpTo is the epoch the Fence fenced the subject
+                        up to.
+                      format: int64
+                      type: integer
+                  required:
+                  - node
+                  - since
+                  - upTo
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - node
+                x-kubernetes-list-type: map
               attachments:
                 description: Attachments are the committed attachments, by id.
                 items:
@@ -91,26 +132,6 @@ spec:
                         Released: withdrawn. Kept so that a Promote of the released holder
                         stays a no-op (ERI §7.4).
                       type: boolean
-                    suppressed:
-                      description: |-
-                        Suppressed: a Fence cut its node off by address (host_addresses).
-                        While it is, it is not originated, and its Commit is FENCED. It is
-                        lifted once every subject in SuppressedBy is unfenced, or the
-                        backend's address-fence duration after SuppressedAt.
-                      type: boolean
-                    suppressedAt:
-                      description: SuppressedAt is when the last of those Fences suppressed
-                        it.
-                      format: date-time
-                      type: string
-                    suppressedBy:
-                      description: |-
-                        SuppressedBy are the keys (machine_id/interface) of the fenced
-                        subjects whose Fences carried the node's address.
-                      items:
-                        type: string
-                      type: array
-                      x-kubernetes-list-type: set
                     vni:
                       description: VNI is its Network's.
                       format: int32

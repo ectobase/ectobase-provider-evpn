@@ -244,7 +244,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	dir := shorttmp.Dir(t, "ctl") // unix socket paths are short
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
-		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s"})
+		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s", "--address-fence-duration=3s"})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -352,8 +352,9 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		var leases evpnv1alpha1.NetworkLeaseList
 		return c.List(ctx, &leases, client.InNamespace(ns)) == nil && len(leases.Items) == 0
 	})
-	// Its Machine is gone (it never existed) and its attachment withdrawn:
-	// the backend deletes its FabricSubject.
+	// Its Machine is gone (it never existed), its attachment withdrawn, and
+	// its address fence expires after 3 s: the backend deletes its
+	// FabricSubject.
 	eventually(t, "the FabricSubject of the gone Machine deleted", func() bool {
 		running()
 		var subjects evpnv1alpha1.FabricSubjectList

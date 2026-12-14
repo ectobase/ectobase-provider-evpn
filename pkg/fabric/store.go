@@ -36,6 +36,8 @@ type Subject struct {
 	Tracker *subject.SubjectState
 	// Attachments are by id.
 	Attachments map[string]evpnv1alpha1.FabricAttachment
+	// AddressFences are by node.
+	AddressFences map[string]evpnv1alpha1.FabricAddressFence
 	// version is the stored object's resourceVersion, "" before it is
 	// stored.
 	version string
@@ -45,7 +47,9 @@ type Subject struct {
 func (s *Subject) Key() string { return s.MachineID + "/" + s.Interface }
 
 // empty reports whether s holds nothing worth storing.
-func (s *Subject) empty() bool { return s.Tracker == nil && len(s.Attachments) == 0 }
+func (s *Subject) empty() bool {
+	return s.Tracker == nil && len(s.Attachments) == 0 && len(s.AddressFences) == 0
+}
 
 func (s *Subject) clone() *Subject {
 	out := *s
@@ -57,6 +61,10 @@ func (s *Subject) clone() *Subject {
 	out.Attachments = make(map[string]evpnv1alpha1.FabricAttachment, len(s.Attachments))
 	for id, a := range s.Attachments {
 		out.Attachments[id] = *a.DeepCopy()
+	}
+	out.AddressFences = make(map[string]evpnv1alpha1.FabricAddressFence, len(s.AddressFences))
+	for n, f := range s.AddressFences {
+		out.AddressFences[n] = *f.DeepCopy()
 	}
 	return &out
 }
@@ -91,8 +99,15 @@ func same(a, b *Subject) bool {
 	for id, x := range a.Attachments {
 		y, ok := b.Attachments[id]
 		if !ok || x.Epoch != y.Epoch || x.Node != y.Node || x.MAC != y.MAC || x.IP != y.IP || x.VNI != y.VNI ||
-			string(x.Context) != string(y.Context) || x.Released != y.Released || x.Suppressed != y.Suppressed || x.Fenced != y.Fenced ||
-			!slices.Equal(x.SuppressedBy, y.SuppressedBy) || !x.SuppressedAt.Equal(y.SuppressedAt) {
+			string(x.Context) != string(y.Context) || x.Released != y.Released || x.Fenced != y.Fenced {
+			return false
+		}
+	}
+	if len(a.AddressFences) != len(b.AddressFences) {
+		return false
+	}
+	for n, x := range a.AddressFences {
+		if y, ok := b.AddressFences[n]; !ok || x.UpTo != y.UpTo || !x.Since.Equal(&y.Since) || x.Unfenced != y.Unfenced {
 			return false
 		}
 	}
@@ -106,7 +121,7 @@ func (s *Subject) routes() []routes.Route {
 	}
 	atts := make(map[string]routes.Attachment, len(s.Attachments))
 	for id, a := range s.Attachments {
-		atts[id] = routes.Attachment{ID: id, Epoch: a.Epoch, Node: a.Node, MAC: a.MAC, IP: a.IP, VNI: uint32(a.VNI), Released: a.Released, Suppressed: a.Suppressed || a.Fenced}
+		atts[id] = routes.Attachment{ID: id, Epoch: a.Epoch, Node: a.Node, MAC: a.MAC, IP: a.IP, VNI: uint32(a.VNI), Released: a.Released, Suppressed: a.Fenced}
 	}
 	return routes.ForSubject(*s.Tracker, atts)
 }
@@ -341,6 +356,9 @@ func toObject(s *Subject, namespace string) (*evpnv1alpha1.FabricSubject, error)
 	for _, id := range slices.Sorted(maps.Keys(s.Attachments)) {
 		obj.Spec.Attachments = append(obj.Spec.Attachments, s.Attachments[id])
 	}
+	for _, n := range slices.Sorted(maps.Keys(s.AddressFences)) {
+		obj.Spec.AddressFences = append(obj.Spec.AddressFences, s.AddressFences[n])
+	}
 	return obj, nil
 }
 
@@ -357,6 +375,12 @@ func fromObject(obj *evpnv1alpha1.FabricSubject) (*Subject, error) {
 	}
 	for _, a := range obj.Spec.Attachments {
 		s.Attachments[a.ID] = a
+	}
+	if len(obj.Spec.AddressFences) > 0 {
+		s.AddressFences = map[string]evpnv1alpha1.FabricAddressFence{}
+	}
+	for _, f := range obj.Spec.AddressFences {
+		s.AddressFences[f.Node] = f
 	}
 	return s, nil
 }

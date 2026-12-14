@@ -31,25 +31,28 @@ type FabricAttachment struct {
 	// stays a no-op (ERI §7.4).
 	// +optional
 	Released bool `json:"released,omitempty"`
-	// Suppressed: a Fence cut its node off by address (host_addresses).
-	// While it is, it is not originated, and its Commit is FENCED. It is
-	// lifted once every subject in SuppressedBy is unfenced, or the
-	// backend's address-fence duration after SuppressedAt.
-	// +optional
-	Suppressed bool `json:"suppressed,omitempty"`
-	// SuppressedBy are the keys (machine_id/interface) of the fenced
-	// subjects whose Fences carried the node's address.
-	// +optional
-	// +listType=set
-	SuppressedBy []string `json:"suppressedBy,omitempty"`
-	// SuppressedAt is when the last of those Fences suppressed it.
-	// +optional
-	SuppressedAt *metav1.Time `json:"suppressedAt,omitempty"`
 	// Fenced: a Fence revoked it (its epoch was at or below the watermark).
 	// It is never originated again, an Unfence included, and its Commit is
 	// FENCED.
 	// +optional
 	Fenced bool `json:"fenced,omitempty"`
+}
+
+// FabricAddressFence is one node address a subject's Fence cut off.
+type FabricAddressFence struct {
+	// Node is the address (an attachment's node, its VTEP).
+	Node string `json:"node"`
+	// UpTo is the epoch the Fence fenced the subject up to.
+	UpTo int64 `json:"upTo"`
+	// Since is when the subject's first Fence with the address came; a
+	// repeated Fence leaves it. The fence ends the backend's address-fence
+	// duration after it.
+	Since metav1.Time `json:"since"`
+	// Unfenced: the subject was unfenced since. The fence then ends as soon
+	// as the subject has a live attachment above UpTo (it recovered); an
+	// Unfence without one (its Machine was deleted) does not end it.
+	// +optional
+	Unfenced bool `json:"unfenced,omitempty"`
 }
 
 // FabricSubjectSpec is the backend's durable state of one network subject.
@@ -69,6 +72,14 @@ type FabricSubjectSpec struct {
 	// +listType=map
 	// +listMapKey=id
 	Attachments []FabricAttachment `json:"attachments,omitempty"`
+	// AddressFences are the address fences this subject's Fences carried
+	// (host_addresses), one per node address: while one stands, every
+	// attachment on that node, of every subject, is cut off (not
+	// originated, its Commit Unavailable).
+	// +optional
+	// +listType=map
+	// +listMapKey=node
+	AddressFences []FabricAddressFence `json:"addressFences,omitempty"`
 	// LeaderToken is the fencing token of the controller replica that wrote
 	// or claimed the subject last: the FabricEpoch it drew when it became
 	// the leader. It never lowers, so a deposed leader's write is refused
