@@ -272,7 +272,9 @@ func (n *Node) plumb(a Attachment, ensured map[uint32]bool) error {
 	return nil
 }
 
-// sweep removes taps and VNI devices no attachment has.
+// sweep removes taps and VNI devices no attachment has. A tap a VM still
+// has open is left, with its VNI's devices, and logged as an error:
+// deleting it would cut a running guest off. It goes once it is closed.
 func (n *Node) sweep() error {
 	dp := n.cfg.Dataplane
 	taps, err := dp.Taps()
@@ -289,10 +291,23 @@ func (n *Node) sweep() error {
 	}
 	var errs []error
 	for _, t := range taps {
-		if !usedTaps[t] {
-			n.cfg.Log.Info("removing a tap of no attachment", "tap", t)
-			errs = append(errs, dp.DeleteTap(t))
+		if usedTaps[t] {
+			continue
 		}
+		vni, busy, err := dp.TapInUse(t)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("tap %s: %w", t, err))
+			continue
+		}
+		if busy {
+			n.cfg.Log.Error("a tap of no attachment is in use by a VM: leaving it and its VNI's devices; its guest may be one this host no longer knows (node.json lost or replaced): stop that VM, or Attach its interface again", "tap", t, "vni", vni)
+			if vni != 0 {
+				usedVNIs[vni] = true
+			}
+			continue
+		}
+		n.cfg.Log.Info("removing a tap of no attachment", "tap", t)
+		errs = append(errs, dp.DeleteTap(t))
 	}
 	for _, v := range vnis {
 		if !usedVNIs[v] {

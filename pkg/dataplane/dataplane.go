@@ -28,6 +28,9 @@ type Dataplane interface {
 	// taps.
 	VNIs() ([]uint32, error)
 	Taps() ([]string, error)
+	// TapInUse reports whether a VM has queues of the agent's tap open, and
+	// the VNI of the bridge it is a port of (0: none).
+	TapInUse(name string) (vni uint32, inUse bool, err error)
 	// ReadFDB returns a VNI's forwarding state; WriteFDB makes have want.
 	ReadFDB(vni uint32) (FDB, error)
 	WriteFDB(vni uint32, have, want FDB) error

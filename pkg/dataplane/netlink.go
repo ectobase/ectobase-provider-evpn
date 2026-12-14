@@ -452,3 +452,28 @@ func inUse(tap *netlink.Tuntap) bool {
 	ifr.SetUint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
 	return errors.Is(unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr), unix.EBUSY)
 }
+
+// TapInUse reports whether a VM has queues of the tap open (inUse), and
+// the VNI of the bridge it is a port of.
+func (Netlink) TapInUse(name string) (uint32, bool, error) {
+	l, err := netlink.LinkByName(name)
+	if notFound(err) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	tap, ok := l.(*netlink.Tuntap)
+	if !ok {
+		return 0, false, fmt.Errorf("%s is not a tap", name)
+	}
+	var vni uint32
+	if idx := l.Attrs().MasterIndex; idx > 0 {
+		if br, err := netlink.LinkByIndex(idx); err == nil {
+			if s, ok := strings.CutPrefix(br.Attrs().Name, "br-"); ok {
+				vni, _ = vniOf("vx-" + s)
+			}
+		}
+	}
+	return vni, inUse(tap), nil
+}

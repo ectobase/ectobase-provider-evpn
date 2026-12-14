@@ -13,10 +13,11 @@ import (
 
 // Fake is a Dataplane in memory, for tests.
 type Fake struct {
-	mu   sync.Mutex
-	vnis map[uint32]uint32 // vni → mtu
-	taps map[string]Tap
-	fdb  map[uint32]FDB
+	mu    sync.Mutex
+	vnis  map[uint32]uint32 // vni → mtu
+	taps  map[string]Tap
+	fdb   map[uint32]FDB
+	inUse map[string]bool
 	// Writes counts WriteFDB calls.
 	Writes int
 	// Fail, when it returns an error for a call ("EnsureVNI 7",
@@ -160,4 +161,20 @@ func orEmpty(m map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	return m
+}
+
+// SetInUse marks the tap as one a VM has open (TapInUse).
+func (f *Fake) SetInUse(name string, inUse bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.inUse == nil {
+		f.inUse = map[string]bool{}
+	}
+	f.inUse[name] = inUse
+}
+
+func (f *Fake) TapInUse(name string) (uint32, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.taps[name].VNI, f.inUse[name], nil
 }

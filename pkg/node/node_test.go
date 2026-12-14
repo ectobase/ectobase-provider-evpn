@@ -4,6 +4,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -416,3 +418,37 @@ func TestAttachRefusesAMACAnotherSubjectUsesHere(t *testing.T) {
 }
 
 var subj7 = &corev1alpha1.NetworkSubject{MachineId: "m7", Interface: "eth0"}
+
+// TestTheSweepLeavesATapInUse (final review m6): a tap of no attachment
+// that a VM still has open (a queue attached) is left, with its VNI's
+// devices, and logged as an error: deleting it would cut a running guest
+// off.
+func TestTheSweepLeavesATapInUse(t *testing.T) {
+	dir, dp := t.TempDir(), dataplane.NewFake()
+	must(t, dp.EnsureVNI(8, vtep, 1450))
+	busy := dataplane.Tap{Name: "ectobusy00000", VNI: 8, MTU: 1450, Queues: 1, Guard: dataplane.Guard{
+		MAC: net.HardwareAddr{2, 0xec, 0, 0, 0, 0x98}, IP: netip.MustParseAddr("10.1.0.98"), ServerMAC: ServerMAC(8), ServerIP: netip.MustParseAddr("10.1.0.1"),
+	}}
+	must(t, dp.EnsureTap(busy))
+	dp.SetInUse(busy.Name, true)
+	var logs bytes.Buffer
+	n, err := New(Config{VTEP: vtep, StateDir: dir, Dataplane: dp, DHCP: (&fakeDHCP{running: map[string]dhcpd.Lease{}}).serve,
+		Log: slog.New(slog.NewTextHandler(&logs, nil))})
+	must(t, err)
+	t.Cleanup(n.Close)
+	if taps, _ := dp.Taps(); !slices.Contains(taps, busy.Name) {
+		t.Fatalf("taps %v: the sweep deleted a tap in use", taps)
+	}
+	if vnis, _ := dp.VNIs(); !slices.Contains(vnis, 8) {
+		t.Fatalf("VNIs %v: the sweep deleted the devices of a tap in use", vnis)
+	}
+	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), busy.Name) {
+		t.Fatalf("no error logged for the tap in use:\n%s", logs.String())
+	}
+	dp.SetInUse(busy.Name, false)
+	n.Close()
+	newNode(t, dir, dp)
+	if taps, _ := dp.Taps(); slices.Contains(taps, busy.Name) {
+		t.Fatalf("taps %v: a tap no longer in use stays", taps)
+	}
+}

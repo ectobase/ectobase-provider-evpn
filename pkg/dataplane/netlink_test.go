@@ -310,3 +310,34 @@ func TestNetlinkTapWithTheOtherQueueFlagIsReplaced(t *testing.T) {
 		t.Fatal("the tap is not multi-queue")
 	}
 }
+
+// TestTapInUseReportsItsVM (final review m6): TapInUse tells a tap a VM
+// has open, single- and multi-queue, from one no one has open, and the
+// VNI of its bridge.
+func TestTapInUseReportsItsVM(t *testing.T) {
+	userns.Require(t)
+	h := netnsProc(t)
+	in(t, h, func() {
+		must(t, Netlink{}.EnsureVNI(46, vtep, 1450))
+		for _, q := range []int{1, 2} {
+			name := fmt.Sprintf("ectobusy%d", q)
+			must(t, Netlink{}.EnsureTap(tap(name, 46, q, byte(10+q))))
+			if vni, busy, err := (Netlink{}).TapInUse(name); err != nil || busy || vni != 46 {
+				t.Fatalf("%s, closed: vni %d, in use %v, %v; want 46, false", name, vni, busy, err)
+			}
+			fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+			must(t, err)
+			ifr, _ := unix.NewIfreq(name)
+			flags := uint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
+			if q > 1 {
+				flags |= unix.IFF_MULTI_QUEUE
+			}
+			ifr.SetUint16(flags)
+			must(t, unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr))
+			if vni, busy, err := (Netlink{}).TapInUse(name); err != nil || !busy || vni != 46 {
+				t.Errorf("%s, open: vni %d, in use %v, %v; want 46, true", name, vni, busy, err)
+			}
+			_ = unix.Close(fd)
+		}
+	})
+}
