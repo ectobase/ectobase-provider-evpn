@@ -93,6 +93,45 @@ Two deployment models are supported. Either one is valid for each part:
    `evpn.ectobase.dev/fabric=<--fabric>`. The provider's class is `evpn`,
    which is the `className` of a Machine interface.
 
+   **One network class per pool.** Core's poollet has a single
+   `--network-node-endpoint`, so every host of a pool attaches its
+   interfaces through one NetworkNode: a pool serves the `evpn` class
+   only, and a Machine whose interfaces need another network provider
+   must go to another pool. The `evpn.ectobase.dev/fabric` label keeps
+   `evpn` grants off pools without the agent.
+
+### Upgrades
+
+Upgrade in this order:
+
+1. **CRDs** (`config/crd/bases`), first: newer controllers write fields
+   older CRDs would prune (a lease's `spec.machine`, an attachment's
+   `suppressedBy` and `suppressedAt`).
+2. **RBAC** (`deploy/rbac`), with the CRDs: a newer controller may need
+   more (this release: `machines` list, `fabricsubjects` watch and
+   delete).
+3. **Controllers.** Replace the replicas one at a time. Every new leader
+   draws a higher token and stamps every FabricSubject before it serves,
+   so an old leader still running cannot write after it; the reflectors
+   keep the old leader's routes for its graceful-restart time meanwhile.
+4. **Reflectors, one at a time.** Wait until the restarted one has its
+   sessions back (its clients are synced through the other meanwhile;
+   with followers it may withhold updates for `--deferral-time`).
+5. **Agents, host by host.** An agent restart keeps running guests
+   connected: it re-adopts the taps, guards and bridges from `node.json`
+   and reprograms the FDB once synced (the end-to-end test's
+   `AgentRestart` stage). Keep the same `--vtep-address`, `--state-dir`
+   and `--tap-queues`.
+
+**Changing `--vni-range`.** A Network keeps the VNI it has
+(`status.vni`, set once), inside the range or not. New Networks get VNIs
+from the new range only; a VNI is never shared, whatever the ranges,
+since its claim (`NetworkVNIClaim`) is cluster-wide. A Network outside a
+narrowed range keeps its VNI and its claim until it is deleted, and the
+reaping of leaked claims (when the range is exhausted) looks only at the
+range. Widening the range ends `VNIRangeExhausted` at the next retry
+(30 s).
+
 ## Host requirements
 
 - **Kernel modules:**
@@ -186,7 +225,9 @@ requires `--originator-password-file` once `--bgp-password-file` is set.
 | `--hold-time` / `--keepalive` | reflector | GoBGP's 90 s; the example unit uses 9 s / 3 s | Set 9/3, so that a dead agent or controller is noticed in 9 s. |
 | `--graceful-restart-time` | reflector, agent | 120 s | How long peers keep a dead reflector's routes. The agents and reflectors must agree. |
 | `--deferral-time` | reflector | 30 s | The longest the reflector waits for its originators after a start. |
-| `--resync-interval` | controller | 10 s | How often grants are committed again, subjects re-claimed and the routes synced. |
+| `--resync-interval` | controller | 10 s | How often grants are committed again, the subjects looked at again (through the informer) and the routes synced. |
+| `--collect-interval` | controller | 1 min | How often leases without grants are checked against their Machines, and the FabricSubjects of gone Machines deleted. |
+| `--address-fence-duration` | controller | 3 h | The longest an address fence cuts off other Machines' attachments (see [Address fencing](#address-fencing)). |
 
 The leader-election timings are controller-runtime's defaults, set
 explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
@@ -231,12 +272,53 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 
 A Fence for a lost host carries core's Host addresses (`host_addresses`).
 These come from the poollet's `--storage-address`. The backend suppresses
-every attachment whose node is one of those addresses.
+every attachment whose node is one of those addresses, of every Machine,
+not only the fenced one.
 
 **The poollet's `--storage-address` must therefore list the host's
-`--vtep-address`.** Otherwise a Fence's addresses match no node, and only
+`--vtep-address`.** Give it once per address, the storage network's and
+the VTEP, for example
+`--storage-address=10.0.1.11 --storage-address=192.0.2.11`, or use one
+address for both. Otherwise a Fence's addresses match no node, and only
 the fenced epochs' own routes go: the lost host's other machines stay
-announced until their own Fences arrive.
+announced until their own Fences arrive. The backend notices this on
+every Fence with host addresses: when a fenced attachment's VTEP is none
+of them, it logs a warning naming the VTEP and the addresses (`an address
+fence does not include the VTEP of a fenced attachment`). The ERI's
+FenceResponse has no field to carry it, so it shows only in the
+controller's log.
+
+**The suppression is bounded.** For the attachments of other Machines
+than the fenced one, it is lifted:
+
+- once every Machine whose Fence carried the address has been unfenced
+  (core lets the Fence go after the Machine recovered past the fenced
+  epoch); or
+- `--address-fence-duration` (default 3 h, as long as provider-ceph's
+  blocklist entries) after the last Fence that carried it, unfenced or
+  not.
+
+A lifted attachment is announced again, and its Commit is accepted. The
+fenced Machine's own fenced epochs stay fenced for good.
+
+**Machines core does not fence.** A Machine on the lost host whose
+recovery policy is `Manual`, or one whose Fence is still to come, gets no
+Fence of its own, but the address fence of another Machine of that host
+cuts it off all the same: its guest is unreachable over the fabric while
+the suppression lasts. A `Wait` Machine is fenced, and core holds its
+Fence until an operator acts: the address suppression that Fence carries
+holds every other Machine of the host too, up to
+`--address-fence-duration`. When the host was not really lost (a
+partition that healed), an operator brings such a Machine back by:
+
+- recovering it (core's `compute.ectobase.dev/recover` annotation): its
+  next epoch is a new attachment, which no suppression covers; or
+- letting the Fences that carried the address go: their Unfence lifts
+  the suppression; or
+- waiting for `--address-fence-duration`.
+
+Until then the Machine's grant shows `Ready=False/Superseded`
+(`FENCED`, "its node … was fenced by address").
 
 ## RBAC
 
@@ -391,6 +473,39 @@ isolation sysctls and qdiscs, and the FDB every 10 s. A manual `tc` or
 - **No host firewall rule** (`nft` input drop on `br-*`) is installed,
   because the bridge's tc drop covers that. It was not verified rootless.
 
+## IPAM: leases and their lifetime
+
+- **One lease per interface.** Each Machine interface on a Network has a
+  `NetworkLease` named `<machine UID>.<interface>`, with its MAC, its IP
+  and its Machine's name. Every epoch's grant of the interface (a live
+  migration's target, a recovery's or an offline migration's next epoch)
+  is added to it, so the guest keeps its MAC and IP.
+- **The lease outlives its grants while its Machine wants it.** Core
+  prunes a recovered Machine's old grant (a Fence covers it) before it
+  prepares the next epoch's. The last grant's Release therefore keeps the
+  lease, without grants, while the Machine exists with that UID, is not
+  being deleted, and still has the interface on this Network (read
+  uncached). Otherwise it goes, with its address claims.
+- **Collection.** The Network controller (on the leader) drops the leases
+  without grants whose Machine no longer wants them: whenever the
+  Network or one of its leases changes, and every `--collect-interval`
+  (default 1 min) while it has such a lease. A deleted Machine's address
+  is free again within about that interval.
+- **MAC conflicts.** A Commit whose MAC another interface's live
+  attachment already has on the VNI (a Machine that requested its own
+  MAC) is refused as `CONFLICT` with a message starting `MACInUse:`. Core
+  shows it on the grant as `Ready=False/BindingConflict` with that
+  message, and retries it every resync interval.
+- **The backend's subjects.** The backend keeps one `FabricSubject` per
+  interface. It deletes the subjects whose Machine is gone (listed live,
+  every `--collect-interval`) and whose attachments are all withdrawn; a
+  Machine UID is never used again. Its verbs cost the same whatever the
+  number of interfaces: it keeps its routes indexed per key, and checks
+  and updates only a verb's own routes at its speaker. With 4,000
+  interfaces (in memory, `pkg/fabric`'s `TestResyncScales`), a Commit of
+  every one again, as the networkpoollet does each resync interval, takes
+  about 20 ms, and the backend's own resync as long.
+
 ## Leader election
 
 The controller's manager elects one leader with the Lease
@@ -402,7 +517,9 @@ leader runs, in this order:
 3. core's networkpoollet (with its own leader election disabled, so it
    never talks to a backend whose speaker is down).
 
-Followers run only the Network controller's watches. They run no speaker.
+The Network controller runs on the leader too (controller-runtime's
+leader election covers it). Followers only stand by: no controller, no
+speaker.
 
 **The token and Deposed.**
 
@@ -413,9 +530,15 @@ Followers run only the Network controller's watches. They run no speaker.
   leader stamps the token on every FabricSubject. The CRD refuses any
   write with a lower token, so from then on the old leader's writes are
   refused.
-- **Re-claiming.** The leader claims and reads every subject again every
-  `--resync-interval`. This adopts a subject that an old leader created
-  after the handover.
+- **Re-claiming.** Every `--resync-interval` the leader looks at every
+  subject again through an informer of the FabricSubjects (list and
+  watch). A subject the informer shows as the leader wrote it costs
+  nothing; any other (changed by another writer, created by an old leader
+  after the handover, or not yet in the informer) is read live, stamped
+  and adopted. A subject that cannot be decoded is skipped and logged
+  (`skipping a subject that cannot be decoded`): it keeps what the leader
+  had of it, its verbs are `Unavailable`, and every other subject is
+  served.
 - **Deposed.** A replica whose write a newer token refused logs reason
   `Deposed`, abandons its speaker and exits non-zero. systemd or
   Kubernetes restarts it as a follower.
@@ -503,12 +626,15 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   - withdraws the fenced epochs' routes for good (an Unfence lets new
     holders in, never the fenced ones back);
   - marks every attachment whose node is one of the addresses as
-    suppressed, so it is never originated again and its Commit is
-    `FENCED`.
+    suppressed, of every Machine: it is not originated and its Commit is
+    `FENCED`, until the Unfence of every Machine whose Fence carried the
+    address, or `--address-fence-duration` (see
+    [Address fencing](#address-fencing)).
 
   The other hosts drop their entries towards the lost host within moments
-  (276 ms in the end-to-end test). A host that comes back serves new
-  grants normally.
+  (276 ms in the end-to-end test, which keeps a Machine on the lost host
+  that only the address fence cuts off; deleting the Fence brought it
+  back 2.7 s later). A host that comes back serves new grants normally.
 - **The stale-route filter.** A reflector that dies without a
   NOTIFICATION leaves its routes at the hosts as stale. While another
   session keeps the agent synced, the agent ignores stale paths, so a
@@ -518,11 +644,18 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   running VMs keep their connectivity. The agent:
   - re-adopts its devices from `node.json`;
   - restarts the DHCP servers;
-  - sweeps marked devices of no attachment;
+  - sweeps marked devices of no attachment, but for a tap a VM still has
+    open (a queue attached): that one stays, with its VNI's devices, and
+    is logged as an error (`a tap of no attachment is in use by a VM`).
+    Its guest is one the host no longer knows (a lost or replaced
+    `node.json`): stop that VM, or attach its interface again;
   - reprograms the FDB once it is synced.
 
   An attachment it cannot plumb is logged and retried every 10 s, and it
   stops nothing else. One VNI that fails does not stop the others.
+  The end-to-end test restarts hostA's agent while a guest there is
+  pinged: 100 of 100 pings were answered, and every tap kept its ifindex
+  and its guard filters.
 - **DHCP.**
   - The lease is fixed at 24 h. It offers the leased address, the
     prefix, the MTU and the server identifier, but no router and no DNS.
@@ -560,8 +693,14 @@ The CRD also enforces these rules:
 - `spec.mtu` is 576–9000, and immutable (set, changed or removed: all are
   refused). The grants' contexts carry it.
 - a Network with leases cannot go: its finalizer
-  `evpn.ectobase.dev/network` holds it until the last lease is released,
-  then deletes its claims.
+  `evpn.ectobase.dev/network` holds it until the last lease is gone,
+  then deletes its claims. A lease stays while its Machine has the
+  interface on the Network (see [IPAM](#ipam-leases-and-their-lifetime)),
+  so deleting a Network that Machines still use leaves it `Terminating`
+  until the last of them is deleted or drops the interface. Meanwhile
+  Prepare takes no new interface on it, but takes the new grants of the
+  interfaces leased on it already: its Machines can still be recovered
+  and migrated.
 
 ## Known gaps
 
@@ -577,8 +716,9 @@ The CRD also enforces these rules:
 **Known gaps of the implementation:**
 
 - **Tombstones grow.** The agent's `node.json` keeps a tombstone per
-  detached attachment, and FabricSubjects (with their released
-  attachments) are never removed. Both grow with churn.
+  detached attachment, and a FabricSubject keeps its released attachments
+  while its Machine exists. Both grow with churn; a Machine's
+  FabricSubjects go once it is deleted.
 - **The uncommitted-grant gap.** A grant bound on a host before the host
   was lost, but not yet committed when its Fence came, is not suppressed
   by address. Its later Commit is accepted unless its epoch is fenced.
@@ -588,15 +728,21 @@ The CRD also enforces these rules:
 - **A stale route during a handover.** A Fence the new leader serves
   leaves the old leader's stale copy at the reflectors for up to 30 s
   (see [Leader election](#leader-election)).
-- **Recovery gets a new address.** A recovery whose old grant is released
-  before the new one is prepared gives the interface a new MAC and
-  address. A lease is per machine interface and goes with its last
-  grant.
 - **One queue count.** A tap's queue count is the agent's
   `--tap-queues`, not per interface.
 - **Requested MACs are not checked.** A host can bind any MAC for its own
   grants (a requested MAC wins over the lease's), provided no other
   subject has it on that VNI.
+- **Moving an interface to another Network.** A grant of an interface
+  still leased on another Network is held `Invalid`. The old lease goes
+  with the old Network's next collection once the Machine no longer has
+  the interface on it, but the held grant is looked at again only when
+  its generation changes.
+- **One network class per pool.** The poollet has one NetworkNode
+  endpoint (see [Deployment](#steps)).
+- **An address fence also cuts off Machines core did not fence** on the
+  lost host, for as long as it lasts (see
+  [Address fencing](#address-fencing)).
 - **A fixed VTEP.** `--vtep-address` may change only on a host without
   attachments.
 - **Old devices.** Devices made before the ifalias mark existed are not

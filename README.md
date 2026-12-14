@@ -10,13 +10,13 @@ by a Fence without the lost host's help.
 ## Binaries
 
 - **`ectobase-evpn-controller`** runs against central's kube-apiserver.
-  - On every replica: the `Network` controller (a VNI from `--vni-range`,
-    the MTU, a finalizer).
-  - On the elected leader only:
-    - the NetworkRuntime backend, which originates the fabric's EVPN
-      routes through an embedded, originate-only GoBGP speaker;
-    - core's networkpoollet, with this provider's hooks (IPAM leases and
-      the grant context `{vni, mac, ip, prefixLen, mtu}`).
+  Followers only stand by; the elected leader runs everything:
+  - the `Network` controller (a VNI from `--vni-range`, the MTU, a
+    finalizer, and the collection of leases whose Machine is gone);
+  - the NetworkRuntime backend, which originates the fabric's EVPN routes
+    through an embedded, originate-only GoBGP speaker;
+  - core's networkpoollet, with this provider's hooks (IPAM leases and
+    the grant context `{vni, mac, ip, prefixLen, mtu}`).
 - **`ectobase-evpn-rr`** is the route reflector, built on GoBGP. Run two.
   - It reflects only the controllers' routes.
   - It rejects every route a host sends.
@@ -39,10 +39,10 @@ The provider keeps the rest for itself:
 
 | Kind | Scope | Written by | What it is |
 |---|---|---|---|
-| `NetworkLease` | namespaced | controller | One per machine interface (machine UID + interface): its MAC and IP, and the grants holding it. |
+| `NetworkLease` | namespaced | controller | One per machine interface (machine UID + interface): its MAC and IP, its Machine's name, and the grants holding it. It stays while its Machine has the interface on the Network, grants or not, so a recovery keeps the address. |
 | `NetworkAddressClaim` | namespaced | controller | One per leased IP and MAC, named by the address. The apiserver then admits only one holder per address. |
 | `NetworkVNIClaim` | cluster | controller | One per VNI in use, named by the VNI. |
-| `FabricSubject` | controller's namespace | controller (leader) | The backend's durable state for one subject, stamped with the leader's token. |
+| `FabricSubject` | controller's namespace | controller (leader) | The backend's durable state for one subject, stamped with the leader's token. Deleted once its Machine is gone and its attachments are withdrawn. |
 | `FabricEpoch` | controller's namespace | controller (leader) | The `leader` counter that tokens are drawn from. |
 
 ## Using a Network
@@ -69,6 +69,13 @@ attachment: {className: evpn, ref: {apiGroup: evpn.ectobase.dev, kind: Network, 
   `min(spec.mtu, --fabric-mtu − 50)`, fixed at creation.
 - **What a guest may send:** only IPv4 from its leased address. IPv6,
   other static addresses and VLAN tags are dropped.
+- **Addresses stay with the Machine:** every epoch of an interface (a live
+  or offline migration, a recovery) gets the same MAC and IP, which go
+  only once the Machine is deleted or drops the interface.
+- **Deleting a Network** that Machines still use leaves it `Terminating`
+  until the last of them is deleted or drops the interface. Meanwhile no
+  new interface attaches to it, but its Machines can still be recovered
+  and migrated.
 
 ## Architecture
 
