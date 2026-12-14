@@ -288,6 +288,17 @@ shows committed may be unrouted while its host is fenced: check the
 FabricSubjects' `spec.addressFences` (an entry without `ended`) for the
 host's VTEP.
 
+**Held after a switch-over.** Only a fenced Machine's own next epoch on
+the host ends its address fences. A live migration's target, or a new
+Machine, of a subject that was not fenced, placed on a cut-off host that
+core does not quarantine, is accepted and held like any other attachment
+there: after the switch-over it stays unrouted until the fence ends.
+This can happen after a `PoolLost` (its hosts get no `LostAt`, so no
+quarantine) or for a `HostLost` host between the end of core's
+quarantine (3 h from `LostAt`) and the end of the fence (3 h from the
+later Fence). A grant condition that shows the held state (rather than a
+plain `Ready`) is a possible follow-up.
+
 A host loss costs one write per Fence, whatever the number of attachments
 on the host, and a repeated Fence writes nothing and keeps the fence's
 start time.
@@ -325,6 +336,11 @@ controller's log.
 An ended fence is kept (marked `ended`), so the same Fence repeated, by a
 retry or by core's re-fencing, cuts nothing off again; a Fence of a later
 epoch starts a new one. It goes with its FabricSubject.
+
+**Trust.** The host-alive rule trusts the binding's node: a compromised
+poollet that writes a forged node into a fenced Machine's new-epoch
+binding can end the address fence of another host (see
+[What a compromised host can and cannot do](#what-a-compromised-host-can-and-cannot-do)).
 
 The node is cut off while any Machine's address fence of it stands. An
 Unfence without a recovery ends nothing: core also unfences when a Fence
@@ -427,6 +443,11 @@ tenant roles.
 - report bindings (node, mac) for its own grants, which the backend
   originates. One limit applies: two subjects never share a MAC on one
   VNI (that Commit is CONFLICT).
+- through a compromised poollet, which reports the bindings: write a
+  forged node into a fenced Machine's new-epoch binding, and so end the
+  address fence of another (lost) host (see
+  [Address fencing](#address-fencing)). The binding's node is not checked
+  against the host that reported it.
 
 **It cannot:**
 
