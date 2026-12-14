@@ -63,6 +63,10 @@ const (
 	DefaultGracefulRestartTime = 30
 	DefaultHoldTime            = 9
 	DefaultKeepalive           = 3
+	// DefaultAddressFenceDuration is how long an address fence cuts off the
+	// attachments of subjects other than the fenced one, at most: as long
+	// as provider-ceph's blocklist entries last.
+	DefaultAddressFenceDuration = 3 * time.Hour
 )
 
 // Options configure the controller.
@@ -95,6 +99,9 @@ type Options struct {
 	// looks at their Machines again, and how often the backend deletes the
 	// FabricSubjects of gone Machines. Default DefaultCollectInterval.
 	CollectInterval time.Duration
+	// AddressFenceDuration bounds an address fence (fabric.Config). Default
+	// DefaultAddressFenceDuration.
+	AddressFenceDuration time.Duration
 	// DisableLeaderElection turns leader election off (tests).
 	DisableLeaderElection bool
 	// MetricsBindAddress; "0" or empty disables metrics.
@@ -307,6 +314,7 @@ func (l *leader) Start(ctx context.Context) error {
 		Originator: sp, ResyncInterval: o.ResyncInterval, Log: o.Log.With("component", "backend"),
 		Leading:  l.leading,
 		Machines: l.machineUIDs, GCInterval: o.CollectInterval,
+		AddressFenceDuration: o.AddressFenceDuration,
 	})
 	if err != nil {
 		return err

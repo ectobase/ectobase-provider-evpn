@@ -31,10 +31,20 @@ type FabricAttachment struct {
 	// stays a no-op (ERI §7.4).
 	// +optional
 	Released bool `json:"released,omitempty"`
-	// Suppressed: a Fence cut its node off by address (host_addresses). It
-	// is never originated again, and its Commit is FENCED.
+	// Suppressed: a Fence cut its node off by address (host_addresses).
+	// While it is, it is not originated, and its Commit is FENCED. It is
+	// lifted once every subject in SuppressedBy is unfenced, or the
+	// backend's address-fence duration after SuppressedAt.
 	// +optional
 	Suppressed bool `json:"suppressed,omitempty"`
+	// SuppressedBy are the keys (machine_id/interface) of the fenced
+	// subjects whose Fences carried the node's address.
+	// +optional
+	// +listType=set
+	SuppressedBy []string `json:"suppressedBy,omitempty"`
+	// SuppressedAt is when the last of those Fences suppressed it.
+	// +optional
+	SuppressedAt *metav1.Time `json:"suppressedAt,omitempty"`
 	// Fenced: a Fence revoked it (its epoch was at or below the watermark).
 	// It is never originated again, an Unfence included, and its Commit is
 	// FENCED.

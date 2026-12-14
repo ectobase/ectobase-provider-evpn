@@ -93,9 +93,24 @@ spec:
                       type: boolean
                     suppressed:
                       description: |-
-                        Suppressed: a Fence cut its node off by address (host_addresses). It
-                        is never originated again, and its Commit is FENCED.
+                        Suppressed: a Fence cut its node off by address (host_addresses).
+                        While it is, it is not originated, and its Commit is FENCED. It is
+                        lifted once every subject in SuppressedBy is unfenced, or the
+                        backend's address-fence duration after SuppressedAt.
                       type: boolean
+                    suppressedAt:
+                      description: SuppressedAt is when the last of those Fences suppressed
+                        it.
+                      format: date-time
+                      type: string
+                    suppressedBy:
+                      description: |-
+                        SuppressedBy are the keys (machine_id/interface) of the fenced
+                        subjects whose Fences carried the node's address.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: set
                     vni:
                       description: VNI is its Network's.
                       format: int32

@@ -247,8 +247,9 @@ func TestFenceByHostAddress(t *testing.T) {
 	must(t, commitOther("o2", 2, nodeB))
 	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
 	must(t, err)
-	if err := commitOther("o1", 1, nodeA); err == nil {
-		t.Fatal("Unfence of another subject brought a suppressed attachment back")
+	// The Unfence lifts the suppression, but o1 is superseded by o2.
+	if err := commitOther("o1", 1, nodeA); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+		t.Fatalf("the superseded attachment's Commit after the Unfence: %v, want STALE_EPOCH", err)
 	}
 }
 
@@ -489,4 +490,72 @@ func TestCommitRefusesAMACAnotherSubjectUses(t *testing.T) {
 	if err := commitOther("m2", "o1", 10001); err != nil {
 		t.Fatalf("Commit of the MAC once the other subject's attachment was withdrawn: %v", err)
 	}
+}
+
+// suppressedPair commits m1's a1 and m2's o1 on nodeA and fences m1 up to
+// epoch 1 with nodeA's address: o1 is suppressed.
+func suppressedPair(t *testing.T, b *Backend, rec *recorder) (commitOther func() error) {
+	t.Helper()
+	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
+	otherCtx := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
+	commitOther = func() error {
+		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
+			AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: otherCtx, Node: nodeA, Mac: "02:ec:00:00:00:02",
+		})
+		return err
+	}
+	must(t, commit(b, "a1", 1, active, nodeA))
+	must(t, commitOther())
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{nodeA}})
+	must(t, err)
+	expectRoutes(t, rec)
+	if err := commitOther(); eristatus.Reason(err) != eristatus.ReasonFenced {
+		t.Fatalf("the other subject's Commit on the fenced node: %v, want FENCED", err)
+	}
+	return commitOther
+}
+
+var otherRoute = routes.Route{Kind: routes.MACIP, VNI: 10001, Node: nodeA, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", LocalPref: routes.PrefActive, Epoch: 1}
+
+// TestAnAddressFenceLiftsWithItsUnfence (final review I3): the address
+// suppression of another subject's attachment lasts until every subject
+// whose Fence carried the address is unfenced; the fenced subject's own
+// attachment stays fenced.
+func TestAnAddressFenceLiftsWithItsUnfence(t *testing.T) {
+	b, _, rec := newBackend(t)
+	commitOther := suppressedPair(t, b, rec)
+	third := &corev1alpha1.NetworkSubject{MachineId: "m3", Interface: "eth0"}
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: third, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{nodeA}})
+	must(t, err)
+	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
+	must(t, err)
+	if err := commitOther(); eristatus.Reason(err) != eristatus.ReasonFenced {
+		t.Fatalf("Commit while m3's Fence still carries the address: %v, want FENCED", err)
+	}
+	expectRoutes(t, rec)
+	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: third})
+	must(t, err)
+	expectRoutes(t, rec, otherRoute)
+	must(t, commitOther())
+	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
+		t.Fatalf("the fenced subject's own Commit after the Unfence: %v, want FENCED", err)
+	}
+}
+
+// TestAnAddressFenceExpires (final review I3): the address suppression
+// lasts AddressFenceDuration since the last Fence that carried the
+// address, Unfence or not.
+func TestAnAddressFenceExpires(t *testing.T) {
+	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	b, err := New(context.Background(), Config{Store: st, Originator: rec, AddressFenceDuration: 3 * time.Hour, Now: func() time.Time { return now }})
+	must(t, err)
+	commitOther := suppressedPair(t, b, rec)
+	now = now.Add(3*time.Hour - time.Second)
+	b.resync(context.Background())
+	expectRoutes(t, rec)
+	now = now.Add(2 * time.Second)
+	b.resync(context.Background())
+	expectRoutes(t, rec, otherRoute)
+	must(t, commitOther())
 }

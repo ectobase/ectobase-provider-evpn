@@ -66,8 +66,14 @@ func TestFlags(t *testing.T) {
 	if o.Speaker.ReceiveOnly {
 		t.Fatalf("speaker %+v: receive-only", o.Speaker)
 	}
+	if o.AddressFenceDuration != 3*time.Hour || o.CollectInterval != controller.DefaultCollectInterval {
+		t.Fatalf("address fence duration %v, collect interval %v; want 3h and the default", o.AddressFenceDuration, o.CollectInterval)
+	}
 	ok := []string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}
 	with := func(extra ...string) []string { return append(slices.Clone(ok), extra...) }
+	if c, err := parseFlags(with("--address-fence-duration=30m", "--collect-interval=10s")); err != nil || c.options.AddressFenceDuration != 30*time.Minute || c.options.CollectInterval != 10*time.Second {
+		t.Fatalf("--address-fence-duration, --collect-interval: %+v, %v", c, err)
+	}
 	if c, err := parseFlags(with("--asn=4200000001")); err != nil || c.options.Speaker.ASN != 4200000001 {
 		t.Fatalf("a four-octet AS: %+v, %v", c, err)
 	}

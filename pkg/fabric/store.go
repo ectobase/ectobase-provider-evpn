@@ -54,9 +54,9 @@ func (s *Subject) clone() *Subject {
 		out.Tracker = &subject.SubjectState{}
 		_ = json.Unmarshal(b, out.Tracker)
 	}
-	out.Attachments = maps.Clone(s.Attachments)
-	if out.Attachments == nil {
-		out.Attachments = map[string]evpnv1alpha1.FabricAttachment{}
+	out.Attachments = make(map[string]evpnv1alpha1.FabricAttachment, len(s.Attachments))
+	for id, a := range s.Attachments {
+		out.Attachments[id] = *a.DeepCopy()
 	}
 	return &out
 }
@@ -91,7 +91,8 @@ func same(a, b *Subject) bool {
 	for id, x := range a.Attachments {
 		y, ok := b.Attachments[id]
 		if !ok || x.Epoch != y.Epoch || x.Node != y.Node || x.MAC != y.MAC || x.IP != y.IP || x.VNI != y.VNI ||
-			string(x.Context) != string(y.Context) || x.Released != y.Released || x.Suppressed != y.Suppressed || x.Fenced != y.Fenced {
+			string(x.Context) != string(y.Context) || x.Released != y.Released || x.Suppressed != y.Suppressed || x.Fenced != y.Fenced ||
+			!slices.Equal(x.SuppressedBy, y.SuppressedBy) || !x.SuppressedAt.Equal(y.SuppressedAt) {
 			return false
 		}
 	}

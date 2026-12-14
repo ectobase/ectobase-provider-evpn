@@ -27,6 +27,8 @@ type index struct {
 	macip   map[string]map[string]routes.Route
 	imet    map[string]*counted
 	macs    map[vniMAC]map[string]int
+	// suppressed are the keys of the subjects with a suppressed attachment.
+	suppressed map[string]bool
 }
 
 // counted is an IMET route and how many MAC/IP routes call for it.
@@ -43,7 +45,7 @@ type vniMAC struct {
 func newIndex() *index {
 	return &index{
 		subjects: map[string]*Subject{}, routes: map[string][]routes.Route{}, desired: map[string]routes.Route{},
-		macip: map[string]map[string]routes.Route{}, imet: map[string]*counted{}, macs: map[vniMAC]map[string]int{},
+		macip: map[string]map[string]routes.Route{}, imet: map[string]*counted{}, macs: map[vniMAC]map[string]int{}, suppressed: map[string]bool{},
 	}
 }
 
@@ -78,8 +80,14 @@ func (x *index) set(key string, s *Subject) []string {
 	}
 	delete(x.routes, key)
 	delete(x.subjects, key)
+	delete(x.suppressed, key)
 	if s != nil {
 		x.subjects[key] = s
+		for _, a := range s.Attachments {
+			if a.Suppressed {
+				x.suppressed[key] = true
+			}
+		}
 		rs := s.routes()
 		if len(rs) > 0 {
 			x.routes[key] = rs
