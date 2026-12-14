@@ -169,8 +169,9 @@ func TestPrepareRefuses(t *testing.T) {
 	newNetwork(t, c, ns, "red", "10.20.0.0/24")
 	waitNetwork(t, c, ns, "red", "Ready", ready)
 	prepare(t, h, grant(ns, "blue", "m1", "eth0", 1))
-	if _, err := h.Prepare(context.Background(), grant(ns, "red", "m1", "eth0", 2)); !errors.Is(err, poollet.ErrInvalid) {
-		t.Fatalf("the subject on another network: %v, want ErrInvalid", err)
+	// Retried, not held: the blue grant may be released, the interface moved.
+	if _, err := h.Prepare(context.Background(), grant(ns, "red", "m1", "eth0", 2)); err == nil || errors.Is(err, poollet.ErrInvalid) {
+		t.Fatalf("the subject on another network, held by a grant: %v, want a transient error", err)
 	}
 }
 

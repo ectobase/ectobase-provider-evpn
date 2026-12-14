@@ -29,12 +29,26 @@ import (
 type fakeMachines struct {
 	mu   sync.Mutex
 	gone map[string]bool
+	// on, when set for a Machine, is the Network its interface is on now.
+	on map[string]string
 }
 
 func (f *fakeMachines) Wants(_ context.Context, l *evpnv1alpha1.NetworkLease) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if n, ok := f.on[l.Spec.MachineID]; ok && n != l.Spec.Network {
+		return false, nil
+	}
 	return !f.gone[l.Spec.MachineID], nil
+}
+
+func (f *fakeMachines) move(machineID, network string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.on == nil {
+		f.on = map[string]string{}
+	}
+	f.on[machineID] = network
 }
 
 func (f *fakeMachines) remove(machineID string) {
@@ -198,4 +212,39 @@ func TestADeletedNetworkStillTakesItsMachinesNewGrants(t *testing.T) {
 		t.Fatalf("a new subject on a Network being deleted: %v, want ErrInvalid", err)
 	}
 	expectNothingLeased(t, c, ns, "m2", "eth0")
+}
+
+// TestAnInterfaceMovesToAnotherNetwork (re-review m3): a Machine's
+// interface moved from blue to red. While a grant still holds the blue
+// lease, red's Prepare is retried (not held Invalid); once the blue lease
+// has no grant and the Machine no longer wants it there, red's Prepare
+// drops it, with its claims, and leases the interface on red.
+func TestAnInterfaceMovesToAnotherNetwork(t *testing.T) {
+	h, machines, c, ns := collecting(t, VNIRange{First: 550, Last: 559})
+	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	waitNetwork(t, c, ns, "blue", "Ready", ready)
+	newNetwork(t, c, ns, "red", "10.20.0.0/24")
+	waitNetwork(t, c, ns, "red", "Ready", ready)
+	e1 := machineGrant(ns, "blue", "m1", "eth0", 1)
+	prepare(t, h, e1)
+	machines.move("m1", "red")
+	e2 := machineGrant(ns, "red", "m1", "eth0", 2)
+	if _, err := h.Prepare(context.Background(), e2); err == nil || errors.Is(err, poollet.ErrInvalid) {
+		t.Fatalf("Prepare on red while a grant holds the blue lease: %v, want a transient error", err)
+	}
+	if err := h.Release(context.Background(), e1); err != nil {
+		t.Fatal(err)
+	}
+	if got := prepare(t, h, e2); got.IP != "10.20.0.2" {
+		t.Fatalf("the interface on red: %+v, want 10.20.0.2", got)
+	}
+	lease := &evpnv1alpha1.NetworkLease{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, lease); err != nil || lease.Spec.Network != "red" {
+		t.Fatalf("lease %+v, %v: want it on red", lease.Spec, err)
+	}
+	for _, cl := range claimsOf(t, c, ns, "m1", "eth0") {
+		if cl.Spec.Network != "red" {
+			t.Fatalf("claim %s of blue left", cl.Name)
+		}
+	}
 }

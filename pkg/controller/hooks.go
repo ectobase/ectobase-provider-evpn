@@ -101,6 +101,14 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	}
 	lease := &evpnv1alpha1.NetworkLease{}
 	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease)
+	if err == nil && !leasedOn(lease, n) {
+		// The interface moved here from another Network (or an earlier one
+		// of this name): its old lease goes first.
+		if err := h.leave(ctx, lease, n); err != nil {
+			return nil, err
+		}
+		err = apierrors.NewNotFound(evpnv1alpha1.GroupVersion.WithResource("networkleases").GroupResource(), lease.Name)
+	}
 	if apierrors.IsNotFound(err) && !n.DeletionTimestamp.IsZero() {
 		// A Network being deleted takes no new subject; one leased on it
 		// already (a recovery, a migration) gets its new grant.
@@ -117,8 +125,8 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	if err != nil {
 		return nil, err
 	}
-	if lease.Spec.Network != n.Name || !slices.ContainsFunc(lease.OwnerReferences, func(o metav1.OwnerReference) bool { return o.UID == n.UID }) {
-		return nil, fmt.Errorf("%w: interface %s is leased on network %s, not on this one (uid %s)", poollet.ErrInvalid, iface, lease.Spec.Network, n.UID)
+	if !leasedOn(lease, n) {
+		return nil, fmt.Errorf("interface %s was leased on network %s meanwhile, not on this one (uid %s): retried", iface, lease.Spec.Network, n.UID)
 	}
 	machine := g.Labels[runtimev1alpha1.LabelMachine]
 	if !slices.Contains(lease.Spec.Grants, string(g.UID)) || lease.Spec.Machine == "" && machine != "" {
@@ -466,4 +474,40 @@ func (h *Hooks) collect(ctx context.Context, lease *evpnv1alpha1.NetworkLease) (
 		log.FromContext(ctx).Info("dropped a lease without grants: its Machine no longer wants it", "lease", lease.Name, "machine", lease.Spec.Machine, "ip", lease.Spec.IP, "mac", lease.Spec.MAC)
 	}
 	return dropped, err
+}
+
+// leasedOn reports whether lease is one of Network n: its name and its
+// owner's UID.
+func leasedOn(lease *evpnv1alpha1.NetworkLease, n *evpnv1alpha1.Network) bool {
+	return lease.Spec.Network == n.Name && slices.ContainsFunc(lease.OwnerReferences, func(o metav1.OwnerReference) bool { return o.UID == n.UID })
+}
+
+// leave drops the subject's lease of another Network than n (an interface
+// moved to n), with its claims, at the version read. While a grant still
+// holds it (the old Network's grant is not released yet), or its Machine
+// still has the interface on that Network, it stays, and the error is
+// transient: Prepare is retried, not held. A lease of an earlier Network
+// of n's name (another UID) is dead once it has no grant.
+func (h *Hooks) leave(ctx context.Context, lease *evpnv1alpha1.NetworkLease, n *evpnv1alpha1.Network) error {
+	if len(lease.Spec.Grants) > 0 {
+		return fmt.Errorf("interface %s is leased on network %s, held by grants %v: retried once they are released", lease.Spec.Interface, lease.Spec.Network, lease.Spec.Grants)
+	}
+	if lease.Spec.Network != n.Name {
+		wanted, err := h.wanted(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if wanted {
+			return fmt.Errorf("interface %s is leased on network %s, which its Machine still has it on: retried", lease.Spec.Interface, lease.Spec.Network)
+		}
+	}
+	dropped, err := h.drop(ctx, lease)
+	if err != nil {
+		return err
+	}
+	if !dropped {
+		return fmt.Errorf("the lease of interface %s on network %s changed meanwhile: retried", lease.Spec.Interface, lease.Spec.Network)
+	}
+	log.FromContext(ctx).Info("dropped the lease of an interface that moved to another network", "lease", lease.Name, "from", lease.Spec.Network, "to", n.Name)
+	return nil
 }

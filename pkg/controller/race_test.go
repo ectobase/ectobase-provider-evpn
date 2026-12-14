@@ -108,10 +108,11 @@ func TestPrepareRacingANetworkRecreation(t *testing.T) {
 	expectNothingLeased(t, c, ns, "m1", "eth0")
 }
 
-// TestPrepareRefusesALeaseOfAnotherNetworkOfTheName: a lease is the
-// Network's by owner as well as by name: one left by an earlier Network of
-// the same name is not this one's.
-func TestPrepareRefusesALeaseOfAnotherNetworkOfTheName(t *testing.T) {
+// TestPrepareReplacesALeaseOfAnotherNetworkOfTheName: a lease is the
+// Network's by owner as well as by name: one left without grants by an
+// earlier Network of the same name is dropped, and the subject leased
+// on this one (re-review m3; it was held Invalid for good).
+func TestPrepareReplacesALeaseOfAnotherNetworkOfTheName(t *testing.T) {
 	h, c, ns := hooksFor(t)
 	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
 	n := waitNetwork(t, c, ns, "blue", "Ready", ready)
@@ -124,8 +125,9 @@ func TestPrepareRefusesALeaseOfAnotherNetworkOfTheName(t *testing.T) {
 	if err := c.Create(context.Background(), lease); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
-		t.Fatalf("Prepare on an earlier blue's lease: %v, want ErrInvalid", err)
+	prepare(t, h, grant(ns, "blue", "m1", "eth0", 1))
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(lease), lease); err != nil || lease.OwnerReferences[0].UID != n.UID {
+		t.Fatalf("lease %+v, %v: want it of this blue", lease.OwnerReferences, err)
 	}
 }
 
