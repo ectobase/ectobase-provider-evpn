@@ -275,14 +275,18 @@ These come from the poollet's `--storage-address`. The backend records an
 address fence of each address in the fenced Machine's FabricSubject
 (`spec.addressFences`: the node, the fenced epoch, the time of its first
 Fence). While one stands for a node, every attachment on that node, of
-every Machine, not only the fenced one, is cut off:
+every Machine, not only the fenced one, is cut off: its routes are not
+originated.
 
-- its routes are not originated;
-- its Commit is `Unavailable`, which core retries with backoff, so the
-  grant keeps its `Ready` condition and is committed again once the fence
-  ends (not `FENCED`, which core would hold as `Superseded` for good). A
-  new attachment on that node waits the same way: core quarantines a lost
-  host for as long anyway.
+**A Commit on a cut-off node is accepted and held.** It is stored, and
+core shows the grant `Ready` and committed (`status.committedEpoch`), but
+its route goes out only when the node's last address fence ends, at once
+and without core's help. The alternatives were rejected: `FENCED` would
+hold the grant as `Superseded` for good, and `Unavailable` would leave
+the comeback to core's backoff (up to about 16 min). So a grant that core
+shows committed may be unrouted while its host is fenced: check the
+FabricSubjects' `spec.addressFences` (an entry without `ended`) for the
+host's VTEP.
 
 A host loss costs one write per Fence, whatever the number of attachments
 on the host, and a repeated Fence writes nothing and keeps the fence's
@@ -301,15 +305,26 @@ fence does not include the VTEP of a fenced attachment`). The ERI's
 FenceResponse has no field to carry it, so it shows only in the
 controller's log.
 
-**An address fence is bounded.** Each fenced Machine's address fence of a
-node ends:
+**An address fence is bounded.** It ends:
 
+- **when the host proves alive:** a fenced Machine's next epoch (above its
+  fenced epoch) is committed on the fenced node. Its binding came from
+  that host's poollet after the Fence, so the host runs, and **every**
+  address fence of that node ends at once (log: `a host cut off by an
+  address fence is alive`). This is what happens after a `PoolLost`,
+  whose hosts are not quarantined and whose Machines recover back onto
+  them, and after a `HostLost` whose host returns before
+  `--address-fence-duration`; or
 - once that Machine was unfenced **and** has a live attachment above the
-  fenced epoch: it recovered (or migrated) to another host and core let
-  its Fence go. Whichever comes last, the Unfence or the next epoch's
-  Commit, ends it; or
+  fenced epoch elsewhere: it recovered to another host and core let its
+  Fence go. Whichever comes last, the Unfence or the next epoch's Commit,
+  ends that Machine's fence; or
 - `--address-fence-duration` (default 3 h, as long as provider-ceph's
   blocklist entries) after its first Fence.
+
+An ended fence is kept (marked `ended`), so the same Fence repeated, by a
+retry or by core's re-fencing, cuts nothing off again; a Fence of a later
+epoch starts a new one. It goes with its FabricSubject.
 
 The node is cut off while any Machine's address fence of it stands. An
 Unfence without a recovery ends nothing: core also unfences when a Fence
@@ -328,13 +343,14 @@ the host too, up to `--address-fence-duration`. When the host was not
 really lost (a partition that healed), an operator brings such a Machine
 back by:
 
-- recovering it (core's `compute.ectobase.dev/recover` annotation): its
-  next epoch is a new attachment on another host; or
-- recovering the fenced Machines and letting their Fences go; or
+- recovering a fenced Machine of the host back onto it (its next epoch
+  there ends the host's address fences), or recovering such a Machine
+  elsewhere: its next epoch is a new attachment on another host; or
+- recovering the fenced Machines elsewhere and letting their Fences go;
+  or
 - waiting for `--address-fence-duration`.
 
-Meanwhile its grant stays `Ready`, and its Commits are retried
-(`Unavailable`, "its node … is cut off by an address fence").
+Meanwhile its grant stays `Ready` and committed, held unrouted.
 
 ## RBAC
 
@@ -651,16 +667,19 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   - withdraws the fenced epochs' routes for good (an Unfence lets new
     holders in, never the fenced ones back);
   - marks every attachment whose node is one of the addresses as
-    cut off, of every Machine: it is not originated and its Commit is
-    `Unavailable` (retried), until every Machine whose Fence carried the
-    address recovered and was unfenced, or `--address-fence-duration`
+    cut off, of every Machine: it is not originated (a Commit there is
+    accepted and held), until a fenced Machine's next epoch is committed
+    on the host (it lives), every Machine whose Fence carried the address
+    recovered elsewhere and was unfenced, or `--address-fence-duration`
     (see [Address fencing](#address-fencing)).
 
   The other hosts drop their entries towards the lost host within moments
-  (274 ms in the end-to-end test, which keeps a Machine on the lost host
-  that only the address fence cuts off; once the fenced Machine recovered
-  to the other host, deleting its Fence brought it back 2.7 s later). A
-  host that comes back serves new grants once its address fences end.
+  (275 ms in the end-to-end test, which keeps a Machine on the lost host
+  that only the address fence cuts off; when the fenced Machine recovered
+  back onto that host, it was back 2.5 s later, its Fence still
+  standing). A host that comes back serves new grants at once: they are
+  held until its address fences end, and the first fenced Machine that
+  recovers there ends them.
 - **The stale-route filter.** A reflector that dies without a
   NOTIFICATION leaves its routes at the hosts as stale. While another
   session keeps the agent synced, the agent ignores stale paths, so a
