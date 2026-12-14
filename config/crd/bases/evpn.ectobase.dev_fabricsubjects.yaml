@@ -60,6 +60,13 @@ spec:
                   description: FabricAddressFence is one node address a subject's
                     Fence cut off.
                   properties:
+                    ended:
+                      description: |-
+                        Ended: the fence ended (its subject recovered after its Unfence, its
+                        node proved alive, or it expired). It is kept, so that the same Fence
+                        repeated (up to UpTo) does not cut the node off again; a Fence of a
+                        later epoch starts a new one. It goes with its FabricSubject.
+                      type: boolean
                     node:
                       description: Node is the address (an attachment's node, its
                         VTEP).

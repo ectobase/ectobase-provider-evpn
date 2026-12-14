@@ -107,7 +107,7 @@ func same(a, b *Subject) bool {
 		return false
 	}
 	for n, x := range a.AddressFences {
-		if y, ok := b.AddressFences[n]; !ok || x.UpTo != y.UpTo || !x.Since.Equal(&y.Since) || x.Unfenced != y.Unfenced {
+		if y, ok := b.AddressFences[n]; !ok || x.UpTo != y.UpTo || !x.Since.Equal(&y.Since) || x.Unfenced != y.Unfenced || x.Ended != y.Ended {
 			return false
 		}
 	}

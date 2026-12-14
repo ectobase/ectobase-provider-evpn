@@ -13,9 +13,11 @@
 // A Fence withdraws every route of the subject at or below its epoch, for
 // good, and, with host_addresses, records an address fence of each in the
 // fenced subject: while one stands for a node, no attachment on it is
-// originated (hosts never originate, so this cuts a lost host off). An
-// address fence ends once its subject was unfenced and recovered, or
-// Config.AddressFenceDuration after its first Fence.
+// originated (hosts never originate, so this cuts a lost host off), and a
+// Commit there is held. An address fence ends once its subject was
+// unfenced and recovered elsewhere, once a fenced subject's later epoch is
+// committed on the node (the host lives), or Config.AddressFenceDuration
+// after its first Fence.
 //
 // One backend writes at a time: the leader's, with its leader token
 // (NextLeaderToken). New stamps the token on every stored subject before
@@ -485,6 +487,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 		return nil, status.Errorf(codes.InvalidArgument, "epoch %d does not fit the MAC Mobility sequence number", req.GetEpoch())
 	}
 	want := evpnv1alpha1.FabricAttachment{ID: id, Epoch: req.GetEpoch(), Node: node.String(), MAC: mac, IP: gctx.IP, VNI: int32(gctx.VNI), Context: req.GetContext()}
+	alive := false
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
 		if a, ok := s.Attachments[id]; ok && a.Fenced {
 			return eristatus.Fenced("attachment %s at epoch %d was fenced", id, a.Epoch)
@@ -492,11 +495,14 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 		if err := t.Acquire(s.Key(), id, req.GetEpoch(), mode); err != nil {
 			return err
 		}
-		// Cut off by another subject's address fence, for now: retried (core
-		// backs off on Unavailable), and committed once the fence lifts.
-		// FENCED would hold the grant for good.
-		if b.x.cutOff(want.Node) {
-			return status.Errorf(codes.Unavailable, "attachment %s: its node %s is cut off by an address fence (a lost host's), until the fenced Machines recovered and were unfenced, or for at most %v", id, want.Node, b.cfg.AddressFenceDuration)
+		// On a node an address fence cuts off, the Commit is accepted and
+		// held: not originated until the node's last fence ends (FENCED
+		// would hold the grant for good; Unavailable would leave it to core's
+		// backoff). One above the subject's own fenced epoch of that node
+		// was bound by that host's poollet after the Fence: the host lives,
+		// and every address fence of the node ends (alive).
+		if f, ok := s.AddressFences[want.Node]; ok && want.Epoch > f.UpTo && b.x.cutOff(want.Node) {
+			alive = true
 		}
 		if a, ok := s.Attachments[id]; ok {
 			if a.Epoch != want.Epoch || a.Node != want.Node || a.MAC != want.MAC || string(a.Context) != string(want.Context) {
@@ -514,6 +520,11 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 	})
 	if err != nil {
 		return nil, err
+	}
+	if alive {
+		if err := b.endNode(ctx, want.Node, machineID+"/"+iface); err != nil {
+			return nil, err
+		}
 	}
 	return &networkruntimev1alpha1.CommitResponse{}, nil
 }
@@ -574,13 +585,15 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 // Fence revokes the subject's holders up to up_to_epoch, withdrawing their
 // routes, and, with host_addresses, records an address fence of each in
 // the subject: while one stands, every attachment on that node, of every
-// subject, is cut off (not originated; its Commit Unavailable). Hosts
-// never originate, so this cuts a lost host off. It costs the fenced
+// subject, is cut off: not originated (a Commit there is accepted and
+// held). Hosts never originate, so this cuts a lost host off. It costs the fenced
 // subject's one write, whatever the number of attachments on the node, and
 // a repeated Fence writes nothing and keeps the fence's start time. The
 // address fence ends once the subject, unfenced, has a live attachment
 // above the fenced epoch (it recovered), or Config.AddressFenceDuration
-// after it began.
+// after it began. Every address fence of a node ends once a fenced
+// subject commits a later epoch on that node: the host lives. An ended
+// fence is kept: the same Fence repeated does not cut the node off again.
 func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRequest) (*networkruntimev1alpha1.FenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -610,7 +623,10 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 		}
 		for n := range nodes {
 			f, ok := s.AddressFences[n]
-			if !ok {
+			switch {
+			case ok && f.Ended && upTo <= f.UpTo:
+				continue // that fence ended: repeated, it cuts nothing off again
+			case !ok || f.Ended:
 				f = evpnv1alpha1.FabricAddressFence{Node: n, Since: metav1.NewTime(b.cfg.Now().UTC().Truncate(time.Second))}
 			}
 			f.UpTo, f.Unfenced = max(f.UpTo, upTo), false
@@ -648,12 +664,13 @@ func (b *Backend) missed(s *Subject, upTo int64, nodes map[string]bool, addrs []
 // the lost host is no less lost.
 func liftRecovered(s *Subject) {
 	for n, f := range s.AddressFences {
-		if !f.Unfenced {
+		if !f.Unfenced || f.Ended {
 			continue
 		}
 		for _, a := range s.Attachments {
 			if a.Epoch > f.UpTo && !a.Released && !a.Fenced {
-				delete(s.AddressFences, n)
+				f.Ended = true
+				s.AddressFences[n] = f
 				break
 			}
 		}
@@ -696,8 +713,9 @@ func (b *Backend) expire(ctx context.Context) error {
 		}
 		next := cur.clone()
 		for n, f := range next.AddressFences {
-			if !now.Before(f.Since.Add(b.cfg.AddressFenceDuration)) {
-				delete(next.AddressFences, n)
+			if !f.Ended && !now.Before(f.Since.Add(b.cfg.AddressFenceDuration)) {
+				f.Ended = true
+				next.AddressFences[n] = f
 				b.cfg.Log.Info("an address fence expired", "subject", k, "node", n, "since", f.Since.Time)
 			}
 		}
@@ -721,8 +739,10 @@ func (b *Backend) expire(ctx context.Context) error {
 // collectable reports whether s holds nothing live: every attachment is
 // withdrawn, and no address fence of it stands.
 func collectable(s *Subject) bool {
-	if len(s.AddressFences) > 0 {
-		return false // it cuts a lost host off until it ends
+	for _, f := range s.AddressFences {
+		if !f.Ended {
+			return false // it cuts a lost host off until it ends
+		}
 	}
 	for _, a := range s.Attachments {
 		if !a.Released {
@@ -777,4 +797,41 @@ func (b *Backend) collect(ctx context.Context) {
 		b.x.set(k, nil)
 		b.cfg.Log.Info("deleted the subject of a gone Machine: its attachments were all withdrawn", "subject", k)
 	}
+}
+
+// endNode ends every address fence of node: a Commit of subject evidence
+// above its own fenced epoch there showed the host alive (its poollet
+// bound the new epoch after the Fence). That subject's own fence ends
+// last, so a failed write leaves the evidence for the retried Commit.
+// One write per subject with a standing fence of the node.
+func (b *Backend) endNode(ctx context.Context, node, evidence string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.leading(); err != nil {
+		return status.Errorf(codes.Unavailable, "%v", err)
+	}
+	keys := slices.Sorted(maps.Keys(b.x.fenced[node]))
+	keys = append(slices.DeleteFunc(keys, func(k string) bool { return k == evidence }), evidence)
+	var changed []string
+	for _, k := range keys {
+		cur := b.x.subjects[k]
+		if cur == nil {
+			continue
+		}
+		f, ok := cur.AddressFences[node]
+		if !ok || f.Ended {
+			continue
+		}
+		next := cur.clone()
+		f.Ended = true
+		next.AddressFences[node] = f
+		c, err := b.store(ctx, next)
+		if err != nil {
+			_ = b.refresh(ctx, k)
+			return status.Errorf(codes.Unavailable, "ending the address fence of %s by subject %s: %v", node, k, err)
+		}
+		changed = append(changed, c...)
+	}
+	b.cfg.Log.Info("a host cut off by an address fence is alive: a fenced Machine's next epoch was committed there; its address fences ended", "node", node, "subject", evidence)
+	return b.enforce(ctx, changed)
 }

@@ -24,8 +24,11 @@ import (
 //     address fence is not originated.
 type index struct {
 	subjects map[string]*Subject
-	// routes are each subject's MAC/IP routes, as indexed.
+	// routes are each subject's MAC/IP routes, as originated; live are
+	// all of them, those held on a cut-off node included (macs counts
+	// those: a held attachment keeps its MAC).
 	routes  map[string][]routes.Route
+	live    map[string][]routes.Route
 	desired map[string]routes.Route
 	macip   map[string]map[string]routes.Route
 	imet    map[string]*counted
@@ -49,7 +52,7 @@ type vniMAC struct {
 
 func newIndex() *index {
 	return &index{
-		subjects: map[string]*Subject{}, routes: map[string][]routes.Route{}, desired: map[string]routes.Route{},
+		subjects: map[string]*Subject{}, routes: map[string][]routes.Route{}, live: map[string][]routes.Route{}, desired: map[string]routes.Route{},
 		macip: map[string]map[string]routes.Route{}, imet: map[string]*counted{}, macs: map[vniMAC]map[string]int{},
 		onNode: map[string]map[string]bool{}, fenced: map[string]map[string]bool{},
 	}
@@ -75,7 +78,10 @@ func (x *index) set(key string, s *Subject) []string {
 				delete(x.onNode, a.Node)
 			}
 		}
-		for n := range old.AddressFences {
+		for n, f := range old.AddressFences {
+			if f.Ended {
+				continue
+			}
 			was := x.cutOff(n)
 			delete(x.fenced[n], key)
 			if len(x.fenced[n]) == 0 {
@@ -96,7 +102,10 @@ func (x *index) set(key string, s *Subject) []string {
 			}
 			x.onNode[a.Node][key] = true
 		}
-		for n := range s.AddressFences {
+		for n, f := range s.AddressFences {
+			if f.Ended {
+				continue
+			}
 			was := x.cutOff(n)
 			if x.fenced[n] == nil {
 				x.fenced[n] = map[string]bool{}
@@ -141,6 +150,10 @@ func (x *index) unroute(key string) []string {
 				delete(x.imet, ik)
 			}
 		}
+		changed = append(changed, k, ik)
+	}
+	delete(x.routes, key)
+	for _, r := range x.live[key] {
 		vm := vniMAC{r.VNI, r.MAC}
 		if x.macs[vm][key]--; x.macs[vm][key] <= 0 {
 			delete(x.macs[vm], key)
@@ -148,9 +161,8 @@ func (x *index) unroute(key string) []string {
 				delete(x.macs, vm)
 			}
 		}
-		changed = append(changed, k, ik)
 	}
-	delete(x.routes, key)
+	delete(x.live, key)
 	return changed
 }
 
@@ -161,7 +173,18 @@ func (x *index) route(key string) []string {
 	if s == nil {
 		return nil
 	}
-	rs := slices.DeleteFunc(s.routes(), func(r routes.Route) bool { return x.cutOff(r.Node) })
+	live := s.routes()
+	for _, r := range live {
+		vm := vniMAC{r.VNI, r.MAC}
+		if x.macs[vm] == nil {
+			x.macs[vm] = map[string]int{}
+		}
+		x.macs[vm][key]++
+	}
+	if len(live) > 0 {
+		x.live[key] = live
+	}
+	rs := slices.DeleteFunc(slices.Clone(live), func(r routes.Route) bool { return x.cutOff(r.Node) })
 	if len(rs) == 0 {
 		return nil
 	}
@@ -178,11 +201,6 @@ func (x *index) route(key string) []string {
 			x.imet[ik] = &counted{route: imetOf(r)}
 		}
 		x.imet[ik].n++
-		vm := vniMAC{r.VNI, r.MAC}
-		if x.macs[vm] == nil {
-			x.macs[vm] = map[string]int{}
-		}
-		x.macs[vm][key]++
 		changed = append(changed, k, ik)
 	}
 	return changed

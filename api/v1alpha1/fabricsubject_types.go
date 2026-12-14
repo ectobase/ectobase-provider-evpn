@@ -53,6 +53,12 @@ type FabricAddressFence struct {
 	// Unfence without one (its Machine was deleted) does not end it.
 	// +optional
 	Unfenced bool `json:"unfenced,omitempty"`
+	// Ended: the fence ended (its subject recovered after its Unfence, its
+	// node proved alive, or it expired). It is kept, so that the same Fence
+	// repeated (up to UpTo) does not cut the node off again; a Fence of a
+	// later epoch starts a new one. It goes with its FabricSubject.
+	// +optional
+	Ended bool `json:"ended,omitempty"`
 }
 
 // FabricSubjectSpec is the backend's durable state of one network subject.
