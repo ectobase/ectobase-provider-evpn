@@ -4,11 +4,14 @@
 package fabric
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -558,4 +561,33 @@ func TestAnAddressFenceExpires(t *testing.T) {
 	b.resync(context.Background())
 	expectRoutes(t, rec, otherRoute)
 	must(t, commitOther())
+}
+
+// TestAnAddressFenceMissingTheVTEPWarns (final review I5): a Fence whose
+// host_addresses do not include the VTEP of a fenced attachment (the
+// poollet's --storage-address without the VTEP) suppresses nothing of that
+// node: the backend says so, naming the VTEP and the addresses.
+func TestAnAddressFenceMissingTheVTEPWarns(t *testing.T) {
+	var logs bytes.Buffer
+	st := &countingStore{MemoryStore: NewMemoryStore()}
+	b, err := New(context.Background(), Config{Store: st, Originator: &recorder{}, Log: slog.New(slog.NewTextHandler(&logs, nil))})
+	must(t, err)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"198.51.100.7"}})
+	must(t, err)
+	line := ""
+	for l := range strings.Lines(logs.String()) {
+		if strings.Contains(l, "level=WARN") && strings.Contains(l, nodeA) {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "198.51.100.7") {
+		t.Fatalf("no warning naming the VTEP %s and the addresses; logs:\n%s", nodeA, logs.String())
+	}
+	logs.Reset()
+	_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"198.51.100.7", nodeA}})
+	must(t, err)
+	if strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("a warning though the addresses include the VTEP:\n%s", logs.String())
+	}
 }

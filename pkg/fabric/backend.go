@@ -587,7 +587,7 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 	if err != nil {
 		return nil, err
 	}
-	if err := b.suppress(ctx, machineID+"/"+iface, req.GetHostAddresses()); err != nil {
+	if err := b.suppress(ctx, machineID+"/"+iface, req.GetUpToEpoch(), req.GetHostAddresses()); err != nil {
 		return nil, err
 	}
 	return &networkruntimev1alpha1.FenceResponse{}, nil
@@ -597,20 +597,24 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 // by fencer (the fenced subject's key), now, in every subject, stores
 // those it changed, and makes sure the speaker no longer originates any
 // of them (a retried Fence included).
-func (b *Backend) suppress(ctx context.Context, fencer string, addrs []string) error {
+func (b *Backend) suppress(ctx context.Context, fencer string, upTo int64, addrs []string) error {
+	if len(addrs) == 0 {
+		return nil
+	}
 	nodes := map[string]bool{}
 	for _, a := range addrs {
 		if ip, err := netip.ParseAddr(a); err == nil {
 			nodes[ip.Unmap().String()] = true
 		}
 	}
-	if len(nodes) == 0 {
-		return nil
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.leading(); err != nil {
 		return status.Errorf(codes.Unavailable, "%v", err)
+	}
+	b.missed(fencer, upTo, nodes, addrs)
+	if len(nodes) == 0 {
+		return nil
 	}
 	now := metav1.NewTime(b.cfg.Now())
 	var keys []string
@@ -646,6 +650,24 @@ func (b *Backend) suppress(ctx context.Context, fencer string, addrs []string) e
 		b.cfg.Log.Info("fenced a node by address: its attachments are suppressed", "subject", next.Key(), "fencedSubject", fencer)
 	}
 	return b.enforce(ctx, keys)
+}
+
+// missed warns of every attachment of the fenced subject, at or below
+// upTo and not withdrawn, whose node (its VTEP) is none of the Fence's host
+// addresses: the address fence does not cut that host off. The poollet's
+// --storage-address must include the host's VTEP address. FenceResponse
+// has no field to carry it, so it is only logged. Called with mu held.
+func (b *Backend) missed(fencer string, upTo int64, nodes map[string]bool, addrs []string) {
+	s, ok := b.x.subjects[fencer]
+	if !ok {
+		return
+	}
+	for _, id := range slices.Sorted(maps.Keys(s.Attachments)) {
+		if a := s.Attachments[id]; a.Epoch <= upTo && !a.Released && !nodes[a.Node] {
+			b.cfg.Log.Warn("an address fence does not include the VTEP of a fenced attachment: that host is not cut off by address (does the poollet's --storage-address list the VTEP address?)",
+				"subject", fencer, "attachment", id, "epoch", a.Epoch, "vtep", a.Node, "hostAddresses", addrs)
+		}
+	}
 }
 
 // Unfence lifts the subject's fence for new holders, and its address
