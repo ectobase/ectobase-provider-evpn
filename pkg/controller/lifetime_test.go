@@ -263,18 +263,25 @@ func TestALegacyLeaseIsStillTheSubjects(t *testing.T) {
 	h, _, c, ns := collecting(t, VNIRange{First: 560, Last: 569})
 	n := newNetwork(t, c, ns, "blue", "10.10.0.0/24")
 	n = waitNetwork(t, c, ns, n.Name, "Ready", ready)
+	t.Cleanup(func() { deleteNetwork(t, c, n) }) // its VNI back, for -count
 	newClaim(t, c, n, evpnv1alpha1.AddressIP, "10.10.0.9", "m1", "eth0")
 	newClaim(t, c, n, evpnv1alpha1.AddressMAC, "02:ec:00:00:00:09", "m1", "eth0")
+	// A legacy lease always had a grant: one with none, unwanted, would be
+	// collected before the Prepare.
+	prev := grant(ns, "blue", "m1", "eth0", 1)
 	legacy := &evpnv1alpha1.NetworkLease{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "m1.eth0", Labels: map[string]string{evpnv1alpha1.LabelNetwork: "blue"}, OwnerReferences: ownedBy(n)},
-		Spec:       evpnv1alpha1.NetworkLeaseSpec{Network: "blue", MachineID: "m1", Interface: "eth0", MAC: "02:ec:00:00:00:09", IP: "10.10.0.9"},
+		Spec:       evpnv1alpha1.NetworkLeaseSpec{Network: "blue", MachineID: "m1", Interface: "eth0", MAC: "02:ec:00:00:00:09", IP: "10.10.0.9", Grants: []string{string(prev.UID)}},
 	}
 	if err := c.Create(context.Background(), legacy); err != nil {
 		t.Fatal(err)
 	}
-	g := grant(ns, "blue", "m1", "eth0", 1) // no Machine name: goes with its last grant
+	g := grant(ns, "blue", "m1", "eth0", 2) // no Machine name: goes with its last grant
 	if got := prepare(t, h, g); got.IP != "10.10.0.9" || got.MAC != "02:ec:00:00:00:09" {
 		t.Fatalf("context %+v: want the legacy lease's", got)
+	}
+	if err := h.Release(context.Background(), prev); err != nil {
+		t.Fatal(err)
 	}
 	if err := h.Release(context.Background(), g); err != nil {
 		t.Fatal(err)
