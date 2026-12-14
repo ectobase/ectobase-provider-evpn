@@ -105,8 +105,8 @@ Two deployment models are supported. Either one is valid for each part:
 Upgrade in this order:
 
 1. **CRDs** (`config/crd/bases`), first: newer controllers write fields
-   older CRDs would prune (a lease's `spec.machine`, an attachment's
-   `suppressedBy` and `suppressedAt`).
+   older CRDs would prune (a lease's `spec.machine`, a FabricSubject's
+   `addressFences`).
 2. **RBAC** (`deploy/rbac`), with the CRDs: a newer controller may need
    more (this release: `machines` list, `fabricsubjects` watch and
    delete).
@@ -271,9 +271,22 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 ### Address fencing
 
 A Fence for a lost host carries core's Host addresses (`host_addresses`).
-These come from the poollet's `--storage-address`. The backend suppresses
-every attachment whose node is one of those addresses, of every Machine,
-not only the fenced one.
+These come from the poollet's `--storage-address`. The backend records an
+address fence of each address in the fenced Machine's FabricSubject
+(`spec.addressFences`: the node, the fenced epoch, the time of its first
+Fence). While one stands for a node, every attachment on that node, of
+every Machine, not only the fenced one, is cut off:
+
+- its routes are not originated;
+- its Commit is `Unavailable`, which core retries with backoff, so the
+  grant keeps its `Ready` condition and is committed again once the fence
+  ends (not `FENCED`, which core would hold as `Superseded` for good). A
+  new attachment on that node waits the same way: core quarantines a lost
+  host for as long anyway.
+
+A host loss costs one write per Fence, whatever the number of attachments
+on the host, and a repeated Fence writes nothing and keeps the fence's
+start time.
 
 **The poollet's `--storage-address` must therefore list the host's
 `--vtep-address`.** Give it once per address, the storage network's and
@@ -288,37 +301,40 @@ fence does not include the VTEP of a fenced attachment`). The ERI's
 FenceResponse has no field to carry it, so it shows only in the
 controller's log.
 
-**The suppression is bounded.** For the attachments of other Machines
-than the fenced one, it is lifted:
+**An address fence is bounded.** Each fenced Machine's address fence of a
+node ends:
 
-- once every Machine whose Fence carried the address has been unfenced
-  (core lets the Fence go after the Machine recovered past the fenced
-  epoch); or
+- once that Machine was unfenced **and** has a live attachment above the
+  fenced epoch: it recovered (or migrated) to another host and core let
+  its Fence go. Whichever comes last, the Unfence or the next epoch's
+  Commit, ends it; or
 - `--address-fence-duration` (default 3 h, as long as provider-ceph's
-  blocklist entries) after the last Fence that carried it, unfenced or
-  not.
+  blocklist entries) after its first Fence.
 
-A lifted attachment is announced again, and its Commit is accepted. The
-fenced Machine's own fenced epochs stay fenced for good.
+The node is cut off while any Machine's address fence of it stands. An
+Unfence without a recovery ends nothing: core also unfences when a Fence
+goes because its Machine was deleted, and then the host is no less lost,
+so that Machine's address fence lasts the full duration. The fenced
+Machine's own fenced epochs stay fenced for good. Its FabricSubject is
+kept until its address fences end.
 
 **Machines core does not fence.** A Machine on the lost host whose
 recovery policy is `Manual`, or one whose Fence is still to come, gets no
 Fence of its own, but the address fence of another Machine of that host
 cuts it off all the same: its guest is unreachable over the fabric while
-the suppression lasts. A `Wait` Machine is fenced, and core holds its
-Fence until an operator acts: the address suppression that Fence carries
-holds every other Machine of the host too, up to
-`--address-fence-duration`. When the host was not really lost (a
-partition that healed), an operator brings such a Machine back by:
+the fence stands. A `Wait` Machine is fenced, and core holds its Fence
+until an operator acts: its address fence holds every other Machine of
+the host too, up to `--address-fence-duration`. When the host was not
+really lost (a partition that healed), an operator brings such a Machine
+back by:
 
 - recovering it (core's `compute.ectobase.dev/recover` annotation): its
-  next epoch is a new attachment, which no suppression covers; or
-- letting the Fences that carried the address go: their Unfence lifts
-  the suppression; or
+  next epoch is a new attachment on another host; or
+- recovering the fenced Machines and letting their Fences go; or
 - waiting for `--address-fence-duration`.
 
-Until then the Machine's grant shows `Ready=False/Superseded`
-(`FENCED`, "its node … was fenced by address").
+Meanwhile its grant stays `Ready`, and its Commits are retried
+(`Unavailable`, "its node … is cut off by an address fence").
 
 ## RBAC
 
@@ -491,6 +507,10 @@ isolation sysctls and qdiscs, and the FDB every 10 s. A manual `tc` or
   Network or one of its leases changes, and every `--collect-interval`
   (default 1 min) while it has such a lease. A deleted Machine's address
   is free again within about that interval.
+- **An interface moved to another Network.** Its new grant is retried
+  (not held) while a grant still holds the old lease or the Machine still
+  has the interface on the old Network; then Prepare drops the old lease
+  and its claims (at the version read) and leases it on the new one.
 - **MAC conflicts.** A Commit whose MAC another interface's live
   attachment already has on the VNI (a Machine that requested its own
   MAC) is refused as `CONFLICT` with a message starting `MACInUse:`. Core
@@ -626,15 +646,16 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   - withdraws the fenced epochs' routes for good (an Unfence lets new
     holders in, never the fenced ones back);
   - marks every attachment whose node is one of the addresses as
-    suppressed, of every Machine: it is not originated and its Commit is
-    `FENCED`, until the Unfence of every Machine whose Fence carried the
-    address, or `--address-fence-duration` (see
-    [Address fencing](#address-fencing)).
+    cut off, of every Machine: it is not originated and its Commit is
+    `Unavailable` (retried), until every Machine whose Fence carried the
+    address recovered and was unfenced, or `--address-fence-duration`
+    (see [Address fencing](#address-fencing)).
 
   The other hosts drop their entries towards the lost host within moments
-  (276 ms in the end-to-end test, which keeps a Machine on the lost host
-  that only the address fence cuts off; deleting the Fence brought it
-  back 2.7 s later). A host that comes back serves new grants normally.
+  (274 ms in the end-to-end test, which keeps a Machine on the lost host
+  that only the address fence cuts off; once the fenced Machine recovered
+  to the other host, deleting its Fence brought it back 2.7 s later). A
+  host that comes back serves new grants once its address fences end.
 - **The stale-route filter.** A reflector that dies without a
   NOTIFICATION leaves its routes at the hosts as stale. While another
   session keeps the agent synced, the agent ignores stale paths, so a
@@ -719,9 +740,6 @@ The CRD also enforces these rules:
   detached attachment, and a FabricSubject keeps its released attachments
   while its Machine exists. Both grow with churn; a Machine's
   FabricSubjects go once it is deleted.
-- **The uncommitted-grant gap.** A grant bound on a host before the host
-  was lost, but not yet committed when its Fence came, is not suppressed
-  by address. Its later Commit is accepted unless its epoch is fenced.
 - **A lost host can still send** VXLAN frames to MACs it knows (no
   underlay ACLs). See also the guard's
   [not covered](#guest-isolation) list.
@@ -733,11 +751,6 @@ The CRD also enforces these rules:
 - **Requested MACs are not checked.** A host can bind any MAC for its own
   grants (a requested MAC wins over the lease's), provided no other
   subject has it on that VNI.
-- **Moving an interface to another Network.** A grant of an interface
-  still leased on another Network is held `Invalid`. The old lease goes
-  with the old Network's next collection once the Machine no longer has
-  the interface on it, but the held grant is looked at again only when
-  its generation changes.
 - **One network class per pool.** The poollet has one NetworkNode
   endpoint (see [Deployment](#steps)).
 - **An address fence also cuts off Machines core did not fence** on the
