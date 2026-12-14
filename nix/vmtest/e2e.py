@@ -6,7 +6,9 @@
 # etcd, core's ectobase-apiserver) and this repo's controller binary with
 # the example RBAC (deploy/rbac); each host runs provider-cloud-
 # hypervisor's MachineRuntime and this repo's agent, and serves two probes:
-# its VXLAN FDB (port 7104) and its bridges' MACs and rx counters (7105).
+# its VXLAN FDB (port 7104), its bridges' MACs and rx counters (7105),
+# its taps' ifindexes and guard filters (7106), and one that restarts its
+# agent and prints its PIDs before and after (7107).
 # The reflector and the agents run as the example units (deploy/systemd)
 # with a drop-in for their flags: every session has a TCP-MD5 password
 # (the clients' for the agents, the originators' for the controller) and
@@ -67,6 +69,20 @@ for d in /sys/class/net/br-*; do
 done
 echo end
 """
+TAPS = r"""#!/bin/sh
+for d in /sys/class/net/ecto*; do
+  [ -e "$d" ] || continue
+  n=$(basename "$d")
+  echo "$n $(cat "$d/ifindex") $(tc filter show dev "$n" ingress | grep -c ' bpf ')"
+done
+echo end
+"""
+RESTART = r"""#!/bin/sh
+old=$(systemctl show -P MainPID ectobase-evpn-node)
+systemctl restart ectobase-evpn-node >/dev/null 2>&1
+echo "$old $(systemctl show -P MainPID ectobase-evpn-node) $(systemctl is-active ectobase-evpn-node)"
+echo end
+"""
 addrs = {}
 for h in hosts:
     h.succeed('test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs')
@@ -74,6 +90,8 @@ for h in hosts:
         h.copy_from_host(f"{bindir}/{b}", f"/usr/local/bin/{b}")
     put(h, "/usr/local/bin/ectobase-fdb", FDB, "0755")
     put(h, "/usr/local/bin/ectobase-bridges", BRIDGES, "0755")
+    put(h, "/usr/local/bin/ectobase-taps", TAPS, "0755")
+    put(h, "/usr/local/bin/ectobase-agent-restart", RESTART, "0755")
     put(h, CLIENT_PW, client_pw + "\n", "0600")
     h.succeed(f"{run} --unit=machineruntime /usr/local/bin/ectobase-ch-machineruntime "
               "--firmware=$ECTOBASE_CH_FIRMWARE --cloud-hypervisor=/run/current-system/sw/bin/cloud-hypervisor "
@@ -88,18 +106,28 @@ for h in hosts:
          f"--bgp-password-file={CLIENT_PW} --ttl-security-hops=1")
     # It writes its devices' sysctls: the unit must leave them writable.
     h.succeed('test "$(systemctl show -P ProtectKernelTunables ectobase-evpn-node)" = no')
+    # Its ExecStartPre modprobes resolve (ExecSearchPath names NixOS's
+    # /run/current-system/sw/bin) and succeed.
+    pre = h.succeed("systemctl show -p ExecStartPre ectobase-evpn-node")
+    assert pre.count("argv[]=modprobe ") == 6 and pre.count("code=exited ; status=0 }") == 6, f"the agent's ExecStartPre: {pre}"
     h.succeed(f"{run} --unit=fdb-probe socat TCP-LISTEN:7104,fork,reuseaddr EXEC:/usr/local/bin/ectobase-fdb")
     h.succeed(f"{run} --unit=bridges-probe socat TCP-LISTEN:7105,fork,reuseaddr EXEC:/usr/local/bin/ectobase-bridges")
+    h.succeed(f"{run} --unit=taps-probe socat TCP-LISTEN:7106,fork,reuseaddr EXEC:/usr/local/bin/ectobase-taps")
+    # Restarts the agent (the AgentRestart stage); never probed here.
+    h.succeed(f"{run} --unit=agent-restart-probe socat TCP-LISTEN:7107,fork,reuseaddr EXEC:/usr/local/bin/ectobase-agent-restart")
     h.wait_for_file("/run/ectobase/eri/machine.sock")
     h.wait_for_file("/run/ectobase/evpn-node.sock")
     h.wait_for_open_port(7104)
     h.wait_for_open_port(7105)
+    h.wait_for_open_port(7106)
+    # Not wait_for_open_port: its connection would restart the agent.
+    h.wait_until_succeeds("ss -ltn | grep -q ':7107 '")
     h.succeed(f"{run} --unit=fwd-machine socat TCP-LISTEN:7100,fork,reuseaddr UNIX-CONNECT:/run/ectobase/eri/machine.sock")
     h.succeed(f"{run} --unit=fwd-network socat TCP-LISTEN:7103,fork,reuseaddr UNIX-CONNECT:/run/ectobase/evpn-node.sock")
     h.wait_for_open_port(7100)
     h.wait_for_open_port(7103)
     # The hosts' ports answer rr (a host's firewall would drop them).
-    for port in [7100, 7103, 7104, 7105]:
+    for port in [7100, 7103, 7104, 7105, 7106]:
         rr.succeed(f"socat -u /dev/null TCP:{ip[h.name]}:{port},connect-timeout=5")
     rr.succeed(f"mkdir -p /run/{h.name}")
     rr.succeed(f"{run} --unit=fwd-machine-{h.name} socat UNIX-LISTEN:/run/{h.name}/machine.sock,fork TCP:{ip[h.name]}:7100")

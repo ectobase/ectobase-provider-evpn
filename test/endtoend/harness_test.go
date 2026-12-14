@@ -283,13 +283,17 @@ func (c *console) fetch(t *testing.T, ip string) string {
 	return m[1]
 }
 
-// pingInBackground starts count pings at 0.2 s to ip; the returned
-// function waits for them and returns how many were answered.
+// pingInBackground starts count pings at 0.2 s to ip and waits until one
+// was answered; the returned function waits for them all and returns how
+// many were answered.
 func (c *console) pingInBackground(t *testing.T, ip string, count int) func() (sent, got int) {
 	t.Helper()
 	tag := unique("L")
 	from := len(c.output())
-	c.send(t, fmt.Sprintf("t=%s; (ping -i 0.2 -W 1 -c %d %s > /tmp/$t 2>&1; echo $t-DONE $(grep transmitted /tmp/$t)) &", tag, count, ip))
+	c.send(t, fmt.Sprintf("t=%s; (ping -i 0.2 -W 1 -c %d %s > /tmp/$t 2>&1; echo $t-DONE $(grep transmitted /tmp/$t)) & "+
+		"until grep -q 'bytes from' /tmp/$t 2>/dev/null; do sleep 0.1; done; echo $t-ANSWERED", tag, count, ip))
+	// The first ping answered: the traffic runs before the caller disturbs it.
+	c.waitFor(t, regexp.MustCompile(regexp.QuoteMeta(tag)+`-ANSWERED`), from, 30*time.Second)
 	return func() (int, int) {
 		m := c.waitFor(t, regexp.MustCompile(regexp.QuoteMeta(tag)+`-DONE (\d+) packets transmitted, (\d+) packets received`), from, time.Duration(count)*time.Second)
 		sent, _ := strconv.Atoi(m[1])
@@ -444,4 +448,41 @@ func startController(t *testing.T, bin string, args ...string) {
 			fmt.Fprintf(os.Stderr, "the controller was killed: %v\n", <-done)
 		}
 	})
+}
+
+// tap is one of a host's agent taps: its ifindex and how many cls_bpf
+// filters (its guard) its tc ingress has.
+type tap struct {
+	ifindex string
+	guards  int
+}
+
+// taps returns the host's ecto* taps by name (nix/vmtest/e2e.py's probe).
+func (h *host) taps(t *testing.T) map[string]tap {
+	t.Helper()
+	m := map[string]tap{}
+	for _, l := range h.probe(t, "7106") {
+		f := strings.Fields(l)
+		if len(f) != 3 {
+			t.Fatalf("%s's tap probe: %q", h.name, l)
+		}
+		n, err := strconv.Atoi(f[2])
+		if err != nil {
+			t.Fatalf("%s's tap probe: %q", h.name, l)
+		}
+		m[f[0]] = tap{ifindex: f[1], guards: n}
+	}
+	return m
+}
+
+// restartAgent restarts the host's agent unit and returns its main PIDs
+// before and after.
+func (h *host) restartAgent(t *testing.T) (before, after string) {
+	t.Helper()
+	l := h.probe(t, "7107")
+	if len(l) != 1 || len(strings.Fields(l[0])) != 3 || strings.Fields(l[0])[2] != "active" {
+		t.Fatalf("%s's agent restart: %q, want the PIDs before and after, and active", h.name, l)
+	}
+	f := strings.Fields(l[0])
+	return f[0], f[1]
 }

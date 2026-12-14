@@ -223,7 +223,10 @@ func rebind(t *testing.T, m *vm) {
 // renews and rebinds its lease, and cannot reach its host; a route
 // reflector restart does not break running traffic; a live migration
 // keeps the address, loses a bounded number of pings, and the old host's
-// FDB entries go; a Fence of a lost host removes its routes everywhere.
+// FDB entries go; an agent restart re-adopts its taps and guards under
+// running traffic; a Fence of a lost host removes its routes everywhere,
+// the address fence those of a Machine no epoch fence covers, until the
+// Unfence lifts it.
 // Each stage needs the ones before it.
 func TestFabric(t *testing.T) {
 	t.Cleanup(runEnds)
@@ -417,7 +420,6 @@ func TestFabric(t *testing.T) {
 		// The route reflector restarts while m1 pings m2: the hosts keep
 		// their FDB, so the traffic goes on.
 		wait := m1.con.pingInBackground(t, m2.ip, 100)
-		time.Sleep(2 * time.Second)
 		begin := time.Now()
 		if out, err := exec.Command("systemctl", "restart", "ectobase-evpn-rr").CombinedOutput(); err != nil {
 			t.Fatalf("restarting the route reflector: %v: %s", err, out)
@@ -430,6 +432,38 @@ func TestFabric(t *testing.T) {
 		b.waitFDB(t, "m1's MAC at hostA after the restart", func(l []string) bool { return containsAny(l, m1.mac+" dev vx-") && containsAny(l, "dst "+a.vtep) })
 		a.waitFDB(t, "m2's MAC at hostB after the restart", func(l []string) bool { return containsAny(l, m2.mac+" dev vx-") && containsAny(l, "dst "+b.vtep) })
 		t.Logf("the restart, the pings after it and the FDB checks took %s (the later stages' routes go through the restarted reflector)", time.Since(begin).Round(time.Millisecond))
+	})
+
+	stage("AgentRestart", func(t *testing.T) {
+		// hostA's agent restarts while m2 pings m1 on hostA: the kernel's
+		// devices outlive it, and the new agent re-adopts m1's tap and
+		// guard (the same ifindex, its cls_bpf filters) instead of making
+		// them again, so the traffic goes on.
+		before := a.taps(t)
+		tp, ok := before[node.TapName(string(m1.grant.UID))]
+		if !ok || tp.guards == 0 {
+			t.Fatalf("hostA's taps %v: no guarded tap of m1", before)
+		}
+		wait := m2.con.pingInBackground(t, m1.ip, 100)
+		begin := time.Now()
+		oldPID, newPID := a.restartAgent(t)
+		if oldPID == newPID {
+			t.Fatalf("the agent's PID %s stayed: it did not restart", oldPID)
+		}
+		sent, got := wait()
+		t.Logf("pings across an agent restart (PID %s, then %s): %d of %d answered", oldPID, newPID, got, sent)
+		if sent-got > 2 {
+			t.Fatalf("%d of %d pings lost across an agent restart", sent-got, sent)
+		}
+		after := a.taps(t)
+		for name, was := range before {
+			if now, ok := after[name]; !ok || now.ifindex != was.ifindex || now.guards != was.guards {
+				t.Errorf("tap %s: %+v before the restart, %+v (present %v) after; want it re-adopted as it was", name, was, now, ok)
+			}
+		}
+		b.waitFDB(t, "m1's MAC at hostA after hostA's agent restart", func(l []string) bool { return containsAny(l, m1.mac+" dev vx-") && containsAny(l, "dst "+a.vtep) })
+		renewByUnicast(t, m1) // the restarted agent's DHCP server answers
+		t.Logf("the restart and its checks took %s", time.Since(begin).Round(time.Millisecond))
 	})
 
 	stage("LiveMigration", func(t *testing.T) {
@@ -451,7 +485,6 @@ func TestFabric(t *testing.T) {
 		}
 		bind(t, e2, att2)
 		wait := m2.con.pingInBackground(t, m1.ip, 150)
-		time.Sleep(2 * time.Second)
 		begin := time.Now()
 		if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1.ref, TargetEndpoint: prep.GetEndpoint()}); err != nil {
 			t.Fatal(err)
@@ -515,14 +548,22 @@ func TestFabric(t *testing.T) {
 		renewByUnicast(t, m1)
 	})
 
+	var m5 *vm
+	var fence *runtimev1alpha1.Fence
 	stage("HostLostFence", func(t *testing.T) {
 		// hostA is lost: the Fence of m3's epoch 1 with hostA's address
-		// cuts it off everywhere, though hostA's agent still runs.
-		b.waitFDB(t, "m3's MAC at hostA", func(l []string) bool { return containsAny(l, m3.mac+" dev vx-") && containsAny(l, "dst "+a.vtep) })
-		if !m4.con.ping(t, m3.ip) {
-			t.Fatal("m4 does not reach m3 before the Fence")
+		// cuts it off everywhere, though hostA's agent still runs. m5, on
+		// hostA too, is fenced by no epoch: only the address fence cuts it
+		// off (a Machine of the lost host that core did not fence, under
+		// the Manual policy, say), so this stage passes only with it.
+		m5 = start(t, "tenant", "m5", "blue", a)
+		b.waitFDB(t, "m3's and m5's MACs at hostA", func(l []string) bool {
+			return containsAny(l, m3.mac+" dev vx-") && containsAny(l, m5.mac+" dev vx-") && containsAny(l, "dst "+a.vtep)
+		})
+		if !m4.con.ping(t, m3.ip) || !m2.con.ping(t, m5.ip) {
+			t.Fatal("m4 does not reach m3, or m2 m5, before the Fence")
 		}
-		f := &runtimev1alpha1.Fence{
+		fence = &runtimev1alpha1.Fence{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "m3.e1", Labels: map[string]string{
 				runtimev1alpha1.LabelMachineUID: m3.uid, runtimev1alpha1.LabelMachine: "m3", runtimev1alpha1.LabelEpoch: "1"}},
 			Spec: runtimev1alpha1.FenceSpec{
@@ -533,20 +574,42 @@ func TestFabric(t *testing.T) {
 			},
 		}
 		begin := time.Now()
-		if err := c.Create(ctx, f); err != nil {
+		if err := c.Create(ctx, fence); err != nil {
 			t.Fatal(err)
 		}
 		eventually(t, "the Fence Enforced", func() bool {
-			if c.Get(ctx, client.ObjectKeyFromObject(f), f) != nil {
+			if c.Get(ctx, client.ObjectKeyFromObject(fence), fence) != nil {
 				return false
 			}
-			e := runtimev1alpha1.EnforcerStatus(f, "evpn")
+			e := runtimev1alpha1.EnforcerStatus(fence, "evpn")
 			return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 		})
 		b.waitFDB(t, "no entry towards hostA", func(l []string) bool { return !containsAny(l, "dst "+a.vtep) })
 		t.Logf("the Fence was enforced and hostB had no entry towards hostA %s after it was created", time.Since(begin).Round(time.Millisecond))
 		if m4.con.ping(t, m3.ip) {
 			t.Fatal("m4 still reaches m3 on the fenced host")
+		}
+		if m2.con.ping(t, m5.ip) {
+			t.Fatal("m2 still reaches m5 on the fenced host: the address fence did not cut it off")
+		}
+	})
+
+	stage("AddressFenceLiftedByTheUnfence", func(t *testing.T) {
+		// The Fence goes (its Machine is gone: there is none here), so the
+		// networkpoollet unfences m3: the address fence it carried is
+		// lifted, and m5 is back. m3's epoch 1 stays fenced for good.
+		begin := time.Now()
+		if err := c.Delete(ctx, fence); err != nil {
+			t.Fatal(err)
+		}
+		b.waitFDB(t, "m5's MAC at hostA again", func(l []string) bool { return containsAny(l, m5.mac+" dev vx-") && containsAny(l, "dst "+a.vtep) })
+		eventually(t, "m2 reaches m5 again", func() bool { return m2.con.ping(t, m5.ip) })
+		t.Logf("m5 was back %s after the Fence was deleted", time.Since(begin).Round(time.Millisecond))
+		if m4.con.ping(t, m3.ip) {
+			t.Fatal("m4 reaches m3 again: an Unfence brought a fenced epoch back")
+		}
+		if lines := b.fdb(t); containsAny(lines, m3.mac) {
+			t.Fatalf("hostB has an entry of m3's MAC again: %v", lines)
 		}
 	})
 }
