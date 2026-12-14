@@ -34,6 +34,7 @@ import (
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -225,8 +226,8 @@ func rebind(t *testing.T, m *vm) {
 // keeps the address, loses a bounded number of pings, and the old host's
 // FDB entries go; an agent restart re-adopts its taps and guards under
 // running traffic; a Fence of a lost host removes its routes everywhere,
-// the address fence those of a Machine no epoch fence covers, until the fenced
-// Machine recovered and was unfenced.
+// the address fence those of a Machine no epoch fence covers, until a
+// fenced Machine's next epoch shows the host alive.
 // Each stage needs the ones before it.
 func TestFabric(t *testing.T) {
 	t.Cleanup(runEnds)
@@ -602,27 +603,33 @@ func TestFabric(t *testing.T) {
 		}
 	})
 
-	stage("AddressFenceLiftedByTheRecovery", func(t *testing.T) {
-		// m3 recovers to hostB at epoch 2 (its grant committed there), then
-		// its Fence goes and the networkpoollet unfences it: the address
-		// fence it carried ends, and m5 is back. An Unfence without the
-		// recovery would not end it (the Fence of a deleted Machine): the
-		// fence would stand for --address-fence-duration. m3's epoch 1
-		// stays fenced for good.
-		e2 := grantFor(t, m3, 2, runtimev1alpha1.GrantModeActive)
-		bind(t, e2, attach(t, m3, b, e2, active))
-		eventually(t, "m3's epoch 2 committed on hostB", func() bool {
-			return c.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.CommittedEpoch == 2
-		})
-		begin := time.Now()
-		if err := c.Delete(ctx, fence); err != nil {
+	stage("AddressFenceEndsWhenTheHostLives", func(t *testing.T) {
+		// A PoolLost-style return: hostA was not lost after all, and m3
+		// recovers back onto it at epoch 2 (its old VM and attachment gone,
+		// as when the host's pool returns). That Commit, above m3's fenced
+		// epoch on the fenced node, shows hostA alive: the address fence
+		// ends at once, with its Fence still standing, so m3's new epoch is
+		// routed and m5 is back. m5's grant was held (committed, not
+		// routed) meanwhile, never Superseded.
+		subj := &corev1alpha1.NetworkSubject{MachineId: m3.uid, Interface: "eth0"}
+		if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m3.ref}); err != nil {
 			t.Fatal(err)
 		}
-		b.waitFDB(t, "m5's MAC at hostA again", func(l []string) bool { return containsAny(l, m5.mac+" dev vx-") && containsAny(l, "dst "+a.vtep) })
+		if _, err := a.nn.Detach(ctx, &networknodev1alpha1.DetachRequest{AttachmentId: string(m3.grant.UID), Subject: subj, Epoch: 1}); err != nil {
+			t.Fatal(err)
+		}
+		e2 := grantFor(t, m3, 2, runtimev1alpha1.GrantModeActive)
+		att := attach(t, m3, a, e2, active)
+		begin := time.Now()
+		bind(t, e2, att)
+		eventually(t, "m3's epoch 2 committed on hostA", func() bool {
+			return c.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.CommittedEpoch == 2
+		})
+		b.waitFDB(t, "m5's and m3's MACs at hostA again", func(l []string) bool {
+			return containsAny(l, m5.mac+" dev vx-") && containsAny(l, m3.mac+" dev vx-") && containsAny(l, "dst "+a.vtep)
+		})
 		eventually(t, "m2 reaches m5 again", func() bool { return m2.con.ping(t, m5.ip) })
-		t.Logf("m5 was back %s after the Fence was deleted", time.Since(begin).Round(time.Millisecond))
-		// m5's grant was retried (Unavailable) while cut off, never held as
-		// Superseded: it is Ready and committed.
+		t.Logf("m5 was back %s after m3's epoch 2 was bound on hostA, its Fence still standing", time.Since(begin).Round(time.Millisecond))
 		eventually(t, "m5's grant Ready and committed", func() bool {
 			if c.Get(ctx, client.ObjectKeyFromObject(m5.grant), m5.grant) != nil {
 				return false
@@ -630,10 +637,16 @@ func TestFabric(t *testing.T) {
 			r := meta.FindStatusCondition(m5.grant.Status.Conditions, runtimev1alpha1.ConditionReady)
 			return r != nil && r.Status == metav1.ConditionTrue && m5.grant.Status.CommittedEpoch == 1
 		})
-		for _, l := range b.fdb(t) {
-			if strings.Contains(l, m3.mac) && strings.Contains(l, "dst "+a.vtep) {
-				t.Fatalf("hostB sends m3's MAC to hostA again: %s", l)
-			}
+		// The Fence goes too (the networkpoollet unfences m3): nothing
+		// changes, and m3's epoch 1 stays fenced.
+		if err := c.Delete(ctx, fence); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "the Fence gone", func() bool {
+			return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(fence), &runtimev1alpha1.Fence{}))
+		})
+		if !m2.con.ping(t, m5.ip) {
+			t.Fatal("m2 lost m5 after the Fence went")
 		}
 	})
 }
