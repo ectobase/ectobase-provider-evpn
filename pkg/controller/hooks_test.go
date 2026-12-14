@@ -88,7 +88,7 @@ func TestPrepareLeasesPerSubject(t *testing.T) {
 		t.Fatalf("another subject: %+v, want 10.10.0.3 and another MAC", other)
 	}
 	lease := &evpnv1alpha1.NetworkLease{}
-	key := client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}
+	key := client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}
 	if err := c.Get(context.Background(), key, lease); err != nil || len(lease.Spec.Grants) != 2 || lease.OwnerReferences[0].UID != n.UID {
 		t.Fatalf("lease %+v, %v: want two grants, owned by the network", lease, err)
 	}
@@ -169,9 +169,10 @@ func TestPrepareRefuses(t *testing.T) {
 	newNetwork(t, c, ns, "red", "10.20.0.0/24")
 	waitNetwork(t, c, ns, "red", "Ready", ready)
 	prepare(t, h, grant(ns, "blue", "m1", "eth0", 1))
-	// Retried, not held: the blue grant may be released, the interface moved.
-	if _, err := h.Prepare(context.Background(), grant(ns, "red", "m1", "eth0", 2)); err == nil || errors.Is(err, poollet.ErrInvalid) {
-		t.Fatalf("the subject on another network, held by a grant: %v, want a transient error", err)
+	// A lease per Network: the subject gets one of red too (a live
+	// migration that moves the interface).
+	if got := prepare(t, h, grant(ns, "red", "m1", "eth0", 2)); got.IP != "10.20.0.2" {
+		t.Fatalf("the subject on red: %+v, want 10.20.0.2", got)
 	}
 }
 
@@ -330,7 +331,7 @@ func TestPrepareAcrossReplicasOneSubject(t *testing.T) {
 		t.Fatalf("two epochs of one subject: %+v and %+v", got[0], got[1])
 	}
 	lease := &evpnv1alpha1.NetworkLease{}
-	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, lease); err != nil || len(lease.Spec.Grants) != 2 {
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}, lease); err != nil || len(lease.Spec.Grants) != 2 {
 		t.Fatalf("lease %+v, %v: want both grants", lease.Spec, err)
 	}
 	if claims := claimsOf(t, c, ns, "m1", "eth0"); len(claims) != 2 {

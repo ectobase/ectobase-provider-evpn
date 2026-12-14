@@ -47,9 +47,10 @@ type NetworkLeaseSpec struct {
 	Grants []string `json:"grants,omitempty"`
 }
 
-// NetworkLease is the provider's IPAM record of one machine interface. It
-// is named <machine UID>.<interface>, owned by its Network, and labelled
-// evpn.ectobase.dev/network=<network>.
+// NetworkLease is the provider's IPAM record of one machine interface on
+// one Network. It is named <machine UID>.<interface>.<network> (one made
+// before leases were per Network: <machine UID>.<interface>), owned by its
+// Network, and labelled evpn.ectobase.dev/network=<network>.
 //
 // Only the provider writes NetworkLeases: tenants must not be allowed to
 // create or change them (RBAC), or they could take another interface's

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
@@ -105,7 +106,7 @@ func TestRecoveryKeepsTheAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	lease := &evpnv1alpha1.NetworkLease{}
-	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, lease); err != nil || len(lease.Spec.Grants) != 0 || lease.Spec.Machine != "machine-m1" {
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}, lease); err != nil || len(lease.Spec.Grants) != 0 || lease.Spec.Machine != "machine-m1" {
 		t.Fatalf("lease after the old epoch's Release: %+v, %v; want it kept, without grants, naming its Machine", lease.Spec, err)
 	}
 	if other := prepare(t, h, machineGrant(ns, "blue", "m2", "eth0", 1)); other.IP == before.IP {
@@ -129,12 +130,12 @@ func TestALeaseGoesWithItsMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(time.Second) // several collection passes
-	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, &evpnv1alpha1.NetworkLease{}); err != nil {
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}, &evpnv1alpha1.NetworkLease{}); err != nil {
 		t.Fatalf("the lease of a live Machine was collected: %v", err)
 	}
 	machines.remove("m1")
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-		err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, &evpnv1alpha1.NetworkLease{})
+		err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}, &evpnv1alpha1.NetworkLease{})
 		if apierrors.IsNotFound(err) && len(claimsOf(t, c, ns, "m1", "eth0")) == 0 {
 			return
 		}
@@ -214,11 +215,12 @@ func TestADeletedNetworkStillTakesItsMachinesNewGrants(t *testing.T) {
 	expectNothingLeased(t, c, ns, "m2", "eth0")
 }
 
-// TestAnInterfaceMovesToAnotherNetwork (re-review m3): a Machine's
-// interface moved from blue to red. While a grant still holds the blue
-// lease, red's Prepare is retried (not held Invalid); once the blue lease
-// has no grant and the Machine no longer wants it there, red's Prepare
-// drops it, with its claims, and leases the interface on red.
+// TestAnInterfaceMovesToAnotherNetwork (re-reviews m3, m2): a Machine's
+// interface moves from blue to red, by a live migration: the target's
+// grant on red gets a lease of red at once, while the source's grant
+// keeps its lease of blue (a lease is per machine, interface and
+// Network). Once the source is released, the blue lease, which the Machine
+// no longer wants, goes with its claims.
 func TestAnInterfaceMovesToAnotherNetwork(t *testing.T) {
 	h, machines, c, ns := collecting(t, VNIRange{First: 550, Last: 559})
 	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
@@ -226,25 +228,56 @@ func TestAnInterfaceMovesToAnotherNetwork(t *testing.T) {
 	newNetwork(t, c, ns, "red", "10.20.0.0/24")
 	waitNetwork(t, c, ns, "red", "Ready", ready)
 	e1 := machineGrant(ns, "blue", "m1", "eth0", 1)
-	prepare(t, h, e1)
+	if got := prepare(t, h, e1); got.IP != "10.10.0.2" {
+		t.Fatalf("on blue: %+v", got)
+	}
 	machines.move("m1", "red")
 	e2 := machineGrant(ns, "red", "m1", "eth0", 2)
-	if _, err := h.Prepare(context.Background(), e2); err == nil || errors.Is(err, poollet.ErrInvalid) {
-		t.Fatalf("Prepare on red while a grant holds the blue lease: %v, want a transient error", err)
+	if got := prepare(t, h, e2); got.IP != "10.20.0.2" {
+		t.Fatalf("the target on red: %+v, want 10.20.0.2", got)
+	}
+	blue, red := &evpnv1alpha1.NetworkLease{}, &evpnv1alpha1.NetworkLease{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}, blue); err != nil || len(blue.Spec.Grants) != 1 {
+		t.Fatalf("the source's blue lease: %+v, %v", blue.Spec, err)
 	}
 	if err := h.Release(context.Background(), e1); err != nil {
 		t.Fatal(err)
 	}
-	if got := prepare(t, h, e2); got.IP != "10.20.0.2" {
-		t.Fatalf("the interface on red: %+v, want 10.20.0.2", got)
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}, blue); !apierrors.IsNotFound(err) {
+		t.Fatalf("the blue lease after the source's Release: %v, want it gone", err)
 	}
-	lease := &evpnv1alpha1.NetworkLease{}
-	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, lease); err != nil || lease.Spec.Network != "red" {
-		t.Fatalf("lease %+v, %v: want it on red", lease.Spec, err)
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "red")}, red); err != nil || len(red.Spec.Grants) != 1 {
+		t.Fatalf("the red lease: %+v, %v", red.Spec, err)
 	}
 	for _, cl := range claimsOf(t, c, ns, "m1", "eth0") {
 		if cl.Spec.Network != "red" {
 			t.Fatalf("claim %s of blue left", cl.Name)
 		}
 	}
+}
+
+// TestALegacyLeaseIsStillTheSubjects: a lease named before leases were
+// per Network (<machine UID>.<interface>) is still found for its Network:
+// Prepare returns its addresses, and Release goes by it.
+func TestALegacyLeaseIsStillTheSubjects(t *testing.T) {
+	h, _, c, ns := collecting(t, VNIRange{First: 560, Last: 569})
+	n := newNetwork(t, c, ns, "blue", "10.10.0.0/24")
+	n = waitNetwork(t, c, ns, n.Name, "Ready", ready)
+	newClaim(t, c, n, evpnv1alpha1.AddressIP, "10.10.0.9", "m1", "eth0")
+	newClaim(t, c, n, evpnv1alpha1.AddressMAC, "02:ec:00:00:00:09", "m1", "eth0")
+	legacy := &evpnv1alpha1.NetworkLease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "m1.eth0", Labels: map[string]string{evpnv1alpha1.LabelNetwork: "blue"}, OwnerReferences: ownedBy(n)},
+		Spec:       evpnv1alpha1.NetworkLeaseSpec{Network: "blue", MachineID: "m1", Interface: "eth0", MAC: "02:ec:00:00:00:09", IP: "10.10.0.9"},
+	}
+	if err := c.Create(context.Background(), legacy); err != nil {
+		t.Fatal(err)
+	}
+	g := grant(ns, "blue", "m1", "eth0", 1) // no Machine name: goes with its last grant
+	if got := prepare(t, h, g); got.IP != "10.10.0.9" || got.MAC != "02:ec:00:00:00:09" {
+		t.Fatalf("context %+v: want the legacy lease's", got)
+	}
+	if err := h.Release(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	expectNothingLeased(t, c, ns, "m1", "eth0")
 }

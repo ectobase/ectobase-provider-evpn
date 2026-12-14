@@ -49,8 +49,34 @@ func (h *Hooks) Constrain(context.Context, *runtimev1alpha1.NetworkAttachment) (
 	return []metav1.LabelSelector{{MatchLabels: map[string]string{evpnv1alpha1.LabelFabric: h.Fabric}}}, true, nil
 }
 
-// LeaseName is the NetworkLease of a subject: <machine UID>.<interface>.
-func LeaseName(machineID, iface string) string { return machineID + "." + iface }
+// LeaseName is the NetworkLease of a subject on a Network: <machine
+// UID>.<interface>.<network>. One per Network: an interface that moves to
+// another Network by a live migration has the target's lease there while
+// the source keeps its own.
+func LeaseName(machineID, iface, network string) string {
+	return machineID + "." + iface + "." + network
+}
+
+// legacyLeaseName is the name of a lease made before leases were per
+// Network: <machine UID>.<interface>. It is still found, for its Network.
+func legacyLeaseName(machineID, iface string) string { return machineID + "." + iface }
+
+// leaseOf reads, uncached, the subject's lease on network: by its name, or
+// by the legacy name if that lease is of network. NotFound if none.
+func (h *Hooks) leaseOf(ctx context.Context, ns, machineID, iface, network string) (*evpnv1alpha1.NetworkLease, error) {
+	lease := &evpnv1alpha1.NetworkLease{}
+	err := h.Reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: LeaseName(machineID, iface, network)}, lease)
+	if !apierrors.IsNotFound(err) {
+		return lease, err
+	}
+	legacy := &evpnv1alpha1.NetworkLease{}
+	if lerr := h.Reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: legacyLeaseName(machineID, iface)}, legacy); lerr == nil && legacy.Spec.Network == network {
+		return legacy, nil
+	} else if lerr != nil && !apierrors.IsNotFound(lerr) {
+		return nil, lerr
+	}
+	return lease, err
+}
 
 // subject returns a grant's network subject.
 func subject(g *runtimev1alpha1.NetworkAttachment) (string, string, error) {
@@ -99,11 +125,10 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	if err != nil {
 		return nil, err
 	}
-	lease := &evpnv1alpha1.NetworkLease{}
-	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease)
+	lease, err := h.leaseOf(ctx, g.Namespace, machineID, iface, n.Name)
 	if err == nil && !leasedOn(lease, n) {
-		// The interface moved here from another Network (or an earlier one
-		// of this name): its old lease goes first.
+		// A lease of an earlier Network of this name (another UID): it goes
+		// first.
 		if err := h.leave(ctx, lease, n); err != nil {
 			return nil, err
 		}
@@ -201,7 +226,7 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 	}
 	lease = &evpnv1alpha1.NetworkLease{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: n.Namespace, Name: LeaseName(machineID, iface),
+			Namespace: n.Namespace, Name: LeaseName(machineID, iface, n.Name),
 			Labels:          map[string]string{evpnv1alpha1.LabelNetwork: n.Name},
 			OwnerReferences: ownedBy(n),
 		},
@@ -218,7 +243,7 @@ func (h *Hooks) allocate(ctx context.Context, n *evpnv1alpha1.Network, cidr neti
 		return nil, false, err
 	}
 	// Claims the lease does not use: another replica's for this subject.
-	return lease, created, h.dropClaims(ctx, n.Namespace, machineID, iface, lease)
+	return lease, created, h.dropClaims(ctx, n.Namespace, machineID, iface, n.Name, lease)
 }
 
 // unlessGone checks, after Prepare created the lease, that its Network is
@@ -241,7 +266,7 @@ func (h *Hooks) unlessGone(ctx context.Context, n *evpnv1alpha1.Network, lease *
 	if err := h.Client.Delete(ctx, lease, client.Preconditions{UID: &lease.UID}); client.IgnoreNotFound(err) != nil {
 		return err
 	}
-	if err := h.dropClaims(ctx, n.Namespace, lease.Spec.MachineID, lease.Spec.Interface, nil); err != nil {
+	if err := h.dropClaims(ctx, n.Namespace, lease.Spec.MachineID, lease.Spec.Interface, n.Name, nil); err != nil {
 		return err
 	}
 	return fmt.Errorf("%w: network %s was deleted while the interface was leased on it", poollet.ErrInvalid, n.Name)
@@ -272,8 +297,8 @@ func (h *Hooks) claim(ctx context.Context, n *evpnv1alpha1.Network, kind evpnv1a
 // Each delete is conditional on the claim's resourceVersion as listed: a
 // claim a Prepare bound to its lease meanwhile (bindClaims) stays, and the
 // call fails, to be retried.
-func (h *Hooks) dropClaims(ctx context.Context, ns, machineID, iface string, keep *evpnv1alpha1.NetworkLease) error {
-	list, err := h.subjectClaims(ctx, ns, machineID, iface)
+func (h *Hooks) dropClaims(ctx context.Context, ns, machineID, iface, network string, keep *evpnv1alpha1.NetworkLease) error {
+	list, err := h.subjectClaims(ctx, ns, machineID, iface, network)
 	if err != nil {
 		return err
 	}
@@ -284,13 +309,13 @@ func (h *Hooks) dropClaims(ctx context.Context, ns, machineID, iface string, kee
 // (again: a Prepare on another replica), does not use. The claims are
 // listed before the lease is read, so a lease created after the read
 // bound its claims after the listing, and their deletes fail.
-func (h *Hooks) dropUnleased(ctx context.Context, ns, machineID, iface string) error {
-	list, err := h.subjectClaims(ctx, ns, machineID, iface)
+func (h *Hooks) dropUnleased(ctx context.Context, ns, machineID, iface, network string) error {
+	list, err := h.subjectClaims(ctx, ns, machineID, iface, network)
 	if err != nil {
 		return err
 	}
-	lease := &evpnv1alpha1.NetworkLease{}
-	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: LeaseName(machineID, iface)}, lease); apierrors.IsNotFound(err) {
+	lease, err := h.leaseOf(ctx, ns, machineID, iface, network)
+	if apierrors.IsNotFound(err) {
 		lease = nil
 	} else if err != nil {
 		return err
@@ -298,14 +323,14 @@ func (h *Hooks) dropUnleased(ctx context.Context, ns, machineID, iface string) e
 	return h.deleteClaims(ctx, list, lease)
 }
 
-// subjectClaims lists the subject's claims, uncached.
-func (h *Hooks) subjectClaims(ctx context.Context, ns, machineID, iface string) ([]evpnv1alpha1.NetworkAddressClaim, error) {
+// subjectClaims lists the subject's claims on network, uncached.
+func (h *Hooks) subjectClaims(ctx context.Context, ns, machineID, iface, network string) ([]evpnv1alpha1.NetworkAddressClaim, error) {
 	var list evpnv1alpha1.NetworkAddressClaimList
 	if err := h.Reader.List(ctx, &list, client.InNamespace(ns), client.MatchingLabels{evpnv1alpha1.LabelSubject: evpnv1alpha1.SubjectLabel(machineID, iface)}); err != nil {
 		return nil, err
 	}
 	out := slices.DeleteFunc(list.Items, func(c evpnv1alpha1.NetworkAddressClaim) bool {
-		return !c.Holds(machineID, iface) // a hash collision of the label
+		return !c.Holds(machineID, iface) || c.Spec.Network != network // a hash collision of the label, or another Network
 	})
 	return out, nil
 }
@@ -384,9 +409,13 @@ func (h *Hooks) Release(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	lease := &evpnv1alpha1.NetworkLease{}
-	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: LeaseName(machineID, iface)}, lease); apierrors.IsNotFound(err) {
-		return h.dropUnleased(ctx, g.Namespace, machineID, iface)
+	network := ""
+	if g.Spec.BackendRef != nil {
+		network = g.Spec.BackendRef.Name
+	}
+	lease, err := h.leaseOf(ctx, g.Namespace, machineID, iface, network)
+	if apierrors.IsNotFound(err) {
+		return h.dropUnleased(ctx, g.Namespace, machineID, iface, network)
 	} else if err != nil {
 		return err
 	}
@@ -432,7 +461,7 @@ func (h *Hooks) drop(ctx context.Context, lease *evpnv1alpha1.NetworkLease) (boo
 	if client.IgnoreNotFound(err) != nil {
 		return false, err
 	}
-	return true, h.dropUnleased(ctx, lease.Namespace, lease.Spec.MachineID, lease.Spec.Interface)
+	return true, h.dropUnleased(ctx, lease.Namespace, lease.Spec.MachineID, lease.Spec.Interface, lease.Spec.Network)
 }
 
 // Collect drops the Network's leases without grants that their Machine no
@@ -482,24 +511,14 @@ func leasedOn(lease *evpnv1alpha1.NetworkLease, n *evpnv1alpha1.Network) bool {
 	return lease.Spec.Network == n.Name && slices.ContainsFunc(lease.OwnerReferences, func(o metav1.OwnerReference) bool { return o.UID == n.UID })
 }
 
-// leave drops the subject's lease of another Network than n (an interface
-// moved to n), with its claims, at the version read. While a grant still
-// holds it (the old Network's grant is not released yet), or its Machine
-// still has the interface on that Network, it stays, and the error is
-// transient: Prepare is retried, not held. A lease of an earlier Network
-// of n's name (another UID) is dead once it has no grant.
+// leave drops the subject's lease of an earlier Network of n's name
+// (another UID; leases are per Network name), with its claims, at the
+// version read: that Network is gone, and the lease is dead once no grant
+// holds it. While one does, it stays, and the error is transient: Prepare
+// is retried, not held.
 func (h *Hooks) leave(ctx context.Context, lease *evpnv1alpha1.NetworkLease, n *evpnv1alpha1.Network) error {
 	if len(lease.Spec.Grants) > 0 {
 		return fmt.Errorf("interface %s is leased on network %s, held by grants %v: retried once they are released", lease.Spec.Interface, lease.Spec.Network, lease.Spec.Grants)
-	}
-	if lease.Spec.Network != n.Name {
-		wanted, err := h.wanted(ctx, lease)
-		if err != nil {
-			return err
-		}
-		if wanted {
-			return fmt.Errorf("interface %s is leased on network %s, which its Machine still has it on: retried", lease.Spec.Interface, lease.Spec.Network)
-		}
 	}
 	dropped, err := h.drop(ctx, lease)
 	if err != nil {

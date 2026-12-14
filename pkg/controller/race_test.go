@@ -65,9 +65,14 @@ func deleteNetwork(t *testing.T, c client.Client, n *evpnv1alpha1.Network) {
 // claims.
 func expectNothingLeased(t *testing.T, c client.Client, ns, machineID, iface string) {
 	t.Helper()
-	err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName(machineID, iface)}, &evpnv1alpha1.NetworkLease{})
-	if !apierrors.IsNotFound(err) {
-		t.Fatalf("the subject's lease: %v, want none", err)
+	var leases evpnv1alpha1.NetworkLeaseList
+	if err := c.List(context.Background(), &leases, client.InNamespace(ns)); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range leases.Items {
+		if l.Spec.MachineID == machineID && l.Spec.Interface == iface {
+			t.Fatalf("the subject's lease %s: want none", l.Name)
+		}
 	}
 	if claims := claimsOf(t, c, ns, machineID, iface); len(claims) != 0 {
 		t.Fatalf("the subject's claims: %+v, want none", claims)
@@ -119,7 +124,7 @@ func TestPrepareReplacesALeaseOfAnotherNetworkOfTheName(t *testing.T) {
 	old := n.DeepCopy()
 	old.UID = "an-earlier-blue"
 	lease := &evpnv1alpha1.NetworkLease{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: LeaseName("m1", "eth0"), Labels: map[string]string{evpnv1alpha1.LabelNetwork: "blue"}, OwnerReferences: ownedBy(old)},
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: LeaseName("m1", "eth0", "blue"), Labels: map[string]string{evpnv1alpha1.LabelNetwork: "blue"}, OwnerReferences: ownedBy(old)},
 		Spec:       evpnv1alpha1.NetworkLeaseSpec{Network: "blue", MachineID: "m1", Interface: "eth0", MAC: "02:ec:00:00:00:01", IP: "10.10.0.2"},
 	}
 	if err := c.Create(context.Background(), lease); err != nil {
@@ -167,7 +172,7 @@ func TestReleaseRacingAPrepareOfTheSubject(t *testing.T) {
 		t.Fatalf("the next grant's context %+v, want the subject's %+v", second, first)
 	}
 	lease := &evpnv1alpha1.NetworkLease{}
-	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0")}, lease); err != nil {
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: LeaseName("m1", "eth0", "blue")}, lease); err != nil {
 		t.Fatalf("the next grant's lease: %v", err)
 	}
 	claims := claimsOf(t, c, ns, "m1", "eth0")

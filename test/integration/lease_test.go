@@ -68,7 +68,7 @@ func deleteGrant(t *testing.T, na *runtimev1alpha1.NetworkAttachment) {
 func leaseOf(t *testing.T, m *computev1alpha1.Machine) (*evpnv1alpha1.NetworkLease, error) {
 	t.Helper()
 	l := &evpnv1alpha1.NetworkLease{}
-	return l, central.Client.Get(context.Background(), client.ObjectKey{Namespace: m.Namespace, Name: controller.LeaseName(string(m.UID), "eth0")}, l)
+	return l, central.Client.Get(context.Background(), client.ObjectKey{Namespace: m.Namespace, Name: controller.LeaseName(string(m.UID), "eth0", "blue")}, l)
 }
 
 func readyNetwork(t *testing.T, ns, name string) {

@@ -491,9 +491,11 @@ isolation sysctls and qdiscs, and the FDB every 10 s. A manual `tc` or
 
 ## IPAM: leases and their lifetime
 
-- **One lease per interface.** Each Machine interface on a Network has a
-  `NetworkLease` named `<machine UID>.<interface>`, with its MAC, its IP
-  and its Machine's name. Every epoch's grant of the interface (a live
+- **One lease per interface and Network.** Each Machine interface on a
+  Network has a `NetworkLease` named
+  `<machine UID>.<interface>.<network>` (a lease made before this release
+  keeps its name `<machine UID>.<interface>` and is still found for its
+  Network), with its MAC, its IP and its Machine's name. Every epoch's grant of the interface (a live
   migration's target, a recovery's or an offline migration's next epoch)
   is added to it, so the guest keeps its MAC and IP.
 - **The lease outlives its grants while its Machine wants it.** Core
@@ -507,10 +509,13 @@ isolation sysctls and qdiscs, and the FDB every 10 s. A manual `tc` or
   Network or one of its leases changes, and every `--collect-interval`
   (default 1 min) while it has such a lease. A deleted Machine's address
   is free again within about that interval.
-- **An interface moved to another Network.** Its new grant is retried
-  (not held) while a grant still holds the old lease or the Machine still
-  has the interface on the old Network; then Prepare drops the old lease
-  and its claims (at the version read) and leases it on the new one.
+- **An interface moved to another Network**, by any means, a live
+  migration included: its grant on the new Network gets a lease there at
+  once, while the old Network's grant keeps its own. The old lease goes
+  once its last grant is released and the Machine no longer has the
+  interface on that Network (or with the next collection). A lease of an
+  earlier Network of the same name (deleted and created again) goes once
+  no grant holds it; until then the new grant is retried.
 - **MAC conflicts.** A Commit whose MAC another interface's live
   attachment already has on the VNI (a Machine that requested its own
   MAC) is refused as `CONFLICT` with a message starting `MACInUse:`. Core
