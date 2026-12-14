@@ -483,8 +483,8 @@ func TestCommitRefusesAMACAnotherSubjectUses(t *testing.T) {
 			Epoch: 1, Mode: active, Context: c, Node: nodeB, Mac: mac})
 		return err
 	}
-	if err := commitOther("m2", "o1", 10001); eristatus.Reason(err) != eristatus.ReasonConflict {
-		t.Fatalf("Commit of a MAC another subject uses on the VNI: %v, want CONFLICT", err)
+	if err := commitOther("m2", "o1", 10001); eristatus.Reason(err) != eristatus.ReasonConflict || !strings.HasPrefix(status.Convert(err).Message(), MACInUse+": ") {
+		t.Fatalf("Commit of a MAC another subject uses on the VNI: %v, want CONFLICT with a message starting %q (core shows it as BindingConflict)", err, MACInUse+": ")
 	}
 	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
 	must(t, commitOther("m3", "o3", 10002))

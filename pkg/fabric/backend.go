@@ -56,6 +56,12 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
+// MACInUse starts the message of a Commit refused (CONFLICT) because
+// another subject's live attachment has the binding's MAC on the VNI. Core
+// shows every CONFLICT as the grant's Ready=False/BindingConflict, with
+// this message.
+const MACInUse = "MACInUse"
+
 // Originator originates the fabric's routes: a speaker.
 type Originator interface {
 	// Sync originates desired, as far as it can, and reports what it
@@ -495,7 +501,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 			return nil
 		}
 		if other := b.macUser(s.Key(), want); other != "" {
-			return eristatus.Conflict("mac %s is in use on VNI %d by subject %s", want.MAC, want.VNI, other)
+			return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface (subject %s): give this interface another mac", MACInUse, want.MAC, want.VNI, other)
 		}
 		s.Attachments[id] = want
 		return nil
