@@ -113,6 +113,12 @@ failure behaviour and the known gaps.
 
 `nix develop` provides the toolchain.
 
+Core and its `eri` module come from the Go module proxy at the commit
+`go.mod` pins (`make bump-core REV=<core commit>` moves it: `go.mod`,
+`go.sum` and `nix/vendor-hash`). For work across the repositories,
+`make dev-workspace` writes `../go.work`, which uses the sibling checkouts;
+`GOWORK=off` builds without it.
+
 - **`make test`** runs every test without root:
   - the netlink, DHCP and data-path tests run as root of their own user
     and network namespace (`unshare -rn`);
