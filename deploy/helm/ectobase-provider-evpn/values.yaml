@@ -4,13 +4,23 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# The TCP-MD5 passwords (one line, 1-80 bytes), both or neither: the
-# clients' (the agents and the reflectors) and the originators' (the
-# controller and the reflectors). Each one set becomes a Secret, and the
-# components' password-file flags.
+# The TCP-MD5 passwords of the BGP sessions: the clients' (the agents and
+# the reflectors) and the originators' (the controller and the
+# reflectors); the agents never get the originators'. By default the chart
+# generates both (32 random letters and digits) once, into the Secrets
+# <release>-bgp-clients and <release>-bgp-originators, and keeps them
+# across upgrades; delete a Secret and upgrade to draw a new one (then
+# restart every pod that reads it).
 bgpPasswords:
-  clients: ""
-  originators: ""
+  # Your own Secrets instead (key "password", one line, 1-80 bytes), both
+  # or neither.
+  existingSecrets:
+    clients: ""
+    originators: ""
+  # true: no passwords, unauthenticated sessions (tests only): anything
+  # that reaches a reflector from a clients prefix gets the fabric's routes,
+  # and from an originator address can announce routes.
+  insecure: false
 
 # The controller, against central (in-cluster). With hostNetwork its BGP
 # source address and router id default to its node's IP: list every

@@ -2,9 +2,12 @@
 # central's node (hostNetwork), the agents on the pool clusters' hosts.
 image:
   tag: e2e
+# Password Secrets made beforehand (kubectl create secret generic
+# e2e-bgp-clients --from-file=password=FILE; the same for originators).
 bgpPasswords:
-  clients: clients-secret
-  originators: originators-secret
+  existingSecrets:
+    clients: e2e-bgp-clients
+    originators: e2e-bgp-originators
 controller:
   flags:
     rr: [172.18.0.2]

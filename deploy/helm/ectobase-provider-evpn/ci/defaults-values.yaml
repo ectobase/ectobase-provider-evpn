@@ -1,0 +1,11 @@
+# The defaults and only the required values: the passwords are generated.
+controller:
+  flags:
+    rr: [192.0.2.1]
+rr:
+  flags:
+    clients: [192.0.2.0/24]
+    originator: [192.0.2.10]
+node:
+  flags:
+    rr: [192.0.2.1]

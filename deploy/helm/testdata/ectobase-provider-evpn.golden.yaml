@@ -33,40 +33,6 @@ metadata:
   namespace: ectobase-evpn-system
 
 ---
-# Source: ectobase-provider-evpn/templates/passwords.yaml
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ectobase-provider-evpn-bgp-clients
-  namespace: ectobase-evpn-system
-  labels:
-    app.kubernetes.io/instance: ectobase-provider-evpn
-    app.kubernetes.io/component: bgp
-    app.kubernetes.io/name: ectobase-provider-evpn
-    app.kubernetes.io/version: "e2e"
-    app.kubernetes.io/managed-by: Helm
-type: Opaque
-stringData:
-  password: "clients-secret"
-
----
-# Source: ectobase-provider-evpn/templates/passwords.yaml
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ectobase-provider-evpn-bgp-originators
-  namespace: ectobase-evpn-system
-  labels:
-    app.kubernetes.io/instance: ectobase-provider-evpn
-    app.kubernetes.io/component: bgp
-    app.kubernetes.io/name: ectobase-provider-evpn
-    app.kubernetes.io/version: "e2e"
-    app.kubernetes.io/managed-by: Helm
-type: Opaque
-stringData:
-  password: "originators-secret"
-
----
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -268,7 +234,7 @@ spec:
             type: DirectoryOrCreate
         - name: clients
           secret:
-            secretName: ectobase-provider-evpn-bgp-clients
+            secretName: e2e-bgp-clients
             defaultMode: 0400
 
 ---
@@ -353,7 +319,7 @@ spec:
           emptyDir: {}
         - name: originators
           secret:
-            secretName: ectobase-provider-evpn-bgp-originators
+            secretName: e2e-bgp-originators
             defaultMode: 0440
 
 ---
@@ -441,9 +407,9 @@ spec:
       volumes:
         - name: clients
           secret:
-            secretName: ectobase-provider-evpn-bgp-clients
+            secretName: e2e-bgp-clients
             defaultMode: 0400
         - name: originators
           secret:
-            secretName: ectobase-provider-evpn-bgp-originators
+            secretName: e2e-bgp-originators
             defaultMode: 0400

@@ -1,10 +1,11 @@
 {{- if .Values.controller.enabled }}
 {{- $v := .Values.controller }}
 {{- $flags := deepCopy $v.flags }}
+{{- $originators := include "evpn.bgpSecret" (list . "originators") }}
 {{- if not $v.flags.rr }}{{ fail "controller.flags.rr is required: the route reflectors (IP or IP:port), one per reflector" }}{{ end }}
 {{- include "ectobase.default" (list $flags "bgp-local-address" "$(HOST_IP)") }}
 {{- include "ectobase.default" (list $flags "router-id" "$(HOST_IP)") }}
-{{- if .Values.bgpPasswords.originators }}
+{{- if $originators }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/originators/password" }}
 {{- end }}
 apiVersion: apps/v1
@@ -64,7 +65,7 @@ spec:
           volumeMounts:
             - name: run
               mountPath: /run/ectobase
-            {{- if .Values.bgpPasswords.originators }}
+            {{- if $originators }}
             - name: originators
               mountPath: /etc/ectobase/evpn/originators
               readOnly: true
@@ -72,10 +73,10 @@ spec:
       volumes:
         - name: run
           emptyDir: {}
-        {{- if .Values.bgpPasswords.originators }}
+        {{- if $originators }}
         - name: originators
           secret:
-            secretName: {{ .Release.Name }}-bgp-originators
+            secretName: {{ $originators }}
             defaultMode: 0440
         {{- end }}
 {{- end }}

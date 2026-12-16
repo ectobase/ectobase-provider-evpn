@@ -1,9 +1,10 @@
 {{- if .Values.node.enabled }}
 {{- $v := .Values.node }}
 {{- $flags := deepCopy $v.flags }}
+{{- $clients := include "evpn.bgpSecret" (list . "clients") }}
 {{- if not $v.flags.rr }}{{ fail "node.flags.rr is required: the route reflectors (IP or IP:port), one per reflector" }}{{ end }}
 {{- include "ectobase.default" (list $flags "vtep-address" "$(HOST_IP)") }}
-{{- if .Values.bgpPasswords.clients }}
+{{- if $clients }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/clients/password" }}
 {{- end }}
 {{- $state := get $flags "state-dir" }}
@@ -82,7 +83,7 @@ spec:
               mountPath: {{ $state }}
             - name: run
               mountPath: /run/ectobase
-            {{- if .Values.bgpPasswords.clients }}
+            {{- if $clients }}
             - name: clients
               mountPath: /etc/ectobase/evpn/clients
               readOnly: true
@@ -108,10 +109,10 @@ spec:
           hostPath:
             path: /run/ectobase
             type: DirectoryOrCreate
-        {{- if .Values.bgpPasswords.clients }}
+        {{- if $clients }}
         - name: clients
           secret:
-            secretName: {{ .Release.Name }}-bgp-clients
+            secretName: {{ $clients }}
             defaultMode: 0400
         {{- end }}
 {{- end }}

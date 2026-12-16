@@ -1,10 +1,11 @@
 {{- if .Values.rr.enabled }}
 {{- $v := .Values.rr }}
 {{- $flags := deepCopy $v.flags }}
+{{- $clients := include "evpn.bgpSecret" (list . "clients") }}
 {{- if not $v.flags.clients }}{{ fail "rr.flags.clients is required: the prefixes the agents connect from" }}{{ end }}
 {{- if not $v.flags.originator }}{{ fail "rr.flags.originator is required: every controller replica's --bgp-local-address (with controller.hostNetwork, its node's IP)" }}{{ end }}
 {{- include "ectobase.default" (list $flags "router-id" "$(HOST_IP)") }}
-{{- if .Values.bgpPasswords.clients }}
+{{- if $clients }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/clients/password" }}
 {{- $_ := set $flags "originator-password-file" "/etc/ectobase/evpn/originators/password" }}
 {{- end }}
@@ -70,7 +71,7 @@ spec:
             capabilities:
               drop: [ALL]
               add: [NET_BIND_SERVICE]
-          {{- if .Values.bgpPasswords.clients }}
+          {{- if $clients }}
           volumeMounts:
             - name: clients
               mountPath: /etc/ectobase/evpn/clients
@@ -79,15 +80,15 @@ spec:
               mountPath: /etc/ectobase/evpn/originators
               readOnly: true
           {{- end }}
-      {{- if .Values.bgpPasswords.clients }}
+      {{- if $clients }}
       volumes:
         - name: clients
           secret:
-            secretName: {{ .Release.Name }}-bgp-clients
+            secretName: {{ $clients }}
             defaultMode: 0400
         - name: originators
           secret:
-            secretName: {{ .Release.Name }}-bgp-originators
+            secretName: {{ include "evpn.bgpSecret" (list . "originators") }}
             defaultMode: 0400
       {{- end }}
 {{- end }}
