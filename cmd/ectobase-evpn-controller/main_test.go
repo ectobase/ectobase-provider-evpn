@@ -421,3 +421,22 @@ func (r refusals) WithAttrs(as []slog.Attr) slog.Handler {
 func (r refusals) WithGroup(name string) slog.Handler {
 	return refusals{Handler: r.Handler.WithGroup(name), n: r.n}
 }
+
+// The chart's default --health-probe-bind-address is $(HOST_IP):8091,
+// which on an IPv6 node is a bare IPv6 address and a port: the last colon
+// splits off the port, and the address gets its brackets.
+func TestHealthProbeBindAddressOfAnIPv6Node(t *testing.T) {
+	ok := []string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}
+	for in, want := range map[string]string{
+		"fd00::21:8091":   "[fd00::21]:8091",
+		"[fd00::21]:8091": "[fd00::21]:8091",
+		"10.0.0.21:8091":  "10.0.0.21:8091",
+		":8091":           ":8091",
+		"0":               "0",
+	} {
+		c, err := parseFlags(append(slices.Clone(ok), "--health-probe-bind-address="+in))
+		if err != nil || c.options.HealthProbeBindAddress != want {
+			t.Errorf("--health-probe-bind-address=%s: %v (%v), want %s", in, c.options.HealthProbeBindAddress, err, want)
+		}
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -129,6 +130,12 @@ func parseFlags(args []string) (*config, error) {
 	}
 	if o.Speaker.Password, err = cliflag.PasswordFile(passwordFile); err != nil {
 		return nil, fmt.Errorf("--bgp-password-file: %w", err)
+	}
+	// The chart's $(HOST_IP):8091 on an IPv6 node: a bare IPv6 address
+	// and a port, split at the last colon.
+	if a := o.HealthProbeBindAddress; strings.Count(a, ":") > 1 && !strings.HasPrefix(a, "[") {
+		i := strings.LastIndex(a, ":")
+		o.HealthProbeBindAddress = net.JoinHostPort(a[:i], a[i+1:])
 	}
 	o.Speaker.RRs, o.Speaker.ASN, o.Speaker.GracefulRestartTime = rrs, uint32(asn), uint32(grt)
 	o.Speaker.HoldTime, o.Speaker.KeepaliveInterval, o.Speaker.TTLSecurityHops = uint64(hold), uint64(keepalive), uint8(ttlHops)
