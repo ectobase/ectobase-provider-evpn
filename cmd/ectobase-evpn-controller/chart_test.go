@@ -4,29 +4,20 @@
 package main
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/charttest"
 )
 
-// The chart's controller.flags are this binary's flags, at its defaults (the
-// required ones aside): passing them changes nothing.
-func TestChartFlagsAreTheDefaults(t *testing.T) {
-	required := []string{"--router-id=10.0.0.1", "--bgp-local-address=10.0.0.1", "--rr=10.0.0.2"}
-	args := charttest.Args(t, "../../deploy/helm/ectobase-provider-evpn/values.yaml", "controller")
-	if len(args) == 0 {
-		t.Fatal("the chart has no controller.flags")
-	}
-	want, err := parseFlags(required)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := parseFlags(append(args, required...))
-	if err != nil {
-		t.Fatalf("the chart's flags %v: %v", args, err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("the chart's flags %v give\n%+v\nwant the defaults\n%+v", args, got, want)
-	}
+// The chart renders the binary's flags at their defaults (the required
+// ones aside, and those the template fills in), and has a value for each
+// of them.
+func TestChartFlags(t *testing.T) {
+	objs := charttest.Render(t, charttest.Chart, append(charttest.Required, "--set", "bgpPasswords.insecure=true",
+		"--set", "controller.flags.router-id=10.0.0.1,controller.flags.bgp-local-address=10.0.0.1")...)
+	d := charttest.Find(t, objs, "Deployment", charttest.Release+"-controller")
+	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, d, "controller"), parseFlags,
+		"rr", "router-id", "bgp-local-address")
+	fs, _ := newFlagSet()
+	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "controller"))
 }

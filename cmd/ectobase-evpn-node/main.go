@@ -49,26 +49,40 @@ type config struct {
 	level    slog.Level
 }
 
-func parseFlags(args []string) (*config, error) {
+// flagValues are the flags' values, before parseFlags checks them.
+type flagValues struct {
+	c                  *config
+	vtep, passwordFile string
+	rrs                cliflag.Strings
+	asn, grt, ttlHops  uint
+}
+
+// newFlagSet returns the binary's flags, bound to the values it returns.
+func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs := flag.NewFlagSet("ectobase-evpn-node", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	c := &config{}
-	var vtep, passwordFile string
-	var rrs cliflag.Strings
-	var asn, grt, ttlHops uint
+	v := &flagValues{c: &config{}}
+	c := v.c
 	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the NetworkNode listens on; the poollet's --network-node-endpoint.")
-	fs.StringVar(&vtep, "vtep-address", "", "The host's VTEP address (IPv4): VXLAN source, BGP identifier and session source, and AttachResponse.node. Required.")
-	fs.Var(&rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
-	fs.UintVar(&asn, "asn", rr.DefaultASN, "The fabric's AS.")
-	fs.UintVar(&grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095).")
-	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the clients' password, the reflectors' --bgp-password-file, the same on every agent. The controllers' (the originators') password is another, which no agent gets. Default: none.")
-	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
+	fs.StringVar(&v.vtep, "vtep-address", "", "The host's VTEP address (IPv4): VXLAN source, BGP identifier and session source, and AttachResponse.node. Required.")
+	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
+	fs.UintVar(&v.asn, "asn", rr.DefaultASN, "The fabric's AS.")
+	fs.UintVar(&v.grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095).")
+	fs.StringVar(&v.passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the clients' password, the reflectors' --bgp-password-file, the same on every agent. The controllers' (the originators') password is another, which no agent gets. Default: none.")
+	fs.UintVar(&v.ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&c.node.StateDir, "state-dir", defaultStateDir, "Agent state (node.json).")
 	fs.IntVar(&c.node.TapQueues, "tap-queues", 1, "Queue pairs of every tap (multi-queue above 1).")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	return fs, v
+}
+
+func parseFlags(args []string) (*config, error) {
+	fs, v := newFlagSet()
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	c, vtep, passwordFile, rrs := v.c, v.vtep, v.passwordFile, v.rrs
+	asn, grt, ttlHops := v.asn, v.grt, v.ttlHops
 	addr, err := netip.ParseAddr(vtep)
 	if err != nil || !addr.Is4() {
 		return nil, fmt.Errorf("--vtep-address %q: an IPv4 address is required", vtep)

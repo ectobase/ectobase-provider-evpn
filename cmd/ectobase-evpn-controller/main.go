@@ -52,40 +52,55 @@ func parseVNIRange(s string) (controller.VNIRange, error) {
 	return controller.VNIRange{First: int32(first), Last: int32(last)}, nil
 }
 
-func parseFlags(args []string) (*config, error) {
+// flagValues are the flags' values, before parseFlags checks them.
+type flagValues struct {
+	c                                  *config
+	vnis, passwordFile                 string
+	rrs                                cliflag.Strings
+	asn, grt, hold, keepalive, ttlHops uint
+	fabricMTU                          int
+	leaderElect                        bool
+}
+
+// newFlagSet returns the binary's flags, bound to the values it returns.
+func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs := flag.NewFlagSet("ectobase-evpn-controller", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	c := &config{}
-	o := &c.options
-	var vnis, passwordFile string
-	var rrs cliflag.Strings
-	var asn, grt, hold, keepalive, ttlHops uint
-	var fabricMTU int
-	var leaderElect bool
+	v := &flagValues{c: &config{}}
+	c, o := v.c, &v.c.options
 	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Central's kubeconfig; empty uses the in-cluster config or $KUBECONFIG.")
-	fs.StringVar(&vnis, "vni-range", "10000-19999", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
+	fs.StringVar(&v.vnis, "vni-range", "10000-19999", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
 	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the MachinePools whose hosts run the agent.")
-	fs.IntVar(&fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
+	fs.IntVar(&v.fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
 	fs.StringVar(&o.Namespace, "namespace", controller.DefaultNamespace, "Namespace of the FabricSubjects and the leader-election Lease.")
 	fs.StringVar(&o.Speaker.RouterID, "router-id", "", "The backend speaker's BGP identifier (an IPv4 address). Required.")
 	fs.StringVar(&o.Speaker.LocalAddress, "bgp-local-address", "", "Source address of the backend's BGP sessions: an --originator of every reflector. Required.")
-	fs.Var(&rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
-	fs.UintVar(&asn, "asn", rr.DefaultASN, "The fabric's AS.")
-	fs.UintVar(&grt, "bgp-graceful-restart-time", controller.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095): how long the reflectors keep a lost leader's routes.")
-	fs.UintVar(&hold, "bgp-hold-time", controller.DefaultHoldTime, "BGP hold time in seconds, at least 3.")
-	fs.UintVar(&keepalive, "bgp-keepalive", controller.DefaultKeepalive, "BGP keepalive interval in seconds, 1 to a third of the hold time.")
-	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the reflectors' --originator-password-file, never the agents' password. Default: none.")
-	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
+	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
+	fs.UintVar(&v.asn, "asn", rr.DefaultASN, "The fabric's AS.")
+	fs.UintVar(&v.grt, "bgp-graceful-restart-time", controller.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095): how long the reflectors keep a lost leader's routes.")
+	fs.UintVar(&v.hold, "bgp-hold-time", controller.DefaultHoldTime, "BGP hold time in seconds, at least 3.")
+	fs.UintVar(&v.keepalive, "bgp-keepalive", controller.DefaultKeepalive, "BGP keepalive interval in seconds, 1 to a third of the hold time.")
+	fs.StringVar(&v.passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the reflectors' --originator-password-file, never the agents' password. Default: none.")
+	fs.UintVar(&v.ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&o.RuntimeEndpoint, "runtime-endpoint", controller.DefaultRuntimeEndpoint, "Unix socket of the in-process NetworkRuntime backend.")
 	fs.DurationVar(&o.ResyncInterval, "resync-interval", 10*time.Second, "How often grants are committed again and the routes synced.")
 	fs.DurationVar(&o.AddressFenceDuration, "address-fence-duration", controller.DefaultAddressFenceDuration, "How long a Fence with host addresses cuts off the attachments of other Machines on those hosts, at most: they come back once every Machine whose Fence carried the address is unfenced, or this long after the last such Fence.")
 	fs.DurationVar(&o.CollectInterval, "collect-interval", controller.DefaultCollectInterval, "How often leases without grants and the backend's subjects are checked against the Machines, and those of gone Machines deleted.")
-	fs.BoolVar(&leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkpoollet.")
+	fs.BoolVar(&v.leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkpoollet.")
 	fs.StringVar(&o.MetricsBindAddress, "metrics-bind-address", "0", "Metrics address; 0 disables them.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	return fs, v
+}
+
+func parseFlags(args []string) (*config, error) {
+	fs, v := newFlagSet()
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	c, o := v.c, &v.c.options
+	vnis, passwordFile, rrs := v.vnis, v.passwordFile, v.rrs
+	asn, grt, hold, keepalive, ttlHops := v.asn, v.grt, v.hold, v.keepalive, v.ttlHops
+	fabricMTU, leaderElect := v.fabricMTU, v.leaderElect
 	var err error
 	if o.VNIs, err = parseVNIRange(vnis); err != nil {
 		return nil, err

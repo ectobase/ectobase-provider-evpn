@@ -4,29 +4,30 @@
 package main
 
 import (
-	"reflect"
+	"log/slog"
 	"testing"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/charttest"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
 )
 
-// The chart's rr.flags are this binary's flags, at its defaults (the
-// required ones aside): passing them changes nothing.
-func TestChartFlagsAreTheDefaults(t *testing.T) {
-	required := []string{"--router-id=10.0.0.1", "--clients=10.0.0.0/24", "--originator=10.0.0.2"}
-	args := charttest.Args(t, "../../deploy/helm/ectobase-provider-evpn/values.yaml", "rr")
-	if len(args) == 0 {
-		t.Fatal("the chart has no rr.flags")
-	}
-	want, wantLevel, err := parseFlags(required)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, gotLevel, err := parseFlags(append(args, required...))
-	if err != nil {
-		t.Fatalf("the chart's flags %v: %v", args, err)
-	}
-	if !reflect.DeepEqual(got, want) || gotLevel != wantLevel {
-		t.Fatalf("the chart's flags %v give\n%+v %v\nwant the defaults\n%+v %v", args, got, gotLevel, want, wantLevel)
-	}
+// parsed is what parseFlags gives, as one value.
+type parsed struct {
+	config rr.Config
+	level  slog.Level
+}
+
+// The chart renders the binary's flags at their defaults (the required
+// ones aside, and those the template fills in), and has a value for each
+// of them.
+func TestChartFlags(t *testing.T) {
+	objs := charttest.Render(t, charttest.Chart, append(charttest.Required, "--set", "bgpPasswords.insecure=true",
+		"--set", "rr.flags.router-id=10.0.0.4")...)
+	d := charttest.Find(t, objs, "Deployment", charttest.Release+"-rr")
+	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, d, "rr"), func(args []string) (parsed, error) {
+		c, l, err := parseFlags(args)
+		return parsed{c, l}, err
+	}, "clients", "originator", "router-id")
+	fs, _ := newFlagSet()
+	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "rr"))
 }

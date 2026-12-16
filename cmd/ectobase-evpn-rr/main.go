@@ -26,32 +26,47 @@ import (
 
 func main() { os.Exit(runMain(os.Args[1:])) }
 
-func parseFlags(args []string) (rr.Config, slog.Level, error) {
+// flagValues are the flags' values, before parseFlags checks them.
+type flagValues struct {
+	c                                            rr.Config
+	listen, clients, originators                 cliflag.Strings
+	asn, grt, deferral, hold, keepalive, ttlHops uint
+	passwordFile, originatorPasswordFile         string
+	port                                         int
+	level                                        slog.Level
+}
+
+// newFlagSet returns the binary's flags, bound to the values it returns.
+func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs := flag.NewFlagSet("ectobase-evpn-rr", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var c rr.Config
-	var listen, clients, originators cliflag.Strings
-	var asn, grt, deferral, hold, keepalive, ttlHops uint
-	var passwordFile, originatorPasswordFile string
-	var port int
-	var level slog.Level
+	v := &flagValues{}
+	c := &v.c
 	fs.StringVar(&c.RouterID, "router-id", "", "BGP identifier and cluster id (an IPv4 address). Required.")
-	fs.Var(&listen, "listen-address", "Address to accept sessions on; repeatable. Default: all.")
-	fs.IntVar(&port, "port", rr.DefaultPort, "BGP port.")
-	fs.Var(&clients, "clients", "CIDR prefix the agents connect from; repeatable. Required.")
-	fs.Var(&originators, "originator", "Address a backend (each controller replica's --bgp-local-address) connects from; repeatable. Required: after a start the reflector waits for their End-of-RIB.")
-	fs.UintVar(&asn, "asn", rr.DefaultASN, "The fabric's AS.")
-	fs.UintVar(&grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds.")
-	fs.UintVar(&deferral, "deferral-time", rr.DefaultDeferralTime, "Seconds to wait at most, after a start, for the originators' End-of-RIB.")
-	fs.UintVar(&hold, "hold-time", 0, "BGP hold time in seconds: 0 (GoBGP's 90) or at least 3.")
-	fs.UintVar(&keepalive, "keepalive", 0, "BGP keepalive interval in seconds, at most a third of the hold time; 0: a third of it.")
-	fs.StringVar(&passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the clients' sessions (one line); every agent needs the same. Requires --originator-password-file. Default: none.")
-	fs.StringVar(&originatorPasswordFile, "originator-password-file", "", "File with the TCP-MD5 password of the originators' sessions (one line), another than the clients': the controller replicas need it, the agents never get it. Default: none.")
-	fs.UintVar(&ttlHops, "ttl-security-hops", 0, "GTSM: accept sessions only from peers at most this many hops away (1: directly connected), which must use it too; 0: off.")
-	fs.TextVar(&level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	fs.Var(&v.listen, "listen-address", "Address to accept sessions on; repeatable. Default: all.")
+	fs.IntVar(&v.port, "port", rr.DefaultPort, "BGP port.")
+	fs.Var(&v.clients, "clients", "CIDR prefix the agents connect from; repeatable. Required.")
+	fs.Var(&v.originators, "originator", "Address a backend (each controller replica's --bgp-local-address) connects from; repeatable. Required: after a start the reflector waits for their End-of-RIB.")
+	fs.UintVar(&v.asn, "asn", rr.DefaultASN, "The fabric's AS.")
+	fs.UintVar(&v.grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds.")
+	fs.UintVar(&v.deferral, "deferral-time", rr.DefaultDeferralTime, "Seconds to wait at most, after a start, for the originators' End-of-RIB.")
+	fs.UintVar(&v.hold, "hold-time", 0, "BGP hold time in seconds: 0 (GoBGP's 90) or at least 3.")
+	fs.UintVar(&v.keepalive, "keepalive", 0, "BGP keepalive interval in seconds, at most a third of the hold time; 0: a third of it.")
+	fs.StringVar(&v.passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the clients' sessions (one line); every agent needs the same. Requires --originator-password-file. Default: none.")
+	fs.StringVar(&v.originatorPasswordFile, "originator-password-file", "", "File with the TCP-MD5 password of the originators' sessions (one line), another than the clients': the controller replicas need it, the agents never get it. Default: none.")
+	fs.UintVar(&v.ttlHops, "ttl-security-hops", 0, "GTSM: accept sessions only from peers at most this many hops away (1: directly connected), which must use it too; 0: off.")
+	fs.TextVar(&v.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
+	return fs, v
+}
+
+func parseFlags(args []string) (rr.Config, slog.Level, error) {
+	fs, v := newFlagSet()
 	if err := fs.Parse(args); err != nil {
 		return rr.Config{}, 0, err
 	}
+	c, listen, clients, originators := v.c, v.listen, v.clients, v.originators
+	asn, grt, deferral, hold, keepalive, ttlHops := v.asn, v.grt, v.deferral, v.hold, v.keepalive, v.ttlHops
+	passwordFile, originatorPasswordFile, port, level := v.passwordFile, v.originatorPasswordFile, v.port, v.level
 	if c.RouterID == "" || len(clients) == 0 || len(originators) == 0 {
 		return rr.Config{}, 0, errors.New("--router-id, --clients and --originator are required")
 	}

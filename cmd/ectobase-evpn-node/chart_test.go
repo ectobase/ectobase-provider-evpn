@@ -4,29 +4,19 @@
 package main
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/charttest"
 )
 
-// The chart's node.flags are this binary's flags, at its defaults (the
-// required ones aside): passing them changes nothing.
-func TestChartFlagsAreTheDefaults(t *testing.T) {
-	required := []string{"--vtep-address=10.0.0.1", "--rr=10.0.0.2"}
-	args := charttest.Args(t, "../../deploy/helm/ectobase-provider-evpn/values.yaml", "node")
-	if len(args) == 0 {
-		t.Fatal("the chart has no node.flags")
-	}
-	want, err := parseFlags(required)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := parseFlags(append(args, required...))
-	if err != nil {
-		t.Fatalf("the chart's flags %v: %v", args, err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("the chart's flags %v give\n%+v\nwant the defaults\n%+v", args, got, want)
-	}
+// The chart renders the binary's flags at their defaults (the required
+// ones aside, and those the template fills in), and has a value for each
+// of them.
+func TestChartFlags(t *testing.T) {
+	objs := charttest.Render(t, charttest.Chart, append(charttest.Required, "--set", "bgpPasswords.insecure=true",
+		"--set", "node.flags.vtep-address=10.0.0.3")...)
+	ds := charttest.Find(t, objs, "DaemonSet", charttest.Release+"-node")
+	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, ds, "node"), parseFlags, "rr", "vtep-address")
+	fs, _ := newFlagSet()
+	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "node"))
 }
