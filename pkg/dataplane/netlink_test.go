@@ -352,6 +352,11 @@ func TestNetlinkWritesSysctlsUnderSysctlDir(t *testing.T) {
 	for _, d := range []string{"ipv6/conf/br-43", "ipv6/conf/vx-43", "ipv6/conf/ectotest5", "ipv4/conf/br-43"} {
 		must(t, os.MkdirAll(filepath.Join(dir, d), 0o755))
 	}
+	// As the kernel's, the files exist (readable without CAP_DAC_OVERRIDE).
+	for _, f := range []string{"ipv6/conf/br-43/disable_ipv6", "ipv6/conf/vx-43/disable_ipv6", "ipv6/conf/ectotest5/disable_ipv6",
+		"ipv4/conf/br-43/arp_ignore", "ipv4/conf/br-43/rp_filter", "ipv4/conf/br-43/drop_unicast_in_l2_multicast"} {
+		must(t, os.WriteFile(filepath.Join(dir, f), []byte("0"), 0o644))
+	}
 	dp := Netlink{SysctlDir: dir}
 	t.Cleanup(func() { _ = dp.DeleteTap("ectotest5"); _ = dp.DeleteVNI(43) })
 	must(t, dp.EnsureVNI(43, vtep, 1450))

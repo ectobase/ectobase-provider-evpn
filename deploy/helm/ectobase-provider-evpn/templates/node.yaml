@@ -4,6 +4,7 @@
 {{- $clients := include "evpn.bgpSecret" (list . "clients") }}
 {{- if not $v.flags.rr }}{{ fail "node.flags.rr is required: the route reflectors (IP or IP:port), one per reflector" }}{{ end }}
 {{- include "ectobase.default" (list $flags "vtep-address" "$(HOST_IP)") }}
+{{- $_ := set $flags "sysctl-dir" "/host/proc/sys/net" }}
 {{- if $clients }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/clients/password" }}
 {{- end }}
@@ -35,6 +36,9 @@ spec:
       # leaves from the VTEP address.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       {{- with $v.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -55,6 +59,8 @@ spec:
             {{- range $v.modules }}
             - {{ . | quote }}
             {{- end }}
+          resources:
+            {{- toYaml $v.initResources | nindent 12 }}
           securityContext:
             privileged: true
           volumeMounts:
@@ -81,18 +87,24 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
           # Links, FDB, tc and taps (NET_ADMIN); the DHCP servers' packet
           # sockets (NET_RAW).
           securityContext:
             runAsUser: 0
             capabilities:
+              drop: [ALL]
               add: [NET_ADMIN, NET_RAW]
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: tun
               mountPath: /dev/net/tun
-            # Writable: the agent sets its devices' sysctls.
+            # Writable: the agent sets its devices' sysctls (--sysctl-dir;
+            # the container's own /proc/sys is read-only, and runc refuses
+            # mounts inside /proc). With hostNetwork they are the host's.
             - name: proc-sys-net
-              mountPath: /proc/sys/net
+              mountPath: /host/proc/sys/net
             - name: state
               mountPath: {{ $state }}
             - name: run

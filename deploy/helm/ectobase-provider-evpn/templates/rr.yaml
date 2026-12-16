@@ -31,6 +31,9 @@ spec:
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -63,6 +66,8 @@ spec:
           ports:
             - name: bgp
               containerPort: {{ $v.flags.port }}
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
           # Root for the BGP port (179); nothing else.
           securityContext:
             runAsUser: 0

@@ -52,7 +52,8 @@ func TestFlags(t *testing.T) {
 	if c.node.VTEP.String() != "192.168.1.11" || c.speaker.RouterID != "192.168.1.11" || c.speaker.LocalAddress != "192.168.1.11" ||
 		!reflect.DeepEqual([]string(c.speaker.RRs), []string{"192.168.1.1", "192.168.1.2:1179"}) || c.node.TapQueues != 2 ||
 		c.endpoint != defaultEndpoint || c.node.StateDir != defaultStateDir || c.speaker.ASN != 65000 ||
-		c.speaker.GracefulRestartTime != rr.DefaultGracefulRestartTime || c.speaker.Password != "" || c.speaker.TTLSecurityHops != 0 {
+		c.speaker.GracefulRestartTime != rr.DefaultGracefulRestartTime || c.speaker.Password != "" || c.speaker.TTLSecurityHops != 0 ||
+		c.dataplane.SysctlDir != dataplane.DefaultSysctlDir {
 		t.Fatalf("config %+v", c)
 	}
 	// The agent originates nothing and imports every route the reflectors send.
@@ -61,6 +62,9 @@ func TestFlags(t *testing.T) {
 	}
 	if c, err := parseFlags([]string{"--vtep-address=192.168.1.11", "--rr=192.168.1.1", "--asn=4200000001"}); err != nil || c.speaker.ASN != 4200000001 {
 		t.Fatalf("a four-octet AS: %+v, %v", c, err)
+	}
+	if c, err := parseFlags([]string{"--vtep-address=192.168.1.11", "--rr=192.168.1.1", "--sysctl-dir=/host/proc/sys/net"}); err != nil || c.dataplane.SysctlDir != "/host/proc/sys/net" {
+		t.Fatalf("--sysctl-dir: %+v, %v", c, err)
 	}
 	pw := writePassword(t, "s3cret")
 	if c, err := parseFlags([]string{"--vtep-address=192.168.1.11", "--rr=192.168.1.1", "--bgp-password-file=" + pw, "--ttl-security-hops=1"}); err != nil ||

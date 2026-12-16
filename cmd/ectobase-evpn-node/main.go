@@ -43,10 +43,11 @@ const (
 )
 
 type config struct {
-	endpoint string
-	node     node.Config
-	speaker  speaker.Config
-	level    slog.Level
+	endpoint  string
+	dataplane dataplane.Netlink
+	node      node.Config
+	speaker   speaker.Config
+	level     slog.Level
 }
 
 // flagValues are the flags' values, before parseFlags checks them.
@@ -72,6 +73,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.UintVar(&v.ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&c.node.StateDir, "state-dir", defaultStateDir, "Agent state (node.json).")
 	fs.IntVar(&c.node.TapQueues, "tap-queues", 1, "Queue pairs of every tap (multi-queue above 1).")
+	fs.StringVar(&c.dataplane.SysctlDir, "sysctl-dir", dataplane.DefaultSysctlDir, "The host's network sysctls, where the agent sets its devices'; in a container, the host's /proc/sys/net mounted elsewhere (a container cannot have it writable at /proc/sys/net).")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	return fs, v
 }
@@ -143,7 +145,7 @@ func runMain(args []string) int {
 // kernel's state stays, and the speaker goes without a NOTIFICATION (as a
 // process exit): the reflectors keep nothing of it, it originates nothing.
 func run(ctx context.Context, c *config, log *slog.Logger) error {
-	dp := dataplane.Netlink{}
+	dp := c.dataplane
 	c.node.Dataplane, c.node.Log = dp, log
 	n, err := node.New(c.node)
 	if err != nil {

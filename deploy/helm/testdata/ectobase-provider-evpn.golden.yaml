@@ -159,6 +159,9 @@ spec:
       # leaves from the VTEP address.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       nodeSelector:
         ectobase.dev/host: "true"
       # Loads the modules not loaded yet (no /sys/module/<name>) with
@@ -175,6 +178,12 @@ spec:
             - "sch_ingress"
             - "cls_bpf"
             - "act_gact"
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi
           securityContext:
             privileged: true
           volumeMounts:
@@ -193,6 +202,7 @@ spec:
             - --log-level=info
             - --rr=172.18.0.2
             - --state-dir=/var/lib/ectobase-evpn
+            - --sysctl-dir=/host/proc/sys/net
             - --tap-queues=1
             - --ttl-security-hops=0
             - --vtep-address=$(HOST_IP)
@@ -201,18 +211,28 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
           # Links, FDB, tc and taps (NET_ADMIN); the DHCP servers' packet
           # sockets (NET_RAW).
           securityContext:
             runAsUser: 0
             capabilities:
+              drop: [ALL]
               add: [NET_ADMIN, NET_RAW]
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: tun
               mountPath: /dev/net/tun
-            # Writable: the agent sets its devices' sysctls.
+            # Writable: the agent sets its devices' sysctls (--sysctl-dir;
+            # the container's own /proc/sys is read-only, and runc refuses
+            # mounts inside /proc). With hostNetwork they are the host's.
             - name: proc-sys-net
-              mountPath: /proc/sys/net
+              mountPath: /host/proc/sys/net
             - name: state
               mountPath: /var/lib/ectobase-evpn
             - name: run
@@ -282,6 +302,8 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: controller
           image: ghcr.io/ectobase/ectobase-evpn-controller:e2e
@@ -297,6 +319,7 @@ spec:
             - --collect-interval=1m
             - --fabric=default
             - --fabric-mtu=1500
+            - --health-probe-bind-address=:8091
             - --leader-elect=true
             - --log-level=info
             - --metrics-bind-address=0
@@ -312,6 +335,23 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+          ports:
+            - name: probes
+              containerPort: 8091
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probes
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probes
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -364,6 +404,9 @@ spec:
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -398,6 +441,12 @@ spec:
           ports:
             - name: bgp
               containerPort: 179
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
           # Root for the BGP port (179); nothing else.
           securityContext:
             runAsUser: 0

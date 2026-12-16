@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
@@ -106,7 +107,10 @@ type Options struct {
 	DisableLeaderElection bool
 	// MetricsBindAddress; "0" or empty disables metrics.
 	MetricsBindAddress string
-	Log                *slog.Logger
+	// HealthProbeBindAddress serves the liveness (/healthz) and readiness
+	// (/readyz) probes; "0" or empty disables them.
+	HealthProbeBindAddress string
+	Log                    *slog.Logger
 }
 
 func (o *Options) complete() error {
@@ -186,8 +190,9 @@ func Run(ctx context.Context, o Options) error {
 	ctrl.SetLogger(logr.FromSlogHandler(o.Log.Handler()))
 	l := &leader{o: o, done: make(chan struct{})}
 	mo := ctrl.Options{
-		Scheme:  Scheme(),
-		Metrics: metricsserver.Options{BindAddress: o.MetricsBindAddress},
+		Scheme:                 Scheme(),
+		Metrics:                metricsserver.Options{BindAddress: o.MetricsBindAddress},
+		HealthProbeBindAddress: o.HealthProbeBindAddress,
 		// As core's networkpoollet: Run may run more than once in a process
 		// (tests), and its controllers' names are fixed.
 		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
@@ -204,6 +209,12 @@ func Run(ctx context.Context, o Options) error {
 	mgr, err := ctrl.NewManager(o.Config, mo)
 	if err != nil {
 		return fmt.Errorf("controller: the manager: %w", err)
+	}
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		return err
+	}
+	if err := mgr.AddReadyzCheck("ping", healthz.Ping); err != nil {
+		return err
 	}
 	direct, err := client.New(o.Config, client.Options{Scheme: Scheme()})
 	if err != nil {

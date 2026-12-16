@@ -16,7 +16,7 @@ func TestChartFlags(t *testing.T) {
 	objs := charttest.Render(t, charttest.Chart, append(charttest.Required, "--set", "bgpPasswords.insecure=true",
 		"--set", "node.flags.vtep-address=10.0.0.3")...)
 	ds := charttest.Find(t, objs, "DaemonSet", charttest.Release+"-node")
-	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, ds, "node"), parseFlags, "rr", "vtep-address")
+	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, ds, "node"), parseFlags, "rr", "vtep-address", "sysctl-dir")
 	fs, _ := newFlagSet()
-	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "node"))
+	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "node"), "sysctl-dir")
 }

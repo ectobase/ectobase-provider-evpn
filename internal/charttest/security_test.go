@@ -1,0 +1,78 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package charttest_test
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/ectobase/ectobase-provider-evpn/internal/charttest"
+)
+
+// components are the chart's workloads, by component, with their
+// containers.
+var components = map[string]string{"controller": "controller", "rr": "rr", "node": "node"}
+
+// Every pod runs with the runtime's default seccomp profile, and every
+// container has resource requests and a memory limit.
+func TestPodsHaveSeccompAndResources(t *testing.T) {
+	objs := charttest.Render(t, chart, charttest.Required...)
+	for component, container := range components {
+		w := workload(t, objs, component)
+		if p, _, _ := unstructured.NestedString(w.Object, "spec", "template", "spec", "securityContext", "seccompProfile", "type"); p != "RuntimeDefault" {
+			t.Errorf("%s: seccompProfile %q, want RuntimeDefault", component, p)
+		}
+		names := []string{container}
+		if component == "node" {
+			names = append(names, "modules")
+		}
+		for _, name := range names {
+			c := charttest.Container(t, w, name)
+			for _, path := range [][]string{{"requests", "cpu"}, {"requests", "memory"}, {"limits", "memory"}} {
+				if v, _, _ := unstructured.NestedString(c, append([]string{"resources"}, path...)...); v == "" {
+					t.Errorf("%s container %s: no resources.%s.%s", component, name, path[0], path[1])
+				}
+			}
+		}
+	}
+}
+
+// The agent runs with NET_ADMIN and NET_RAW only, and cannot gain more.
+func TestNodeCapabilities(t *testing.T) {
+	c := charttest.Container(t, nodeDaemonSet(t), "node")
+	sc, _, _ := unstructured.NestedMap(c, "securityContext")
+	want := map[string]any{
+		"runAsUser":                0,
+		"allowPrivilegeEscalation": false,
+		"capabilities":             map[string]any{"drop": []any{"ALL"}, "add": []any{"NET_ADMIN", "NET_RAW"}},
+	}
+	if fmt.Sprint(sc) != fmt.Sprint(want) { // the numbers as YAML decodes them
+		t.Errorf("securityContext %v, want %v", sc, want)
+	}
+}
+
+// The controller's liveness (/healthz) and readiness (/readyz) probes are
+// on the port of its --health-probe-bind-address.
+func TestControllerProbes(t *testing.T) {
+	d := charttest.Find(t, charttest.Render(t, chart, append(charttest.Required,
+		"--set", "controller.flags.health-probe-bind-address=:9440")...), "Deployment", charttest.Release+"-controller")
+	c := charttest.Container(t, d, "controller")
+	if !slices.Contains(charttest.ContainerArgs(t, d, "controller"), "--health-probe-bind-address=:9440") {
+		t.Error("no --health-probe-bind-address=:9440")
+	}
+	ports, _, _ := unstructured.NestedSlice(c, "ports")
+	if fmt.Sprint(ports) != fmt.Sprint([]any{map[string]any{"name": "probes", "containerPort": 9440}}) {
+		t.Errorf("ports %v, want probes 9440", ports)
+	}
+	for probe, path := range map[string]string{"livenessProbe": "/healthz", "readinessProbe": "/readyz"} {
+		got, _, _ := unstructured.NestedMap(c, probe, "httpGet")
+		if !reflect.DeepEqual(got, map[string]any{"path": path, "port": "probes"}) {
+			t.Errorf("%s %v, want GET %s on probes", probe, got, path)
+		}
+	}
+}

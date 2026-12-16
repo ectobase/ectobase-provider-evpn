@@ -43,6 +43,8 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: controller
           image: {{ include "ectobase.image" (list . $v.image) }}
@@ -57,6 +59,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+          {{- include "evpn.probes" (list "ports" $flags) | nindent 10 }}
+          {{- include "evpn.probes" (list "probes" $flags) | nindent 10 }}
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

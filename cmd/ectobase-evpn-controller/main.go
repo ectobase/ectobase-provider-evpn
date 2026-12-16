@@ -88,6 +88,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.DurationVar(&o.CollectInterval, "collect-interval", controller.DefaultCollectInterval, "How often leases without grants and the backend's subjects are checked against the Machines, and those of gone Machines deleted.")
 	fs.BoolVar(&v.leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkpoollet.")
 	fs.StringVar(&o.MetricsBindAddress, "metrics-bind-address", "0", "Metrics address; 0 disables them.")
+	fs.StringVar(&o.HealthProbeBindAddress, "health-probe-bind-address", ":8091", "Address of the liveness (/healthz) and readiness (/readyz) probes; 0 disables them.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
 	return fs, v
 }

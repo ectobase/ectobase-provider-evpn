@@ -5,6 +5,7 @@ package charttest_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -91,5 +92,28 @@ func TestNodeWithoutModuleLoading(t *testing.T) {
 		if _, ok := p["nix-store"]; ok {
 			t.Errorf("%v: a nix-store volume", set)
 		}
+	}
+}
+
+// The agent writes its devices' sysctls through the host's /proc/sys/net,
+// mounted outside /proc: runc refuses any mount inside /proc ("cannot be
+// mounted because it is inside /proc"), so the pod would not start.
+func TestNodeSysctlsOutsideProc(t *testing.T) {
+	ds := nodeDaemonSet(t)
+	for _, name := range []string{"node", "modules"} {
+		for vol, path := range mounts(charttest.Container(t, ds, name)) {
+			if path == "/proc" || strings.HasPrefix(path, "/proc/") {
+				t.Errorf("container %s mounts %s at %s", name, vol, path)
+			}
+		}
+	}
+	if got := mounts(charttest.Container(t, ds, "node"))["proc-sys-net"]; got != "/host/proc/sys/net" {
+		t.Errorf("proc-sys-net at %q, want /host/proc/sys/net", got)
+	}
+	if p := hostPaths(ds)["proc-sys-net"]; p != "/proc/sys/net" {
+		t.Errorf("proc-sys-net is %q, want the host's /proc/sys/net", p)
+	}
+	if args := charttest.ContainerArgs(t, ds, "node"); !slices.Contains(args, "--sysctl-dir=/host/proc/sys/net") {
+		t.Errorf("args %v lack --sysctl-dir=/host/proc/sys/net", args)
 	}
 }
