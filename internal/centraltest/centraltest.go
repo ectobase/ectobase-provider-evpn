@@ -18,7 +18,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	utilsenvtest "github.com/ironcore-dev/ironcore/utils/envtest"
@@ -135,16 +134,12 @@ func Start(out io.Writer) (*Central, error) {
 }
 
 // apiServerCommand returns the aggregated apiserver's command: the binary
-// EnvAPIServerBinary names, or core's ectobase-apiserver built in core's
-// own module directory (the replace target of github.com/ectobase/ectobase)
-// into a temporary directory, which remove deletes.
+// EnvAPIServerBinary names, or core's ectobase-apiserver at the version
+// this module requires (a tool of go.mod), built into a temporary
+// directory, which remove deletes.
 func apiServerCommand() (command []string, remove func(), err error) {
 	if bin := os.Getenv(EnvAPIServerBinary); bin != "" {
 		return []string{bin}, func() {}, nil
-	}
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/ectobase/ectobase").Output()
-	if err != nil {
-		return nil, nil, fmt.Errorf("finding core's module directory: %w", err)
 	}
 	dir, err := os.MkdirTemp("", "ectobase-apiserver-")
 	if err != nil {
@@ -152,12 +147,11 @@ func apiServerCommand() (command []string, remove func(), err error) {
 	}
 	remove = func() { _ = os.RemoveAll(dir) }
 	bin := filepath.Join(dir, "ectobase-apiserver")
-	build := exec.Command("go", "build", "-o", bin, "./cmd/ectobase-apiserver")
-	build.Dir = strings.TrimSpace(string(out))
-	build.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=readonly")
+	build := exec.Command("go", "build", "-o", bin, "github.com/ectobase/ectobase/cmd/ectobase-apiserver")
+	build.Env = append(os.Environ(), "GOFLAGS=-mod=readonly")
 	if out, err := build.CombinedOutput(); err != nil {
 		remove()
-		return nil, nil, fmt.Errorf("building core's ectobase-apiserver in %s: %w: %s", build.Dir, err, out)
+		return nil, nil, fmt.Errorf("building core's ectobase-apiserver: %w: %s", err, out)
 	}
 	return []string{bin}, remove, nil
 }

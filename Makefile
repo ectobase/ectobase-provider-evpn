@@ -40,7 +40,7 @@ lint: ## Run golangci-lint
 
 .PHONY: tidy
 tidy: ## Tidy go.mod (never prompts for git credentials)
-	GIT_TERMINAL_PROMPT=0 $(GO) mod tidy
+	GOWORK=off GIT_TERMINAL_PROMPT=0 $(GO) mod tidy
 
 .PHONY: envtest-assets
 envtest-assets: ## Download envtest's kube-apiserver and etcd into bin/k8s and print their directory

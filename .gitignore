@@ -5,3 +5,6 @@ result-*
 # The aggregated apiserver writes its serving certificates into its working
 # directory (test/integration) when the integration test runs it.
 apiserver.local.config/
+# make dev-workspace writes ../go.work (outside the repository); never one here.
+go.work
+go.work.sum
