@@ -39,11 +39,13 @@ fmt: ## Format the sources
 vet: ## Run go vet
 	$(GO) vet ./...
 	if [ -d test/endtoend ]; then $(GO) vet -tags e2e ./test/endtoend/; fi
+	$(GO) vet -tags kindsmoke ./test/kindsmoke/
 
 .PHONY: lint
 lint: ## Run golangci-lint
 	golangci-lint run ./...
 	if [ -d test/endtoend ]; then golangci-lint run --build-tags e2e ./test/endtoend/; fi
+	golangci-lint run --build-tags kindsmoke ./test/kindsmoke/
 
 .PHONY: tidy
 tidy: ## Tidy go.mod (never prompts for git credentials)
@@ -119,3 +121,7 @@ test-chart: ## Lint, render and validate the chart (kubeconform, Kubernetes 1.33
 .PHONY: chart-golden
 chart-golden: ## Rewrite the chart's golden file (deploy/helm/testdata) from its render
 	SKIP_DEFAULTS=1 UPDATE_GOLDEN=1 hack/test-chart.sh $(CHART) ectobase-evpn-system e2e
+
+.PHONY: kind-smoke
+kind-smoke: images ## Install the reflector and the agent into a new kind cluster and check them (deletes it again; hack/kind-smoke.sh)
+	hack/kind-smoke.sh

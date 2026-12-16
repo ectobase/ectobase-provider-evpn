@@ -55,6 +55,8 @@
             iputils # ping: the data-path test
             kubernetes-helm
             kubeconform
+            kind # make kind-smoke
+            kubectl
           ];
           # hack/test-chart.sh validates against these.
           ECTOBASE_K8S_SCHEMAS = k8sSchemas;
