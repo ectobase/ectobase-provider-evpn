@@ -31,30 +31,82 @@ Two deployment models are supported. Either one is valid for each part:
   `make generate`; Helm installs them but never upgrades them: apply
   `crds/` before an upgrade), the controller (Deployment with its RBAC),
   the reflectors (Deployment, host network, one per node) and the agent
-  (DaemonSet). The TCP-MD5 passwords (`bgpPasswords`) become two Secrets.
-  Every flag is a `flags` value at the binary's default; the addresses
-  default to the node's IP. A pod of the agent needs the following, which
-  the chart's DaemonSet gives it:
+  (DaemonSet). Every flag is a `flags` value at the binary's default; the
+  addresses default to the node's IP. A render fails, naming the value,
+  without `controller.flags.rr`, `node.flags.rr`, `rr.flags.clients` and
+  `rr.flags.originator` (of an enabled component): the binaries refuse to
+  start without them.
+
+  **Passwords.** By default the chart generates both TCP-MD5 passwords (32
+  random letters and digits) into the Secrets `<release>-bgp-clients` and
+  `<release>-bgp-originators` (key `password`), once: `helm upgrade` reads
+  them back (`lookup`) and keeps them. To draw new ones, delete both
+  Secrets, `helm upgrade`, then restart the reflectors, the controller and
+  the agents. `helm template` cannot look the Secrets up: applying its
+  output replaces the passwords with new ones. Instead,
+  `bgpPasswords.existingSecrets.{clients,originators}` names Secrets of
+  your own (both or neither). Unauthenticated sessions need
+  `bgpPasswords.insecure: true` (tests only).
+
+  **Probes, resources, seccomp.** Every pod runs with
+  `seccompProfile: RuntimeDefault` and every container has `resources`
+  (values `<component>.resources`, the init container's
+  `node.initResources`). The controller has a liveness (`/healthz`) and a
+  readiness (`/readyz`) probe on `--health-probe-bind-address` (default
+  `:8091`; with `hostNetwork` a port on its node). The reflectors and the
+  agents have none: a reflector's port takes TCP-MD5 from its clients'
+  prefixes, so a kubelet probe from the node's address is dropped, and
+  the agent serves only a unix socket. Both exit on a fatal error, and
+  Kubernetes restarts them.
+
+  A pod of the agent needs the following, which the chart's DaemonSet
+  gives it:
   - `hostNetwork: true`. The taps, bridges and VXLAN devices must be in
     the host's network namespace, where cloud-hypervisor opens the taps,
     and the BGP session leaves from the VTEP address.
   - The capabilities `NET_ADMIN` (links, FDB, neighbours, tc, tap
-    creation) and `NET_RAW` (the DHCP servers' packet sockets), or
-    `privileged`.
+    creation) and `NET_RAW` (the DHCP servers' packet sockets). The chart
+    drops every other one, with `allowPrivilegeEscalation: false`.
   - A writable `/proc/sys/net`. Kubernetes mounts `/proc/sys` read-only
-    unless the pod is privileged, so either run it privileged or mount
-    the host's `/proc/sys/net` read-write.
+    unless the pod is privileged, and runc refuses any mount inside
+    `/proc` (the pod does not start), so the chart mounts the host's
+    `/proc/sys/net` at `/host/proc/sys/net` and sets `--sysctl-dir` to
+    it. With `hostNetwork` those are the host's sysctls.
   - Access to `/dev/net/tun`.
   - The kernel modules listed under [Host requirements](#host-requirements).
-    Load them on the host (`/etc/modules-load.d`) or from an init
-    container with `/lib/modules` mounted.
+    The chart's init container (privileged) loads those not loaded yet
+    (no `/sys/module/<name>`) with `modprobe`, from the host's module
+    directory `node.modulesPath` (default `/lib/modules`) mounted at
+    `/lib/modules`. On NixOS the modules are under
+    `/run/booted-system/kernel-modules/lib/modules` and link into the
+    store: set `node.modulesPath` to that and `node.mountNixStore: true`
+    (or load them with `boot.kernelModules`).
+    `node.loadModules: false`, or no `node.modules`, drops the init
+    container: the host loads them (`/etc/modules-load.d`).
   - The state directory on the host: a `hostPath` for `--state-dir`
     (`/var/lib/ectobase-evpn`). The kernel devices outlive the pod, and
     the agent re-adopts them from `node.json`. Without that file, the
     agent would sweep them on start as devices of no attachment.
   - The socket directory shared with core's poollet: a `hostPath` for
-    `/run/ectobase`, where `--endpoint` is.
+    `/run/ectobase`, where `--endpoint` is. In core's chart set
+    `poollet.flags.network-node-endpoint` to
+    `unix:///run/ectobase/evpn-node.sock` (the agent's `--endpoint`); its
+    poollet mounts the same `/run/ectobase`.
   - One pod per host (a DaemonSet), with no rolling-update surge.
+
+  `make test-chart` lints and renders the chart (kubeconform) and
+  compares its golden file; the Go tests render it with `helm template`
+  (`internal/charttest`, each binary's `TestChartFlags`: every rendered
+  flag is the binary's default and every binary flag has a value).
+  kubeconform skips the CRDs (no 1.33 schema has them); envtest's
+  kube-apiserver loads the same files (`config/crd/bases`, which
+  `make test-chart` requires `crds/` to equal) in the tests.
+  `make test-images` also runs the init container's script against a fake
+  `/sys/module`. `make kind-smoke` installs the reflector and the agent
+  into a kind cluster (the controller needs core's central, so it is
+  off): both start, the agent's session comes up with the generated
+  passwords, an Attach through the agent's socket makes its devices and
+  sysctls, and `helm upgrade` keeps the passwords.
 
   A reflector or controller pod also needs a **stable source address**.
   Each reflector lists every controller replica's `--bgp-local-address`
@@ -93,7 +145,8 @@ Two deployment models are supported. Either one is valid for each part:
 5. **Hosts.** Run `ectobase-evpn-node` on each host:
    - with `--vtep-address` and `--rr`;
    - give core's poollet
-     `--network-node-endpoint=unix:///run/ectobase/evpn-node.sock`;
+     `--network-node-endpoint=unix:///run/ectobase/evpn-node.sock`
+     (core's chart: `poollet.flags.network-node-endpoint`);
    - make the poollet's `--storage-address` include the
      `--vtep-address` (see [Address fencing](#address-fencing));
    - keep the host's DHCP client and network manager away from `ecto*`,
@@ -212,6 +265,8 @@ range. Widening the range ends `VNIRangeExhausted` at the next retry
 
 All of these are optional. Use both passwords or neither: the reflector
 requires `--originator-password-file` once `--bgp-password-file` is set.
+The binaries default to none; the Helm chart sets both by default
+(generated, or `bgpPasswords.existingSecrets`; see [Deployment](#deployment)).
 
 | Password | Reflectors' flag | Who also holds it | Rule |
 |---|---|---|---|
@@ -253,6 +308,8 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   FabricSubjects, the `FabricEpoch` and the Lease.
 - **`--leader-elect`** (default true) should stay on.
 - **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
+- **`--health-probe-bind-address`** (default `:8091`; `0` is off) serves
+  `/healthz` and `/readyz`.
 
 ### Agent
 
@@ -276,6 +333,9 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--endpoint`** (default `unix:///run/ectobase/evpn-node.sock`) is the
   socket the poollet connects to.
 - **`--state-dir`** (default `/var/lib/ectobase-evpn`) holds `node.json`.
+- **`--sysctl-dir`** (default `/proc/sys/net`) is where the agent sets
+  its devices' sysctls. In a container, mount the host's `/proc/sys/net`
+  elsewhere and point this there (the chart: `/host/proc/sys/net`).
 
 ### Address fencing
 

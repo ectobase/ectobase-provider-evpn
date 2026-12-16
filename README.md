@@ -134,5 +134,8 @@ failure behaviour and the known gaps.
 - **`make generate`** regenerates the CRDs and the deepcopy code.
 - **`make test-chart`** lints, renders and validates the Helm chart and
   checks its golden file, its CRDs and `deploy/rbac` (`make rbac`) are
-  current; **`make images`** builds and loads the images.
+  current; **`make images`** builds and loads the images, and
+  **`make test-images`** runs them (and the node image's module loading);
+  **`make kind-smoke`** installs the reflector and the agent into a kind
+  cluster and checks them (see `docs/operations.md`).
 - **`make vet lint`** run the static checks.
