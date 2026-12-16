@@ -1,0 +1,19 @@
+# As the e2e suite deploys it: the controller and one reflector on
+# central's node (hostNetwork), the agents on the pool clusters' hosts.
+image:
+  tag: e2e
+bgpPasswords:
+  clients: clients-secret
+  originators: originators-secret
+controller:
+  flags:
+    rr: [172.18.0.2]
+rr:
+  flags:
+    clients: [172.18.0.0/16]
+    originator: [172.18.0.2]
+node:
+  nodeSelector:
+    ectobase.dev/host: "true"
+  flags:
+    rr: [172.18.0.2]

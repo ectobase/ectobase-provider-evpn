@@ -1,0 +1,80 @@
+{{- if .Values.controller.enabled }}
+{{- $v := .Values.controller }}
+{{- $flags := deepCopy $v.flags }}
+{{- include "ectobase.default" (list $flags "bgp-local-address" "$(HOST_IP)") }}
+{{- include "ectobase.default" (list $flags "router-id" "$(HOST_IP)") }}
+{{- if .Values.bgpPasswords.originators }}
+{{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/originators/password" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list . "controller") | nindent 4 }}
+spec:
+  replicas: {{ $v.replicas }}
+  selector:
+    matchLabels:
+      {{- include "ectobase.selectorLabels" (list . "controller") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ectobase.labels" (list . "controller") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-controller
+      hostNetwork: {{ $v.hostNetwork }}
+      {{- if $v.hostNetwork }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: controller
+          image: {{ include "ectobase.image" (list . $v.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- include "ectobase.flags" $flags | trim | nindent 12 }}
+            {{- with $v.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: run
+              mountPath: /run/ectobase
+            {{- if .Values.bgpPasswords.originators }}
+            - name: originators
+              mountPath: /etc/ectobase/evpn/originators
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: run
+          emptyDir: {}
+        {{- if .Values.bgpPasswords.originators }}
+        - name: originators
+          secret:
+            secretName: {{ .Release.Name }}-bgp-originators
+            defaultMode: 0440
+        {{- end }}
+{{- end }}

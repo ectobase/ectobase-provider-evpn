@@ -24,9 +24,17 @@ Two deployment models are supported. Either one is valid for each part:
   except for `ExecStart`. There is no controller unit: the controller
   needs only a kubeconfig for central, and it can run anywhere that
   reaches central and the reflectors.
-- **Kubernetes.** Not shipped yet: DaemonSet and Deployment manifests are
-  planned for a separate deploy slice. A pod of the agent needs the
-  following:
+- **Kubernetes.** The Helm chart
+  [deploy/helm/ectobase-provider-evpn](../deploy/helm/ectobase-provider-evpn)
+  (images `ghcr.io/ectobase/ectobase-evpn-{controller,rr,node}`, `make
+  images`) installs the CRDs (`crds/`, copied from `config/crd/bases` by
+  `make generate`; Helm installs them but never upgrades them: apply
+  `crds/` before an upgrade), the controller (Deployment with its RBAC),
+  the reflectors (Deployment, host network, one per node) and the agent
+  (DaemonSet). The TCP-MD5 passwords (`bgpPasswords`) become two Secrets.
+  Every flag is a `flags` value at the binary's default; the addresses
+  default to the node's IP. A pod of the agent needs the following, which
+  the chart's DaemonSet gives it:
   - `hostNetwork: true`. The taps, bridges and VXLAN devices must be in
     the host's network namespace, where cloud-hypervisor opens the taps,
     and the BGP session leaves from the VTEP address.
@@ -64,8 +72,9 @@ Two deployment models are supported. Either one is valid for each part:
    - `networkvniclaims`
    - `fabricsubjects`
    - `fabricepochs`
-2. **RBAC.** Apply `deploy/rbac/ectobase-evpn-controller.yaml`, adjusted
-   to the controller's identity and namespace (see [RBAC](#rbac)).
+2. **RBAC.** Apply `deploy/rbac/ectobase-evpn-controller.yaml` (rendered
+   from the chart by `make rbac`), adjusted to the controller's identity
+   and namespace (see [RBAC](#rbac)).
 3. **Reflectors.** Run two.
    - `--router-id`: an IPv4 address; it is also the cluster id.
    - `--clients`: the prefixes the hosts connect from.
@@ -371,9 +380,11 @@ Meanwhile its grant stays `Ready` and committed, held unrouted.
 ## RBAC
 
 `deploy/rbac/ectobase-evpn-controller.yaml` is the controller's complete
-set of permissions. `cmd/ectobase-evpn-controller`'s run test and the
-end-to-end test run the controller with exactly these permissions,
-through impersonation.
+set of permissions. It is the chart's `templates/controller-rbac.yaml`
+rendered for the release `ectobase-evpn` in `ectobase-evpn-system` (`make
+rbac`; `make test-chart` fails when it is stale): edit the template.
+`cmd/ectobase-evpn-controller`'s run test and the end-to-end test run the
+controller with exactly these permissions, through impersonation.
 
 - **ServiceAccount:** `ectobase-evpn-controller` in `ectobase-evpn-system`.
   Rename both throughout if your identity or `--namespace` differs.

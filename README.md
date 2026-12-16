@@ -132,4 +132,7 @@ failure behaviour and the known gaps.
     Networks, a guest unable to reach its host, a reflector restart, a
     live migration and a host Fence.
 - **`make generate`** regenerates the CRDs and the deepcopy code.
+- **`make test-chart`** lints, renders and validates the Helm chart and
+  checks its golden file, its CRDs and `deploy/rbac` (`make rbac`) are
+  current; **`make images`** builds and loads the images.
 - **`make vet lint`** run the static checks.

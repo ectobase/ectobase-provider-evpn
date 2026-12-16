@@ -20,9 +20,16 @@ build: ## Build every package
 binaries: ## Build the binaries into bin/
 	$(GO) build -o $(LOCALBIN)/ ./cmd/...
 
+CHART := deploy/helm/ectobase-provider-evpn
+
 .PHONY: generate
-generate: ## Generate the CRDs (config/crd/bases) and the deepcopy functions
+generate: ## Generate the CRDs (config/crd/bases, copied into the chart's crds/) and the deepcopy functions
 	$(GO) tool controller-gen object:headerFile=hack/boilerplate.go.txt paths=./api/... crd:crdVersions=v1 output:crd:dir=config/crd/bases
+	mkdir -p $(CHART)/crds && rm -f $(CHART)/crds/*.yaml && cp config/crd/bases/*.yaml $(CHART)/crds/
+
+.PHONY: rbac
+rbac: ## Render deploy/rbac/ectobase-evpn-controller.yaml from the chart
+	hack/render-rbac.sh > deploy/rbac/ectobase-evpn-controller.yaml
 
 .PHONY: fmt
 fmt: ## Format the sources
@@ -101,3 +108,13 @@ test-images: images ## Run each image's binary with --help
 .PHONY: push-images
 push-images: images ## Push every image to ghcr.io (for CI; needs a login)
 	@set -e; for i in $(IMAGES); do docker push "ghcr.io/ectobase/$$i:$$(nix eval --raw .#image-$$i.imageTag)"; done
+
+.PHONY: test-chart
+test-chart: ## Lint, render and validate the chart (kubeconform, Kubernetes 1.33), compare its golden file, and check its CRDs and deploy/rbac are current
+	hack/test-chart.sh $(CHART) ectobase-evpn-system e2e
+	diff -r config/crd/bases $(CHART)/crds
+	hack/render-rbac.sh | diff -u deploy/rbac/ectobase-evpn-controller.yaml -
+
+.PHONY: chart-golden
+chart-golden: ## Rewrite the chart's golden file (deploy/helm/testdata) from its render
+	UPDATE_GOLDEN=1 hack/test-chart.sh $(CHART) ectobase-evpn-system e2e

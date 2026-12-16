@@ -1,0 +1,99 @@
+# Images: <registry>/<component image>:<tag>; tag defaults to the chart's appVersion.
+image:
+  registry: ghcr.io/ectobase
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# The TCP-MD5 passwords (one line, 1-80 bytes), both or neither: the
+# clients' (the agents and the reflectors) and the originators' (the
+# controller and the reflectors). Each one set becomes a Secret, and the
+# components' password-file flags.
+bgpPasswords:
+  clients: ""
+  originators: ""
+
+# The controller, against central (in-cluster). With hostNetwork its BGP
+# source address and router id default to its node's IP: list every
+# replica's node IP as an rr.flags.originator.
+controller:
+  enabled: true
+  image: ectobase-evpn-controller
+  replicas: 1
+  hostNetwork: true
+  nodeSelector: {}
+  tolerations: []
+  # The flags of ectobase-evpn-controller, by name, with its defaults;
+  # bgp-local-address and router-id "" are the node's IP.
+  flags:
+    address-fence-duration: 3h
+    asn: 65000
+    bgp-graceful-restart-time: 30
+    bgp-hold-time: 9
+    bgp-keepalive: 3
+    bgp-local-address: ""
+    bgp-password-file: ""
+    collect-interval: 1m
+    fabric: default
+    fabric-mtu: 1500
+    kubeconfig: ""
+    leader-elect: true
+    log-level: info
+    metrics-bind-address: "0"
+    namespace: ectobase-evpn-system
+    resync-interval: 10s
+    router-id: ""
+    rr: []
+    runtime-endpoint: unix:///run/ectobase/evpn-runtime.sock
+    ttl-security-hops: 0
+    vni-range: 10000-19999
+  extraArgs: []
+
+# The route reflectors (hostNetwork, one per node; run two). Their router
+# id defaults to the node's IP.
+rr:
+  enabled: true
+  image: ectobase-evpn-rr
+  replicas: 1
+  nodeSelector: {}
+  tolerations: []
+  # The flags of ectobase-evpn-rr, by name, with its defaults; router-id ""
+  # is the node's IP.
+  flags:
+    asn: 65000
+    bgp-password-file: ""
+    clients: []
+    deferral-time: 30
+    graceful-restart-time: 120
+    hold-time: 0
+    keepalive: 0
+    listen-address: []
+    log-level: info
+    originator: []
+    originator-password-file: ""
+    port: 179
+    router-id: ""
+    ttl-security-hops: 0
+  extraArgs: []
+
+# The host agent on every host (DaemonSet), next to core's poollet.
+node:
+  enabled: true
+  image: ectobase-evpn-node
+  nodeSelector: {}
+  tolerations: []
+  # Kernel modules the init container loads before the agent starts.
+  modules: [vxlan, bridge, tun, sch_ingress, cls_bpf, act_gact]
+  # The flags of ectobase-evpn-node, by name, with its defaults;
+  # vtep-address "" is the node's IP.
+  flags:
+    asn: 65000
+    bgp-password-file: ""
+    endpoint: unix:///run/ectobase/evpn-node.sock
+    graceful-restart-time: 120
+    log-level: info
+    rr: []
+    state-dir: /var/lib/ectobase-evpn
+    tap-queues: 1
+    ttl-security-hops: 0
+    vtep-address: ""
+  extraArgs: []

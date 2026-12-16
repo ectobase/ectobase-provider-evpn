@@ -1,0 +1,116 @@
+{{- if .Values.controller.enabled }}
+{{- $ns := .Values.controller.flags.namespace }}
+# The permissions of ectobase-evpn-controller on central, for its
+# ServiceAccount; deploy/rbac/ectobase-evpn-controller.yaml is this
+# template rendered (make rbac). cmd/ectobase-evpn-controller's
+# TestRunDrivesTheFabricWithItsRBAC runs the controller with exactly
+# these permissions.
+#
+# Cluster-wide (ClusterRole):
+# - evpn: Networks (in every tenant namespace) and their status, the
+#   NetworkLeases and NetworkAddressClaims of the IPAM, and the
+#   cluster-scoped NetworkVNIClaims;
+# - core's networkpoollet (pkg/networkpoollet's doc): NetworkAttachments,
+#   patched by server-side apply with their status; Fences read and their
+#   status patched (its own enforcer entry); Machines read (get, past the
+#   cache), by the networkpoollet and by the IPAM, which keeps a lease
+#   while its Machine wants it; and listed (live, by pages), by the
+#   backend, which deletes the FabricSubjects of gone Machines;
+# - events, for the manager's leader-election events.
+# In --namespace only (Role): the FabricSubjects (the backend's state, read
+# through an informer, so list and watch; deleted once their Machine is
+# gone), the FabricEpoch (the leader-token counter; deleted, the next
+# leader creates it again above every stored token) and the
+# leader-election Lease.
+#
+# Tenants must get none of networks/status, networkleases,
+# networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
+# (no write of them): they are the provider's.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-controller
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-controller
+rules:
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networks"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networks/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networkleases"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networkaddressclaims"]
+    verbs: ["get", "list", "create", "update", "delete", "deletecollection"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["networkvniclaims"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["networkattachments"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["networkattachments/status"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["fences"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["fences/status"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["compute.ectobase.dev"]
+    resources: ["machines"]
+    verbs: ["get", "list"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-controller
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-controller
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["fabricsubjects"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["fabricepochs"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-controller
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-controller
+    namespace: {{ .Release.Namespace }}
+{{- end }}

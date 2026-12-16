@@ -1,0 +1,91 @@
+{{- if .Values.rr.enabled }}
+{{- $v := .Values.rr }}
+{{- $flags := deepCopy $v.flags }}
+{{- include "ectobase.default" (list $flags "router-id" "$(HOST_IP)") }}
+{{- if .Values.bgpPasswords.clients }}
+{{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/clients/password" }}
+{{- $_ := set $flags "originator-password-file" "/etc/ectobase/evpn/originators/password" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-rr
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list . "rr") | nindent 4 }}
+spec:
+  replicas: {{ $v.replicas }}
+  # A reflector binds the BGP port on its node: never two on one node.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ectobase.selectorLabels" (list . "rr") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ectobase.labels" (list . "rr") | nindent 8 }}
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "ectobase.selectorLabels" (list . "rr") | nindent 18 }}
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: rr
+          image: {{ include "ectobase.image" (list . $v.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- include "ectobase.flags" $flags | trim | nindent 12 }}
+            {{- with $v.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          ports:
+            - name: bgp
+              containerPort: {{ $v.flags.port }}
+          # Root for the BGP port (179); nothing else.
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [NET_BIND_SERVICE]
+          {{- if .Values.bgpPasswords.clients }}
+          volumeMounts:
+            - name: clients
+              mountPath: /etc/ectobase/evpn/clients
+              readOnly: true
+            - name: originators
+              mountPath: /etc/ectobase/evpn/originators
+              readOnly: true
+          {{- end }}
+      {{- if .Values.bgpPasswords.clients }}
+      volumes:
+        - name: clients
+          secret:
+            secretName: {{ .Release.Name }}-bgp-clients
+            defaultMode: 0400
+        - name: originators
+          secret:
+            secretName: {{ .Release.Name }}-bgp-originators
+            defaultMode: 0400
+      {{- end }}
+{{- end }}
