@@ -203,13 +203,14 @@ func bpfIngress(l netlink.Link, prog []bpf.RawInstruction) error {
 	return err
 }
 
-// sysctlRoot is where the network sysctls are (tests).
-var sysctlRoot = "/proc/sys/net"
+// DefaultSysctlDir is where the network sysctls are: those of the
+// namespace of the thread that opens them.
+const DefaultSysctlDir = "/proc/sys/net"
 
-// sysctl writes a network sysctl of the calling thread's namespace, such
-// as "ipv6/conf/br-7/disable_ipv6".
-func sysctl(name, value string) error {
-	return os.WriteFile(filepath.Join(sysctlRoot, name), []byte(value), 0)
+// sysctl writes a network sysctl under dir (DefaultSysctlDir, or the same
+// mounted elsewhere), such as "ipv6/conf/br-7/disable_ipv6".
+func sysctl(dir, name, value string) error {
+	return os.WriteFile(filepath.Join(dir, name), []byte(value), 0)
 }
 
 // isolate keeps a device out of the host's IP stack: no IPv6 on it (no
@@ -222,7 +223,7 @@ func sysctl(name, value string) error {
 // (dropIngress) whatever the host's global settings (rp_filter is the
 // maximum of the device's and "all", so a loose "all" wins). On a host
 // without IPv6 (ipv6.disable=1) the ipv6 sysctls are missing: done.
-func isolate(l netlink.Link, bridge bool) error {
+func isolate(dir string, l netlink.Link, bridge bool) error {
 	name := l.Attrs().Name
 	settings := [][2]string{{"ipv6/conf/" + name + "/disable_ipv6", "1"}}
 	if bridge {
@@ -246,7 +247,7 @@ func isolate(l netlink.Link, bridge bool) error {
 		}
 	}
 	for _, s := range settings {
-		err := sysctl(s[0], s[1])
+		err := sysctl(dir, s[0], s[1])
 		if errors.Is(err, fs.ErrNotExist) && strings.HasPrefix(s[0], "ipv6/") {
 			// No IPv6 on the host (ipv6.disable=1): the device has none.
 			continue

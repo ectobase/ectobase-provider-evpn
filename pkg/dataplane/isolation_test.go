@@ -91,7 +91,7 @@ func addGuest(t *testing.T, host int, vni uint32, port, mac, ip string, guarded 
 		br, err := netlink.LinkByName(BridgeName(vni))
 		must(t, err)
 		if guarded {
-			must(t, ensurePort(l, br, g.guard()))
+			must(t, ensurePort(DefaultSysctlDir, l, br, g.guard()))
 			return
 		}
 		must(t, netlink.LinkSetMaster(l, br))
@@ -118,7 +118,7 @@ func TestGuestCannotReachTheHost(t *testing.T) {
 		must(t, netlink.LinkSetUp(u))
 		must(t, netlink.RouteAdd(&netlink.Route{LinkIndex: u.Attrs().Index, Gw: net.IPv4(192, 0, 2, 254)}))
 		for _, c := range []string{"all", "default"} {
-			must(t, sysctl("ipv4/conf/"+c+"/rp_filter", "0"))
+			must(t, sysctl(DefaultSysctlDir, "ipv4/conf/"+c+"/rp_filter", "0"))
 		}
 	})
 	g := &guest{pid: netnsProc(t), mac: "02:ec:00:00:00:05", ip: "10.1.0.5", port: "g"}
@@ -137,7 +137,7 @@ func TestGuestCannotReachTheHost(t *testing.T) {
 		must(t, Netlink{}.EnsureVNI(100, netip.MustParseAddr("192.0.2.1"), 1450))
 		l, _ := netlink.LinkByName(g.port)
 		br, _ := netlink.LinkByName(BridgeName(100))
-		must(t, ensurePort(l, br, g.guard()))
+		must(t, ensurePort(DefaultSysctlDir, l, br, g.guard()))
 	})
 	var foreign []string
 	for _, f := range frames(fd, 4*time.Second) {
@@ -205,7 +205,7 @@ func TestGuestCannotReachTheHost(t *testing.T) {
 	// stack only through the bridge's ingress, which drops it.
 	var brMAC string
 	in(t, host, func() {
-		must(t, sysctl("ipv4/conf/br-100/rp_filter", "0"))
+		must(t, sysctl(DefaultSysctlDir, "ipv4/conf/br-100/rp_filter", "0"))
 		br, err := netlink.LinkByName("br-100")
 		must(t, err)
 		brMAC = br.Attrs().HardwareAddr.String()

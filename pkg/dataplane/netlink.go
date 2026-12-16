@@ -21,8 +21,20 @@ const VXLANPort = 4789
 
 // Netlink is the Dataplane of the running kernel. It needs CAP_NET_ADMIN
 // in the network namespace's user namespace (root, or `unshare -rn`), and
-// writes the devices' sysctls under /proc/sys/net.
-type Netlink struct{}
+// writes the devices' sysctls under SysctlDir.
+type Netlink struct {
+	// SysctlDir is the network sysctls' directory; "" is DefaultSysctlDir.
+	// A container has the host's mounted elsewhere: it cannot have it
+	// writable at /proc/sys/net.
+	SysctlDir string
+}
+
+func (n Netlink) sysctlDir() string {
+	if n.SysctlDir == "" {
+		return DefaultSysctlDir
+	}
+	return n.SysctlDir
+}
 
 var _ Dataplane = Netlink{}
 
@@ -72,7 +84,7 @@ func ensureLink(name, kind string, add func() error) (netlink.Link, error) {
 	return l, nil
 }
 
-func (Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
+func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 	bn, vn := BridgeName(vni), VXLANName(vni)
 	br, err := ensureLink(bn, "bridge", func() error {
 		off := false
@@ -101,8 +113,8 @@ func (Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 	return apply([]change{
 		{"marking " + bn, func() error { return setAlias(br) }},
 		{"marking " + vn, func() error { return setAlias(vx) }},
-		{"isolating " + bn, func() error { return isolate(br, true) }},
-		{"isolating " + vn, func() error { return isolate(vx, false) }},
+		{"isolating " + bn, func() error { return isolate(n.sysctlDir(), br, true) }},
+		{"isolating " + vn, func() error { return isolate(n.sysctlDir(), vx, false) }},
 		{"dropping what " + bn + " delivers to the host", func() error { return dropIngress(br) }},
 		{"mtu of " + bn, func() error { return setMTU(br, mtu) }},
 		{"mtu of " + vn, func() error { return setMTU(vx, mtu) }},
@@ -161,7 +173,7 @@ func deleteLink(name string) error {
 // queue pair): TUNSETIFF refuses a tap whose multi-queue flag differs. An
 // adopted tap of the other multi-queue flag is made again, unless it is
 // in use (a VM has queues of it open): then it stays as it is.
-func (Netlink) EnsureTap(t Tap) error {
+func (n Netlink) EnsureTap(t Tap) error {
 	if !strings.HasPrefix(t.Name, TapPrefix) {
 		return fmt.Errorf("tap %s: not an agent's tap (%s…)", t.Name, TapPrefix)
 	}
@@ -206,7 +218,7 @@ func (Netlink) EnsureTap(t Tap) error {
 	}); err != nil {
 		return fmt.Errorf("tap %s: %w", t.Name, err)
 	}
-	if err := ensurePort(l, br, t.Guard); err != nil {
+	if err := ensurePort(n.sysctlDir(), l, br, t.Guard); err != nil {
 		return fmt.Errorf("tap %s: %w", t.Name, err)
 	}
 	return nil
@@ -216,9 +228,9 @@ func (Netlink) EnsureTap(t Tap) error {
 // its ingress, bridge learning off, and its guest's MAC a static, sticky
 // entry on it unless the bridge has an entry for the MAC (the FDB's
 // reconcile owns those).
-func ensurePort(l, br netlink.Link, g Guard) error {
+func ensurePort(dir string, l, br netlink.Link, g Guard) error {
 	return apply([]change{
-		{"isolating", func() error { return isolate(l, false) }},
+		{"isolating", func() error { return isolate(dir, l, false) }},
 		{"guard", func() error { return guardIngress(l, g) }},
 		{"master " + br.Attrs().Name, func() error {
 			if l.Attrs().MasterIndex == br.Attrs().Index {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -340,4 +341,32 @@ func TestTapInUseReportsItsVM(t *testing.T) {
 			_ = unix.Close(fd)
 		}
 	})
+}
+
+// With SysctlDir the devices' sysctls are written there: a container
+// cannot have the host's /proc/sys/net mounted writable at /proc/sys/net
+// (runc refuses mounts inside /proc), so it mounts it elsewhere.
+func TestNetlinkWritesSysctlsUnderSysctlDir(t *testing.T) {
+	userns.Require(t)
+	dir := t.TempDir()
+	for _, d := range []string{"ipv6/conf/br-43", "ipv6/conf/vx-43", "ipv6/conf/ectotest5", "ipv4/conf/br-43"} {
+		must(t, os.MkdirAll(filepath.Join(dir, d), 0o755))
+	}
+	dp := Netlink{SysctlDir: dir}
+	t.Cleanup(func() { _ = dp.DeleteTap("ectotest5"); _ = dp.DeleteVNI(43) })
+	must(t, dp.EnsureVNI(43, vtep, 1450))
+	must(t, dp.EnsureTap(tap("ectotest5", 43, 1, 5)))
+	for name, want := range map[string]string{
+		"ipv6/conf/br-43/disable_ipv6": "1", "ipv6/conf/vx-43/disable_ipv6": "1", "ipv6/conf/ectotest5/disable_ipv6": "1",
+		"ipv4/conf/br-43/arp_ignore": "8", "ipv4/conf/br-43/rp_filter": "1", "ipv4/conf/br-43/drop_unicast_in_l2_multicast": "1",
+	} {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(b) != want {
+			t.Errorf("%s: %q, %v; want %s", name, b, err, want)
+		}
+		// The namespace's own are not touched.
+		if got := readSysctl(t, name); name == "ipv4/conf/br-43/arp_ignore" && got == want {
+			t.Errorf("/proc/sys/net/%s = %s: written there too", name, got)
+		}
+	}
 }
