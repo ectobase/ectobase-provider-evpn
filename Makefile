@@ -75,3 +75,29 @@ test-vm: ## Run the end-to-end test with cloud-hypervisor in NixOS VMs (needs /d
 		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)" && \
 		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) \
 		"$$driver/bin/nixos-test-driver"
+
+# The package whose vendor directory nix/vendor-hash pins.
+VENDOR_PACKAGE := ectobase-provider-evpn
+# The images (flake outputs image-<name>): ghcr.io/ectobase/<name>:<revision>.
+IMAGES := ectobase-evpn-controller ectobase-evpn-node ectobase-evpn-rr
+
+.PHONY: vendor-hash
+vendor-hash: ## Set nix/vendor-hash to the Go modules of go.mod and go.sum (after every change of them)
+	hack/update-vendor-hash.sh $(VENDOR_PACKAGE)
+
+.PHONY: images
+images: ## Build every image with Nix and load it into Docker
+	@set -e; for i in $(IMAGES); do docker load -i "$$(nix build --no-link --print-out-paths .#image-$$i)"; done
+
+.PHONY: test-images
+test-images: images ## Run each image's binary with --help
+	@set -e; for i in $(IMAGES); do \
+		ref="ghcr.io/ectobase/$$i:$$(nix eval --raw .#image-$$i.imageTag)"; \
+		out="$$(docker run --rm "$$ref" --help 2>&1)" || { echo "$$ref --help failed: $$out"; exit 1; }; \
+		test -n "$$out" || { echo "$$ref --help printed nothing"; exit 1; }; \
+		echo "ok $$ref"; \
+	done
+
+.PHONY: push-images
+push-images: images ## Push every image to ghcr.io (for CI; needs a login)
+	@set -e; for i in $(IMAGES); do docker push "ghcr.io/ectobase/$$i:$$(nix eval --raw .#image-$$i.imageTag)"; done
