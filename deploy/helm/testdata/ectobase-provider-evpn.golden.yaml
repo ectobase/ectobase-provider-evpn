@@ -195,17 +195,17 @@ spec:
           image: ghcr.io/ectobase/ectobase-evpn-node:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - --asn=65000
-            - --bgp-password-file=/etc/ectobase/evpn/clients/password
-            - --endpoint=unix:///run/ectobase/evpn-node.sock
-            - --graceful-restart-time=120
-            - --log-level=info
-            - --rr=172.18.0.2
-            - --state-dir=/var/lib/ectobase-evpn
-            - --sysctl-dir=/host/proc/sys/net
-            - --tap-queues=1
-            - --ttl-security-hops=0
-            - --vtep-address=$(HOST_IP)
+            - "--asn=65000"
+            - "--bgp-password-file=/etc/ectobase/evpn/clients/password"
+            - "--endpoint=unix:///run/ectobase/evpn-node.sock"
+            - "--graceful-restart-time=120"
+            - "--log-level=info"
+            - "--rr=172.18.0.2"
+            - "--state-dir=/var/lib/ectobase-evpn"
+            - "--sysctl-dir=/host/proc/sys/net"
+            - "--tap-queues=1"
+            - "--ttl-security-hops=0"
+            - "--vtep-address=$(HOST_IP)"
           env:
             - name: HOST_IP
               valueFrom:
@@ -309,27 +309,27 @@ spec:
           image: ghcr.io/ectobase/ectobase-evpn-controller:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - --address-fence-duration=3h
-            - --asn=65000
-            - --bgp-graceful-restart-time=30
-            - --bgp-hold-time=9
-            - --bgp-keepalive=3
-            - --bgp-local-address=$(HOST_IP)
-            - --bgp-password-file=/etc/ectobase/evpn/originators/password
-            - --collect-interval=1m
-            - --fabric=default
-            - --fabric-mtu=1500
-            - --health-probe-bind-address=:8091
-            - --leader-elect=true
-            - --log-level=info
-            - --metrics-bind-address=0
-            - --namespace=ectobase-evpn-system
-            - --resync-interval=10s
-            - --router-id=$(HOST_IP)
-            - --rr=172.18.0.2
-            - --runtime-endpoint=unix:///run/ectobase/evpn-runtime.sock
-            - --ttl-security-hops=0
-            - --vni-range=10000-19999
+            - "--address-fence-duration=3h"
+            - "--asn=65000"
+            - "--bgp-graceful-restart-time=30"
+            - "--bgp-hold-time=9"
+            - "--bgp-keepalive=3"
+            - "--bgp-local-address=$(HOST_IP)"
+            - "--bgp-password-file=/etc/ectobase/evpn/originators/password"
+            - "--collect-interval=1m"
+            - "--fabric=default"
+            - "--fabric-mtu=1500"
+            - "--health-probe-bind-address=:8091"
+            - "--leader-elect=true"
+            - "--log-level=info"
+            - "--metrics-bind-address=0"
+            - "--namespace=ectobase-evpn-system"
+            - "--resync-interval=10s"
+            - "--router-id=$(HOST_IP)"
+            - "--rr=172.18.0.2"
+            - "--runtime-endpoint=unix:///run/ectobase/evpn-runtime.sock"
+            - "--ttl-security-hops=0"
+            - "--vni-range=10000-19999"
           env:
             - name: HOST_IP
               valueFrom:
@@ -420,19 +420,19 @@ spec:
           image: ghcr.io/ectobase/ectobase-evpn-rr:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - --asn=65000
-            - --bgp-password-file=/etc/ectobase/evpn/clients/password
-            - --clients=172.18.0.0/16
-            - --deferral-time=30
-            - --graceful-restart-time=120
-            - --hold-time=0
-            - --keepalive=0
-            - --log-level=info
-            - --originator=172.18.0.2
-            - --originator-password-file=/etc/ectobase/evpn/originators/password
-            - --port=179
-            - --router-id=$(HOST_IP)
-            - --ttl-security-hops=0
+            - "--asn=65000"
+            - "--bgp-password-file=/etc/ectobase/evpn/clients/password"
+            - "--clients=172.18.0.0/16"
+            - "--deferral-time=30"
+            - "--graceful-restart-time=120"
+            - "--hold-time=0"
+            - "--keepalive=0"
+            - "--log-level=info"
+            - "--originator=172.18.0.2"
+            - "--originator-password-file=/etc/ectobase/evpn/originators/password"
+            - "--port=179"
+            - "--router-id=$(HOST_IP)"
+            - "--ttl-security-hops=0"
           env:
             - name: HOST_IP
               valueFrom:
