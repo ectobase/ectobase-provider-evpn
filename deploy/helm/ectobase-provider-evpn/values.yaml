@@ -19,7 +19,8 @@ bgpPasswords:
     originators: ""
   # true: no passwords, unauthenticated sessions (tests only): anything
   # that reaches a reflector from a clients prefix gets the fabric's routes,
-  # and from an originator address can announce routes.
+  # and from an originator address can announce routes. A bool: anything
+  # else (such as the string "false") fails the render.
   insecure: false
 
 # The controller, against central (in-cluster). With hostNetwork its BGP

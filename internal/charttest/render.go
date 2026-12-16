@@ -121,3 +121,21 @@ var Required = []string{
 	"--set", "rr.flags.clients={10.0.0.0/24}",
 	"--set", "rr.flags.originator={10.0.0.1}",
 }
+
+// Notes returns the release notes (templates/NOTES.txt) of chart rendered
+// with args, by a client-side dry-run install; a failed render fails the
+// test.
+func Notes(t testing.TB, chart string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("helm", append([]string{"install", Release, chart, "--namespace", Namespace, "--dry-run=client"}, args...)...)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helm install --dry-run=client %s %v: %v\n%s", chart, args, err, errOut.String())
+	}
+	_, notes, ok := strings.Cut(out.String(), "\nNOTES:\n")
+	if !ok {
+		return ""
+	}
+	return notes
+}

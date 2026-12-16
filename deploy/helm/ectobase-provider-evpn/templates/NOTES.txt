@@ -1,0 +1,6 @@
+{{- if eq (include "evpn.insecure" .) "true" }}
+WARNING: bgpPasswords.insecure is true: the BGP sessions have no
+passwords (TCP-MD5 is off). Anything that reaches a reflector from an
+rr.flags.clients prefix gets the fabric's routes, and anything from an
+rr.flags.originator address can announce routes. Use it for tests only.
+{{- end }}

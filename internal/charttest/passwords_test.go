@@ -161,3 +161,41 @@ func TestPasswordsInsecure(t *testing.T) {
 		t.Errorf("insecure with Secrets: render error %q", out)
 	}
 }
+
+// insecure must be a bool: a string such as "false" (--set-string) is
+// truthy in a template, so it would turn the passwords off. The render
+// fails instead, for "true" too.
+func TestPasswordsInsecureMustBeABool(t *testing.T) {
+	for _, s := range []string{"false", "true", ""} {
+		out := charttest.RenderError(t, chart, append(charttest.Required, "--set-string", "bgpPasswords.insecure="+s)...)
+		if !strings.Contains(out, "bgpPasswords.insecure must be true or false") {
+			t.Errorf("--set-string bgpPasswords.insecure=%q: render error %q", s, out)
+		}
+	}
+	out := charttest.RenderError(t, chart, append(charttest.Required, "--set", "bgpPasswords.insecure=0")...)
+	if !strings.Contains(out, "bgpPasswords.insecure must be true or false") {
+		t.Errorf("--set bgpPasswords.insecure=0: render error %q", out)
+	}
+}
+
+// insecure=false (a bool) is the default: the chart generates the
+// passwords.
+func TestPasswordsInsecureFalse(t *testing.T) {
+	objs := charttest.Render(t, chart, append(charttest.Required, "--set", "bgpPasswords.insecure=false")...)
+	names := map[string]string{"clients": charttest.Release + "-bgp-clients", "originators": charttest.Release + "-bgp-originators"}
+	checkPasswords(t, objs, names)
+	if s := secrets(objs); len(s) != 2 {
+		t.Errorf("insecure=false: Secrets %v, want the two generated ones", slices.Collect(maps.Keys(s)))
+	}
+}
+
+// The release notes warn about unauthenticated sessions, and only then.
+func TestNotesWarnWhenInsecure(t *testing.T) {
+	const warning = "WARNING: bgpPasswords.insecure"
+	if notes := charttest.Notes(t, chart, append(charttest.Required, "--set", "bgpPasswords.insecure=true")...); !strings.Contains(notes, warning) {
+		t.Errorf("insecure: notes %q, want %q", notes, warning)
+	}
+	if notes := charttest.Notes(t, chart, charttest.Required...); strings.Contains(notes, warning) {
+		t.Errorf("with passwords: notes %q warn", notes)
+	}
+}

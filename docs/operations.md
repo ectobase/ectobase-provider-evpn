@@ -46,7 +46,9 @@ Two deployment models are supported. Either one is valid for each part:
   output replaces the passwords with new ones. Instead,
   `bgpPasswords.existingSecrets.{clients,originators}` names Secrets of
   your own (both or neither). Unauthenticated sessions need
-  `bgpPasswords.insecure: true` (tests only).
+  `bgpPasswords.insecure: true` (tests only; the release notes warn). It
+  must be a bool: the render fails on anything else, such as
+  `--set-string bgpPasswords.insecure=false`.
 
   **Probes, resources, seccomp.** Every pod runs with
   `seccompProfile: RuntimeDefault` and every container has `resources`

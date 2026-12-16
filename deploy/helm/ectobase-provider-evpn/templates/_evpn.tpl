@@ -1,10 +1,20 @@
+{{/* "true" when bgpPasswords.insecure is true, else "". It must be a bool:
+a string such as "false" (--set-string) is truthy in a template. */}}
+{{- define "evpn.insecure" -}}
+{{- $i := .Values.bgpPasswords.insecure -}}
+{{- if not (kindIs "bool" $i) -}}
+{{- fail (printf "bgpPasswords.insecure must be true or false (a bool), not the %s %q" (kindOf $i) (toString $i)) -}}
+{{- end -}}
+{{- if eq $i true }}true{{ end -}}
+{{- end -}}
+
 {{/* The Secret of a BGP password: (list $ "clients"|"originators"). A
 supplied one (bgpPasswords.existingSecrets), else the chart's
 (<release>-bgp-<which>); "" with bgpPasswords.insecure. */}}
 {{- define "evpn.bgpSecret" -}}
 {{- $root := index . 0 -}}
 {{- $p := $root.Values.bgpPasswords -}}
-{{- if not $p.insecure -}}
+{{- if ne (include "evpn.insecure" $root) "true" -}}
 {{- get $p.existingSecrets (index . 1) | default (printf "%s-bgp-%s" $root.Release.Name (index . 1)) -}}
 {{- end -}}
 {{- end -}}
