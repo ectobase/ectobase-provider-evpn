@@ -34,8 +34,9 @@ controller:
   nodeSelector: {}
   tolerations: []
   # The flags of ectobase-evpn-controller, by name, with its defaults;
-  # health-probe-bind-address serves its probes (with hostNetwork, a port
-  # on the node; "0" drops them);
+  # health-probe-bind-address serves its probes ("0" drops them); "" is
+  # the node's IP, port 8091, with hostNetwork (not every address of the
+  # node), else ":8091";
   # bgp-local-address and router-id "" are the node's IP.
   flags:
     address-fence-duration: 3h
@@ -51,7 +52,7 @@ controller:
     kubeconfig: ""
     leader-elect: true
     log-level: info
-    health-probe-bind-address: ":8091"
+    health-probe-bind-address: ""
     metrics-bind-address: "0"
     namespace: ectobase-evpn-system
     resync-interval: 10s

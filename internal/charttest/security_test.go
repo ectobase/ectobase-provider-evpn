@@ -76,3 +76,26 @@ func TestControllerProbes(t *testing.T) {
 		}
 	}
 }
+
+// By default the controller's probes listen on its node's IP only (with
+// hostNetwork, ":8091" would be every address of the node), or on every
+// address of its own pod without hostNetwork.
+func TestControllerProbesListenOnTheNodeIP(t *testing.T) {
+	for _, tc := range []struct {
+		set  []string
+		want string
+	}{
+		{nil, "--health-probe-bind-address=$(HOST_IP):8091"},
+		{[]string{"--set", "controller.hostNetwork=false"}, "--health-probe-bind-address=:8091"},
+		{[]string{"--set", "controller.flags.health-probe-bind-address=127.0.0.1:9440"}, "--health-probe-bind-address=127.0.0.1:9440"},
+	} {
+		d := charttest.Find(t, charttest.Render(t, chart, append(charttest.Required, tc.set...)...), "Deployment", charttest.Release+"-controller")
+		if args := charttest.ContainerArgs(t, d, "controller"); !slices.Contains(args, tc.want) {
+			t.Errorf("%v: args %q, want %s", tc.set, args, tc.want)
+		}
+		ports, _, _ := unstructured.NestedSlice(charttest.Container(t, d, "controller"), "ports")
+		if len(ports) != 1 {
+			t.Errorf("%v: ports %v, want the probes port", tc.set, ports)
+		}
+	}
+}

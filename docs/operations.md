@@ -54,8 +54,10 @@ Two deployment models are supported. Either one is valid for each part:
   `seccompProfile: RuntimeDefault` and every container has `resources`
   (values `<component>.resources`, the init container's
   `node.initResources`). The controller has a liveness (`/healthz`) and a
-  readiness (`/readyz`) probe on `--health-probe-bind-address` (default
-  `:8091`; with `hostNetwork` a port on its node). The reflectors and the
+  readiness (`/readyz`) probe on `--health-probe-bind-address`. The
+  chart's default (`controller.flags.health-probe-bind-address: ""`) is
+  `$(HOST_IP):8091` with `hostNetwork`, the node's own address rather
+  than every address of the node, else `:8091`. The reflectors and the
   agents have none: a reflector's port takes TCP-MD5 from its clients'
   prefixes, so a kubelet probe from the node's address is dropped, and
   the agent serves only a unix socket. Both exit on a fatal error, and
@@ -317,7 +319,8 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--leader-elect`** (default true) should stay on.
 - **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
 - **`--health-probe-bind-address`** (default `:8091`; `0` is off) serves
-  `/healthz` and `/readyz`.
+  `/healthz` and `/readyz`. A bare IPv6 address with a port (such as
+  `$(HOST_IP):8091` on an IPv6 node) is split at the last colon.
 
 ### Agent
 

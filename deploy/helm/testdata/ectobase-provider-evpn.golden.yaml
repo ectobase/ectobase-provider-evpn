@@ -320,7 +320,7 @@ spec:
             - "--collect-interval=1m"
             - "--fabric=default"
             - "--fabric-mtu=1500"
-            - "--health-probe-bind-address=:8091"
+            - "--health-probe-bind-address=$(HOST_IP):8091"
             - "--leader-elect=true"
             - "--log-level=info"
             - "--metrics-bind-address=0"

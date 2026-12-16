@@ -5,6 +5,7 @@
 {{- if not $v.flags.rr }}{{ fail "controller.flags.rr is required: the route reflectors (IP or IP:port), one per reflector" }}{{ end }}
 {{- include "ectobase.default" (list $flags "bgp-local-address" "$(HOST_IP)") }}
 {{- include "ectobase.default" (list $flags "router-id" "$(HOST_IP)") }}
+{{- include "ectobase.default" (list $flags "health-probe-bind-address" (ternary "$(HOST_IP):8091" ":8091" $v.hostNetwork)) }}
 {{- if $originators }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/originators/password" }}
 {{- end }}
