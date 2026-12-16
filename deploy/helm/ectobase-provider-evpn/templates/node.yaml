@@ -8,6 +8,7 @@
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/clients/password" }}
 {{- end }}
 {{- $state := get $flags "state-dir" }}
+{{- $loadModules := and $v.loadModules $v.modules }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -42,17 +43,30 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if $loadModules }}
+      # Loads the modules not loaded yet (no /sys/module/<name>) with
+      # modprobe, from the host's module directory.
       initContainers:
         - name: modules
           image: {{ include "ectobase.image" (list . $v.image) }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: [modprobe, -a, {{ join ", " $v.modules }}]
+          command:
+            - ectobase-evpn-load-modules
+            {{- range $v.modules }}
+            - {{ . | quote }}
+            {{- end }}
           securityContext:
             privileged: true
           volumeMounts:
             - name: modules
               mountPath: /lib/modules
               readOnly: true
+            {{- if $v.mountNixStore }}
+            - name: nix-store
+              mountPath: /nix/store
+              readOnly: true
+            {{- end }}
+      {{- end }}
       containers:
         - name: node
           image: {{ include "ectobase.image" (list . $v.image) }}
@@ -89,10 +103,18 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if $loadModules }}
         - name: modules
           hostPath:
-            path: /lib/modules
+            path: {{ $v.modulesPath }}
             type: Directory
+        {{- if $v.mountNixStore }}
+        - name: nix-store
+          hostPath:
+            path: /nix/store
+            type: Directory
+        {{- end }}
+        {{- end }}
         - name: tun
           hostPath:
             path: /dev/net/tun

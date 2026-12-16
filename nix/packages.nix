@@ -31,13 +31,32 @@ let
       Env = [ "PATH=/bin" ];
     };
   };
+  # The node image's init container: loads the kernel modules not loaded
+  # yet. A module is loaded when /sys/module/<name> exists (a dash in the
+  # name is an underscore); modprobe is not asked about it, since it fails,
+  # loaded or not, where it cannot find the module files (NixOS keeps them
+  # outside /lib/modules).
+  loadModules = pkgs.writeShellApplication {
+    name = "ectobase-evpn-load-modules";
+    runtimeInputs = [ pkgs.kmod ];
+    text = ''
+      missing=()
+      for m in "$@"; do
+        if [ ! -d "/sys/module/''${m//-/_}" ]; then missing+=("$m"); fi
+      done
+      if [ "''${#missing[@]}" -eq 0 ]; then exit 0; fi
+      echo "ectobase-evpn-load-modules: loading ''${missing[*]}" >&2
+      exec modprobe -a "''${missing[@]}"
+    '';
+  };
 in
 lib.genAttrs binaries bin // {
   ectobase-provider-evpn = evpn;
   image-ectobase-evpn-controller = image { name = "ectobase-evpn-controller"; user = "65532:65532"; };
   # Root for the BGP port (179).
   image-ectobase-evpn-rr = image { name = "ectobase-evpn-rr"; user = "0:0"; };
-  # Root: taps, bridges, VXLAN, DHCP's packet sockets; kmod for the init
-  # container's modprobe, iproute2 for diagnostics.
-  image-ectobase-evpn-node = image { name = "ectobase-evpn-node"; user = "0:0"; contents = [ pkgs.kmod pkgs.iproute2 ]; };
+  # Root: taps, bridges, VXLAN, DHCP's packet sockets; the init
+  # container's ectobase-evpn-load-modules and kmod, iproute2 for
+  # diagnostics.
+  image-ectobase-evpn-node = image { name = "ectobase-evpn-node"; user = "0:0"; contents = [ loadModules pkgs.kmod pkgs.iproute2 ]; };
 }

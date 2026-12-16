@@ -161,11 +161,20 @@ spec:
       dnsPolicy: ClusterFirstWithHostNet
       nodeSelector:
         ectobase.dev/host: "true"
+      # Loads the modules not loaded yet (no /sys/module/<name>) with
+      # modprobe, from the host's module directory.
       initContainers:
         - name: modules
           image: ghcr.io/ectobase/ectobase-evpn-node:e2e
           imagePullPolicy: IfNotPresent
-          command: [modprobe, -a, vxlan, bridge, tun, sch_ingress, cls_bpf, act_gact]
+          command:
+            - ectobase-evpn-load-modules
+            - "vxlan"
+            - "bridge"
+            - "tun"
+            - "sch_ingress"
+            - "cls_bpf"
+            - "act_gact"
           securityContext:
             privileged: true
           volumeMounts:
