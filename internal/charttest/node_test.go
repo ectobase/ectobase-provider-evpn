@@ -43,12 +43,13 @@ func nodeDaemonSet(t *testing.T, set ...string) *unstructured.Unstructured {
 }
 
 // The init container loads the modules that are not loaded yet, from the
-// host's /lib/modules.
+// host's /lib/modules, with the image's /opt/ectobase/bin (outside
+// /nix/store, which node.mountNixStore hides).
 func TestNodeLoadsModules(t *testing.T) {
 	ds := nodeDaemonSet(t)
 	c := charttest.Container(t, ds, "modules")
 	cmd, _, _ := unstructured.NestedStringSlice(c, "command")
-	want := []string{"ectobase-evpn-load-modules", "vxlan", "bridge", "tun", "sch_ingress", "cls_bpf", "act_gact"}
+	want := []string{"/opt/ectobase/bin/ectobase-evpn-load-modules", "vxlan", "bridge", "tun", "sch_ingress", "cls_bpf", "act_gact"}
 	if !slices.Equal(cmd, want) {
 		t.Errorf("command %q, want %q", cmd, want)
 	}

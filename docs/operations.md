@@ -80,7 +80,10 @@ Two deployment models are supported. Either one is valid for each part:
     `/lib/modules`. On NixOS the modules are under
     `/run/booted-system/kernel-modules/lib/modules` and link into the
     store: set `node.modulesPath` to that and `node.mountNixStore: true`
-    (or load them with `boot.kernelModules`).
+    (or load them with `boot.kernelModules`). The host's `/nix/store`
+    then hides the image's, so the init container runs a static busybox
+    `sh` and a static `kmod` (XZ and ZSTD modules) from
+    `/opt/ectobase/bin`, outside the store.
     `node.loadModules: false`, or no `node.modules`, drops the init
     container: the host loads them (`/etc/modules-load.d`).
   - The state directory on the host: a `hostPath` for `--state-dir`
@@ -102,7 +105,10 @@ Two deployment models are supported. Either one is valid for each part:
   kube-apiserver loads the same files (`config/crd/bases`, which
   `make test-chart` requires `crds/` to equal) in the tests.
   `make test-images` also runs the init container's script against a fake
-  `/sys/module`. `make kind-smoke` installs the reflector and the agent
+  `/sys/module` with an empty `/nix/store` over the image's, and on a
+  NixOS host resolves, dry-run loads and decompresses modules through the
+  host's module directory with a store that holds only the paths it links
+  to. `make kind-smoke` installs the reflector and the agent
   into a kind cluster (the controller needs core's central, so it is
   off): both start, the agent's session comes up with the generated
   passwords, an Attach through the agent's socket makes its devices and

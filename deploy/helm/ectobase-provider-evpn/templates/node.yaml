@@ -49,13 +49,14 @@ spec:
       {{- end }}
       {{- if $loadModules }}
       # Loads the modules not loaded yet (no /sys/module/<name>) with
-      # modprobe, from the host's module directory.
+      # modprobe, from the host's module directory. From /opt/ectobase/bin:
+      # node.mountNixStore hides the image's /nix/store.
       initContainers:
         - name: modules
           image: {{ include "ectobase.image" (list . $v.image) }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
-            - ectobase-evpn-load-modules
+            - /opt/ectobase/bin/ectobase-evpn-load-modules
             {{- range $v.modules }}
             - {{ . | quote }}
             {{- end }}

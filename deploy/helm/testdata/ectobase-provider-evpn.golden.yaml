@@ -165,13 +165,14 @@ spec:
       nodeSelector:
         ectobase.dev/host: "true"
       # Loads the modules not loaded yet (no /sys/module/<name>) with
-      # modprobe, from the host's module directory.
+      # modprobe, from the host's module directory. From /opt/ectobase/bin:
+      # node.mountNixStore hides the image's /nix/store.
       initContainers:
         - name: modules
           image: ghcr.io/ectobase/ectobase-evpn-node:e2e
           imagePullPolicy: IfNotPresent
           command:
-            - ectobase-evpn-load-modules
+            - /opt/ectobase/bin/ectobase-evpn-load-modules
             - "vxlan"
             - "bridge"
             - "tun"
