@@ -42,13 +42,15 @@ Two deployment models are supported. Either one is valid for each part:
   `<release>-bgp-originators` (key `password`), once: `helm upgrade` reads
   them back (`lookup`) and keeps them. To draw new ones, delete both
   Secrets, `helm upgrade`, then restart the reflectors, the controller and
-  the agents. `helm template` cannot look the Secrets up: applying its
-  output replaces the passwords with new ones. Instead,
-  `bgpPasswords.existingSecrets.{clients,originators}` names Secrets of
-  your own (both or neither). Unauthenticated sessions need
-  `bgpPasswords.insecure: true` (tests only; the release notes warn). It
-  must be a bool: the render fails on anything else, such as
-  `--set-string bgpPasswords.insecure=false`.
+  the agents. `lookup` needs a live cluster: `helm template`, and GitOps
+  tools that render with it such as Argo CD or kustomize's `helmCharts`,
+  see no Secrets and draw new passwords at every render, so each sync
+  replaces them. With those tools, use
+  `bgpPasswords.existingSecrets.{clients,originators}`: Secrets of your
+  own (both or neither), made outside the chart. Unauthenticated
+  sessions need `bgpPasswords.insecure: true` (tests only; the release
+  notes warn). It must be a bool: the render fails on anything else,
+  such as `--set-string bgpPasswords.insecure=false`.
 
   **Probes, resources, seccomp.** Every pod runs with
   `seccompProfile: RuntimeDefault` and every container has `resources`

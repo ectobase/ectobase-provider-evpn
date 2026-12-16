@@ -13,7 +13,9 @@ image:
 # restart every pod that reads it).
 bgpPasswords:
   # Your own Secrets instead (key "password", one line, 1-80 bytes), both
-  # or neither.
+  # or neither. Use them with helm template or GitOps tools such as Argo
+  # CD: without a cluster to look the Secrets up, every render draws new
+  # passwords.
   existingSecrets:
     clients: ""
     originators: ""
