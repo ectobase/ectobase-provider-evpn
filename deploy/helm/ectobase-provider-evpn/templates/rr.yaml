@@ -1,6 +1,8 @@
 {{- if .Values.rr.enabled }}
 {{- $v := .Values.rr }}
 {{- $flags := deepCopy $v.flags }}
+{{- if not $v.flags.clients }}{{ fail "rr.flags.clients is required: the prefixes the agents connect from" }}{{ end }}
+{{- if not $v.flags.originator }}{{ fail "rr.flags.originator is required: every controller replica's --bgp-local-address (with controller.hostNetwork, its node's IP)" }}{{ end }}
 {{- include "ectobase.default" (list $flags "router-id" "$(HOST_IP)") }}
 {{- if .Values.bgpPasswords.clients }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/clients/password" }}

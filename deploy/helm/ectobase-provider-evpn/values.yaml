@@ -42,14 +42,16 @@ controller:
     namespace: ectobase-evpn-system
     resync-interval: 10s
     router-id: ""
-    rr: []
+    rr: []  # required: the reflectors, IP or IP:port
     runtime-endpoint: unix:///run/ectobase/evpn-runtime.sock
     ttl-security-hops: 0
     vni-range: 10000-19999
   extraArgs: []
 
-# The route reflectors (hostNetwork, one per node; run two). Their router
-# id defaults to the node's IP.
+# The route reflectors (hostNetwork, at most one per node). Their router
+# id defaults to the node's IP. One replica by default; run two in
+# production: replicas: 2 with a nodeSelector that matches the two nodes
+# whose IPs controller.flags.rr and node.flags.rr list.
 rr:
   enabled: true
   image: ectobase-evpn-rr
@@ -61,14 +63,14 @@ rr:
   flags:
     asn: 65000
     bgp-password-file: ""
-    clients: []
+    clients: []  # required: the prefixes the agents connect from
     deferral-time: 30
     graceful-restart-time: 120
     hold-time: 0
     keepalive: 0
     listen-address: []
     log-level: info
-    originator: []
+    originator: []  # required: every controller replica's source address
     originator-password-file: ""
     port: 179
     router-id: ""
@@ -91,7 +93,7 @@ node:
     endpoint: unix:///run/ectobase/evpn-node.sock
     graceful-restart-time: 120
     log-level: info
-    rr: []
+    rr: []  # required: the reflectors, IP or IP:port
     state-dir: /var/lib/ectobase-evpn
     tap-queues: 1
     ttl-security-hops: 0

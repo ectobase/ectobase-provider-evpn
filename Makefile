@@ -111,10 +111,10 @@ push-images: images ## Push every image to ghcr.io (for CI; needs a login)
 
 .PHONY: test-chart
 test-chart: ## Lint, render and validate the chart (kubeconform, Kubernetes 1.33), compare its golden file, and check its CRDs and deploy/rbac are current
-	hack/test-chart.sh $(CHART) ectobase-evpn-system e2e
+	SKIP_DEFAULTS=1 hack/test-chart.sh $(CHART) ectobase-evpn-system e2e
 	diff -r config/crd/bases $(CHART)/crds
 	hack/render-rbac.sh | diff -u deploy/rbac/ectobase-evpn-controller.yaml -
 
 .PHONY: chart-golden
 chart-golden: ## Rewrite the chart's golden file (deploy/helm/testdata) from its render
-	UPDATE_GOLDEN=1 hack/test-chart.sh $(CHART) ectobase-evpn-system e2e
+	SKIP_DEFAULTS=1 UPDATE_GOLDEN=1 hack/test-chart.sh $(CHART) ectobase-evpn-system e2e

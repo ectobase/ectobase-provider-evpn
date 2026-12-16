@@ -1,6 +1,7 @@
 {{- if .Values.controller.enabled }}
 {{- $v := .Values.controller }}
 {{- $flags := deepCopy $v.flags }}
+{{- if not $v.flags.rr }}{{ fail "controller.flags.rr is required: the route reflectors (IP or IP:port), one per reflector" }}{{ end }}
 {{- include "ectobase.default" (list $flags "bgp-local-address" "$(HOST_IP)") }}
 {{- include "ectobase.default" (list $flags "router-id" "$(HOST_IP)") }}
 {{- if .Values.bgpPasswords.originators }}

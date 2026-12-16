@@ -1,6 +1,7 @@
 {{- if .Values.node.enabled }}
 {{- $v := .Values.node }}
 {{- $flags := deepCopy $v.flags }}
+{{- if not $v.flags.rr }}{{ fail "node.flags.rr is required: the route reflectors (IP or IP:port), one per reflector" }}{{ end }}
 {{- include "ectobase.default" (list $flags "vtep-address" "$(HOST_IP)") }}
 {{- if .Values.bgpPasswords.clients }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/clients/password" }}

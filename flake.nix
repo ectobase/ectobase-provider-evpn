@@ -40,6 +40,8 @@
           chart = "deploy/helm/ectobase-provider-evpn";
           namespace = "ectobase-evpn-system";
           golden = "e2e";
+          # The defaults render nothing: the reflectors are required.
+          skipDefaults = true;
         };
 
         devShells.default = pkgs.mkShell {
