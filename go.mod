@@ -3,8 +3,8 @@ module github.com/ectobase/ectobase-provider-evpn
 go 1.27.4
 
 require (
-	github.com/ectobase/ectobase v0.0.0-20261213184129-43fefd67bd5a
-	github.com/ectobase/ectobase/eri v0.0.0-20261213184129-43fefd67bd5a
+	github.com/ectobase/ectobase v0.0.0-20261216171117-fe27804c916d
+	github.com/ectobase/ectobase/eri v0.0.0-20261216171117-fe27804c916d
 	github.com/go-logr/logr v1.4.4
 	github.com/google/uuid v1.6.0
 	github.com/insomniacslk/dhcp v0.0.0-20261014062924-c6bb46ad3f3a
@@ -18,10 +18,10 @@ require (
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 	k8s.io/api v0.37.3
-	k8s.io/apiextensions-apiserver v0.37.0
+	k8s.io/apiextensions-apiserver v0.37.3
 	k8s.io/apimachinery v0.37.3
 	k8s.io/client-go v0.37.3
-	k8s.io/kube-aggregator v0.37.0
+	k8s.io/kube-aggregator v0.37.3
 	k8s.io/utils v0.0.0-20261203222508-229abab9d2c4
 	sigs.k8s.io/controller-runtime v0.25.3
 	sigs.k8s.io/yaml v1.6.0
