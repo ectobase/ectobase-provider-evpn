@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Example unit of the evpn host agent, one per host next to core's poollet
-# (its --network-node-endpoint is this --endpoint, the default
+# (its --network-plugin-endpoint is this --endpoint, the default
 # unix:///run/ectobase/evpn-node.sock).
 #
 # It runs as root: it creates taps, bridges and VXLAN devices
@@ -35,7 +35,7 @@
 # The underlay's MTU must be at least the Networks' MTU plus 50.
 
 [Unit]
-Description=ectobase evpn host agent (NetworkNode)
+Description=ectobase evpn host agent (NetworkPlugin)
 After=network-online.target
 Wants=network-online.target
 

@@ -38,7 +38,7 @@ import (
 	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
-	networknodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networknode/v1alpha1"
+	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
@@ -82,11 +82,11 @@ func runEnds() {
 }
 
 // host is one hypervisor host: its VTEP address, MachineRuntime and
-// NetworkNode, reached over forwarded sockets, and its probes.
+// NetworkPlugin, reached over forwarded sockets, and its probes.
 type host struct {
 	name, vtep string
 	mr         machinev1alpha1.MachineRuntimeClient
-	nn         networknodev1alpha1.NetworkNodeClient
+	nn         networkpluginv1alpha1.NetworkPluginClient
 }
 
 // dialHost connects to the host the VM test names ECTOBASE_E2E_<NAME>.
@@ -109,7 +109,7 @@ func dialHost(t *testing.T, name string) *host {
 		t.Fatal(err)
 	}
 	atEnd(func() { _ = mc.Close(); _ = nc.Close() })
-	return &host{name: name, vtep: vtep, mr: machinev1alpha1.NewMachineRuntimeClient(mc), nn: networknodev1alpha1.NewNetworkNodeClient(nc)}
+	return &host{name: name, vtep: vtep, mr: machinev1alpha1.NewMachineRuntimeClient(mc), nn: networkpluginv1alpha1.NewNetworkPluginClient(nc)}
 }
 
 // probe returns the lines a host's probe on port prints before "end"
@@ -311,7 +311,7 @@ type vm struct {
 	host                   *host
 	ref                    *machinev1alpha1.MachineRef
 	grant                  *runtimev1alpha1.NetworkAttachment
-	attached               *networknodev1alpha1.AttachResponse
+	attached               *networkpluginv1alpha1.AttachResponse
 	con                    *console
 	ip, mac                string
 }
@@ -344,7 +344,7 @@ func grantFor(t *testing.T, m *vm, epoch int64, mode runtimev1alpha1.GrantMode) 
 
 // bind reports the binding of na as the broker reflects it, and waits
 // until the provider committed it.
-func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, att *networknodev1alpha1.AttachResponse) {
+func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, att *networkpluginv1alpha1.AttachResponse) {
 	t.Helper()
 	ctx := context.Background()
 	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).

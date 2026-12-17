@@ -25,7 +25,7 @@ import (
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	networknodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networknode/v1alpha1"
+	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dhcpd"
@@ -110,8 +110,8 @@ var (
 	tapOK = []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER, corev1alpha1.DeviceKind_DEVICE_KIND_TAP}
 )
 
-func attachReq(id string, epoch int64, mode corev1alpha1.GrantMode) *networknodev1alpha1.AttachRequest {
-	return &networknodev1alpha1.AttachRequest{AttachmentId: id, Subject: subj, Epoch: epoch, Mode: mode, Context: gctx.Encode(), AcceptedDeviceKinds: tapOK}
+func attachReq(id string, epoch int64, mode corev1alpha1.GrantMode) *networkpluginv1alpha1.AttachRequest {
+	return &networkpluginv1alpha1.AttachRequest{AttachmentId: id, Subject: subj, Epoch: epoch, Mode: mode, Context: gctx.Encode(), AcceptedDeviceKinds: tapOK}
 }
 
 func must(t *testing.T, err error) {
@@ -126,7 +126,7 @@ func TestAttachPlumbsATapWithItsLease(t *testing.T) {
 	n, d := newNode(t, t.TempDir(), dp)
 	resp, err := n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
 	must(t, err)
-	want := &networknodev1alpha1.AttachResponse{
+	want := &networkpluginv1alpha1.AttachResponse{
 		Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: TapName("att-1"), Queues: 2}}},
 		Mac:    gctx.MAC, Mtu: 1450, Node: "192.0.2.1",
 	}
@@ -168,7 +168,7 @@ func TestPromoteMakesTheMACLocal(t *testing.T) {
 	if got := n.Locals()[7]; len(got) != 1 || got[0].Active {
 		t.Fatalf("a target: %+v, want inactive", got)
 	}
-	_, err = n.Promote(context.Background(), &networknodev1alpha1.PromoteRequest{AttachmentId: "att-2", Subject: subj, Epoch: 2})
+	_, err = n.Promote(context.Background(), &networkpluginv1alpha1.PromoteRequest{AttachmentId: "att-2", Subject: subj, Epoch: 2})
 	must(t, err)
 	if got := n.Locals()[7]; !got[0].Active {
 		t.Fatalf("promoted: %+v, want active", got)
@@ -182,7 +182,7 @@ func TestDetachRemovesTheTapAndTheLastVNIDevices(t *testing.T) {
 	must(t, err)
 	_, err = n.Attach(context.Background(), attachReq("att-2", 2, corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET))
 	must(t, err)
-	_, err = n.Detach(context.Background(), &networknodev1alpha1.DetachRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
+	_, err = n.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
 	must(t, err)
 	if taps, _ := dp.Taps(); !reflect.DeepEqual(taps, []string{TapName("att-2")}) {
 		t.Fatalf("taps after one Detach: %v", taps)
@@ -190,12 +190,12 @@ func TestDetachRemovesTheTapAndTheLastVNIDevices(t *testing.T) {
 	if vnis, _ := dp.VNIs(); len(vnis) != 1 {
 		t.Fatalf("VNI devices gone with an attachment left: %v", vnis)
 	}
-	_, err = n.Detach(context.Background(), &networknodev1alpha1.DetachRequest{AttachmentId: "att-2", Subject: subj, Epoch: 2})
+	_, err = n.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: "att-2", Subject: subj, Epoch: 2})
 	must(t, err)
 	if vnis, _ := dp.VNIs(); len(vnis) != 0 || len(d.taps()) != 0 {
 		t.Fatalf("after the last Detach: VNIs %v, DHCP on %v", vnis, d.taps())
 	}
-	_, err = n.Detach(context.Background(), &networknodev1alpha1.DetachRequest{AttachmentId: "att-2", Subject: subj, Epoch: 2})
+	_, err = n.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: "att-2", Subject: subj, Epoch: 2})
 	must(t, err)
 }
 
@@ -240,7 +240,7 @@ func TestAnotherVTEPIsRefusedWhileAttached(t *testing.T) {
 		t.Fatal("a restart with another VTEP was accepted while an attachment holds the old one")
 	}
 	n, _ = newNode(t, dir, dp)
-	_, err = n.Detach(context.Background(), &networknodev1alpha1.DetachRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
+	_, err = n.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
 	must(t, err)
 	n.Close()
 	if _, err := New(other); err != nil {
@@ -249,11 +249,11 @@ func TestAnotherVTEPIsRefusedWhileAttached(t *testing.T) {
 }
 
 // attachVNI is an ACTIVE Attach of machine's eth0 on VNI vni.
-func attachVNI(id string, vni uint32, machine string) *networknodev1alpha1.AttachRequest {
+func attachVNI(id string, vni uint32, machine string) *networkpluginv1alpha1.AttachRequest {
 	c := gctx
 	c.VNI = vni
 	c.MAC = fmt.Sprintf("02:ec:00:00:%02x:01", vni)
-	return &networknodev1alpha1.AttachRequest{AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"}, Epoch: 1,
+	return &networkpluginv1alpha1.AttachRequest{AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"}, Epoch: 1,
 		Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Context: c.Encode(), AcceptedDeviceKinds: tapOK}
 }
 
@@ -301,7 +301,7 @@ func TestDetachRetriesTheDeletion(t *testing.T) {
 	n, _ := newNode(t, t.TempDir(), dp)
 	_, err := n.Attach(context.Background(), attachVNI("a7", 7, "m7"))
 	must(t, err)
-	req := &networknodev1alpha1.DetachRequest{AttachmentId: "a7", Subject: &corev1alpha1.NetworkSubject{MachineId: "m7", Interface: "eth0"}, Epoch: 1}
+	req := &networkpluginv1alpha1.DetachRequest{AttachmentId: "a7", Subject: &corev1alpha1.NetworkSubject{MachineId: "m7", Interface: "eth0"}, Epoch: 1}
 	failOn(dp, "DeleteTap "+TapName("a7"))
 	if _, err := n.Detach(context.Background(), req); err == nil {
 		t.Fatal("the injected failure did not fail Detach")
@@ -347,7 +347,7 @@ func TestUnchangedStateIsNotWritten(t *testing.T) {
 	must(t, err)
 	_, err = n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
 	must(t, err)
-	_, err = n.Promote(context.Background(), &networknodev1alpha1.PromoteRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
+	_, err = n.Promote(context.Background(), &networkpluginv1alpha1.PromoteRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
 	must(t, err)
 	after, err := os.Stat(filepath.Join(dir, "node.json"))
 	must(t, err)
@@ -410,7 +410,7 @@ func TestAttachRefusesAMACAnotherSubjectUsesHere(t *testing.T) {
 	_, err = n.Attach(context.Background(), same)
 	must(t, err)
 	for _, id := range []string{"a7", "a7-target"} {
-		_, err = n.Detach(context.Background(), &networknodev1alpha1.DetachRequest{AttachmentId: id, Subject: subj7, Epoch: 1})
+		_, err = n.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: id, Subject: subj7, Epoch: 1})
 		must(t, err)
 	}
 	_, err = n.Attach(context.Background(), other)

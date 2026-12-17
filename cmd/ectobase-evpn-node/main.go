@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Command ectobase-evpn-node is the evpn host agent: the NetworkNode the
+// Command ectobase-evpn-node is the evpn host agent: the NetworkPlugin the
 // poollet attaches interfaces through, and a receive-only fabric speaker
 // whose routes it programs into the kernel's FDB. It needs CAP_NET_ADMIN
 // and CAP_NET_RAW (root). Taps, bridges and VXLAN devices are the kernel's
@@ -64,7 +64,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.SetOutput(io.Discard)
 	v := &flagValues{c: &config{}}
 	c := v.c
-	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the NetworkNode listens on; the poollet's --network-node-endpoint.")
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the NetworkPlugin listens on; the poollet's --network-plugin-endpoint.")
 	fs.StringVar(&v.vtep, "vtep-address", "", "The host's VTEP address (IPv4): VXLAN source, BGP identifier and session source, and AttachResponse.node. Required.")
 	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
 	fs.UintVar(&v.asn, "asn", rr.DefaultASN, "The fabric's AS.")
@@ -141,7 +141,7 @@ func runMain(args []string) int {
 	return 0
 }
 
-// run serves the NetworkNode and programs the FDB until ctx ends. The
+// run serves the NetworkPlugin and programs the FDB until ctx ends. The
 // kernel's state stays, and the speaker goes without a NOTIFICATION (as a
 // process exit): the reflectors keep nothing of it, it originates nothing.
 func run(ctx context.Context, c *config, log *slog.Logger) error {
@@ -176,7 +176,7 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 	n.Register(srv)
 	defer srv.Stop()
 	go func() { errc <- srv.Serve(lis) }()
-	log.Info("serving the NetworkNode", "endpoint", c.endpoint, "vtep", c.node.VTEP, "rrs", c.speaker.RRs)
+	log.Info("serving the NetworkPlugin", "endpoint", c.endpoint, "vtep", c.node.VTEP, "rrs", c.speaker.RRs)
 	select {
 	case <-ctx.Done():
 		gracefulStop(srv, gracePeriod)
@@ -186,7 +186,7 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 	}
 }
 
-// gracePeriod is how long a stop waits for the NetworkNode's calls.
+// gracePeriod is how long a stop waits for the NetworkPlugin's calls.
 const gracePeriod = 5 * time.Second
 
 // gracefulStop stops srv when its calls finished, or after grace.

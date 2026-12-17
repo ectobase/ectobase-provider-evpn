@@ -44,7 +44,7 @@ import (
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
-	networknodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networknode/v1alpha1"
+	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
@@ -77,7 +77,7 @@ func guestDisk(t *testing.T) string {
 	return d + "/disk.raw"
 }
 
-func spec(att *networknodev1alpha1.AttachResponse, disk string) *machinev1alpha1.MachineSpec {
+func spec(att *networkpluginv1alpha1.AttachResponse, disk string) *machinev1alpha1.MachineSpec {
 	return &machinev1alpha1.MachineSpec{
 		Resources:  &machinev1alpha1.Resources{CpuMillis: 1000, MemoryBytes: 256 << 20},
 		Power:      machinev1alpha1.Power_POWER_ON,
@@ -88,10 +88,10 @@ func spec(att *networknodev1alpha1.AttachResponse, disk string) *machinev1alpha1
 
 // attach plumbs m's grant on h at epoch in mode, as the poollet does, and
 // arranges its release when the test ends.
-func attach(t *testing.T, m *vm, h *host, na *runtimev1alpha1.NetworkAttachment, mode corev1alpha1.GrantMode) *networknodev1alpha1.AttachResponse {
+func attach(t *testing.T, m *vm, h *host, na *runtimev1alpha1.NetworkAttachment, mode corev1alpha1.GrantMode) *networkpluginv1alpha1.AttachResponse {
 	t.Helper()
 	subj := &corev1alpha1.NetworkSubject{MachineId: m.uid, Interface: "eth0"}
-	att, err := h.nn.Attach(context.Background(), &networknodev1alpha1.AttachRequest{
+	att, err := h.nn.Attach(context.Background(), &networkpluginv1alpha1.AttachRequest{
 		AttachmentId: string(na.UID), Subject: subj, Epoch: na.Spec.Epoch, Mode: mode, Context: na.Status.Context,
 		AcceptedDeviceKinds: []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP},
 	})
@@ -99,7 +99,7 @@ func attach(t *testing.T, m *vm, h *host, na *runtimev1alpha1.NetworkAttachment,
 		t.Fatalf("Attach of %s on %s: %v", na.Name, h.name, err)
 	}
 	atEnd(func() {
-		_, _ = h.nn.Detach(context.Background(), &networknodev1alpha1.DetachRequest{AttachmentId: string(na.UID), Subject: subj, Epoch: na.Spec.Epoch})
+		_, _ = h.nn.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: string(na.UID), Subject: subj, Epoch: na.Spec.Epoch})
 	})
 	if att.GetNode() != h.vtep || att.GetDevice().GetTap() == nil {
 		t.Fatalf("Attach on %s: %v, want a tap and node %s", h.name, att, h.vtep)
@@ -499,7 +499,7 @@ func TestFabric(t *testing.T) {
 		}
 		t.Logf("the live migration succeeded after %s", time.Since(begin).Round(time.Millisecond))
 		// The switch-over, as the poollet and the lifecycle controller do it.
-		if _, err := b.nn.Promote(ctx, &networknodev1alpha1.PromoteRequest{AttachmentId: string(e2.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 2}); err != nil {
+		if _, err := b.nn.Promote(ctx, &networkpluginv1alpha1.PromoteRequest{AttachmentId: string(e2.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 2}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: ref2}); err != nil {
@@ -518,7 +518,7 @@ func TestFabric(t *testing.T) {
 		if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1.ref}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.nn.Detach(ctx, &networknodev1alpha1.DetachRequest{AttachmentId: string(m1.grant.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 1}); err != nil {
+		if _, err := a.nn.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: string(m1.grant.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 1}); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Delete(ctx, m1.grant); err != nil {
@@ -615,7 +615,7 @@ func TestFabric(t *testing.T) {
 		if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m3.ref}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.nn.Detach(ctx, &networknodev1alpha1.DetachRequest{AttachmentId: string(m3.grant.UID), Subject: subj, Epoch: 1}); err != nil {
+		if _, err := a.nn.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: string(m3.grant.UID), Subject: subj, Epoch: 1}); err != nil {
 			t.Fatal(err)
 		}
 		e2 := grantFor(t, m3, 2, runtimev1alpha1.GrantModeActive)

@@ -21,7 +21,7 @@ import (
 	"google.golang.org/grpc"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	networknodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networknode/v1alpha1"
+	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
@@ -41,10 +41,10 @@ func TestAttachThroughTheChartsAgent(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	client := networknodev1alpha1.NewNetworkNodeClient(conn)
+	client := networkpluginv1alpha1.NewNetworkPluginClient(conn)
 	subject := &corev1alpha1.NetworkSubject{MachineId: "smoke", Interface: "eth0"}
 	gctx := evpncontext.Context{VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
-	resp, err := client.Attach(ctx, &networknodev1alpha1.AttachRequest{
+	resp, err := client.Attach(ctx, &networkpluginv1alpha1.AttachRequest{
 		AttachmentId: "att-smoke", Subject: subject, Epoch: 1,
 		Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Context: gctx.Encode(),
 		AcceptedDeviceKinds: []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP},
@@ -75,7 +75,7 @@ func TestAttachThroughTheChartsAgent(t *testing.T) {
 			t.Errorf("%s = %q (%v), want %s", name, got, err, want)
 		}
 	}
-	if _, err := client.Detach(ctx, &networknodev1alpha1.DetachRequest{AttachmentId: "att-smoke", Subject: subject, Epoch: 1}); err != nil {
+	if _, err := client.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: "att-smoke", Subject: subject, Epoch: 1}); err != nil {
 		t.Fatalf("Detach: %v", err)
 	}
 	if _, err := netlink.LinkByName(tap); err == nil {

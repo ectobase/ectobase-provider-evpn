@@ -3,7 +3,7 @@
 
 // Package ctlsock listens on the binaries' control sockets: the
 // controller's in-process NetworkRuntime (the fabric backend) and the host
-// agent's NetworkNode. Whoever can connect to one controls the fabric's
+// agent's NetworkPlugin. Whoever can connect to one controls the fabric's
 // routes or a host's interfaces, so they are their owner's alone.
 package ctlsock
 

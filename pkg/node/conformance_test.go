@@ -64,10 +64,10 @@ func (a *agent) Restart(t *testing.T) {
 	a.start(t)
 }
 
-// TestNetworkNodeConformance runs core's NetworkNode suite against the
+// TestNetworkPluginConformance runs core's NetworkPlugin suite against the
 // agent with the kernel's dataplane and real DHCP servers, in a user and
 // network namespace, restarts included.
-func TestNetworkNodeConformance(t *testing.T) {
+func TestNetworkPluginConformance(t *testing.T) {
 	userns.Require(t)
 	dir := shorttmp.Dir(t, "nn") // unix socket paths are short
 	a := &agent{cfg: Config{VTEP: vtep, StateDir: t.TempDir(), Dataplane: dataplane.Netlink{}}, sock: filepath.Join(dir, "nn.sock")}
@@ -79,7 +79,7 @@ func TestNetworkNodeConformance(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	conformance.NetworkNode(t, conformance.NetworkNodeFixture{
+	conformance.NetworkPlugin(t, conformance.NetworkPluginFixture{
 		Dial: func(*testing.T) grpc.ClientConnInterface { return conn },
 		NewContext: func(t *testing.T, s *corev1alpha1.NetworkSubject) []byte {
 			h := sha256.Sum256([]byte(s.GetMachineId() + "/" + s.GetInterface()))

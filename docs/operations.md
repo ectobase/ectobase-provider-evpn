@@ -99,7 +99,7 @@ Two deployment models are supported. Either one is valid for each part:
     agent would sweep them on start as devices of no attachment.
   - The socket directory shared with core's poollet: a `hostPath` for
     `/run/ectobase`, where `--endpoint` is. In core's chart set
-    `poollet.flags.network-node-endpoint` to
+    `poollet.flags.network-plugin-endpoint` to
     `unix:///run/ectobase/evpn-node.sock` (the agent's `--endpoint`); its
     poollet mounts the same `/run/ectobase`.
   - One pod per host (a DaemonSet), with no rolling-update surge.
@@ -159,8 +159,8 @@ Two deployment models are supported. Either one is valid for each part:
 5. **Hosts.** Run `ectobase-evpn-node` on each host:
    - with `--vtep-address` and `--rr`;
    - give core's poollet
-     `--network-node-endpoint=unix:///run/ectobase/evpn-node.sock`
-     (core's chart: `poollet.flags.network-node-endpoint`);
+     `--network-plugin-endpoint=unix:///run/ectobase/evpn-node.sock`
+     (core's chart: `poollet.flags.network-plugin-endpoint`);
    - make the poollet's `--storage-address` include the
      `--vtep-address` (see [Address fencing](#address-fencing));
    - keep the host's DHCP client and network manager away from `ecto*`,
@@ -170,8 +170,8 @@ Two deployment models are supported. Either one is valid for each part:
    which is the `className` of a Machine interface.
 
    **One network class per pool.** Core's poollet has a single
-   `--network-node-endpoint`, so every host of a pool attaches its
-   interfaces through one NetworkNode: a pool serves the `evpn` class
+   `--network-plugin-endpoint`, so every host of a pool attaches its
+   interfaces through one NetworkPlugin: a pool serves the `evpn` class
    only, and a Machine whose interfaces need another network provider
    must go to another pool. The `evpn.ectobase.dev/fabric` label keeps
    `evpn` grants off pools without the agent.
@@ -1014,7 +1014,7 @@ The CRD also enforces these rules:
 - **Requested MACs are not checked.** A host can bind any MAC for its own
   grants (a requested MAC wins over the lease's), provided no other
   subject has it on that VNI.
-- **One network class per pool.** The poollet has one NetworkNode
+- **One network class per pool.** The poollet has one NetworkPlugin
   endpoint (see [Deployment](#steps)).
 - **An address fence also cuts off Machines core did not fence** on the
   lost host, for as long as it lasts (see

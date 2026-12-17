@@ -19,7 +19,7 @@ import (
 	"google.golang.org/grpc"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	networknodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networknode/v1alpha1"
+	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
@@ -94,7 +94,7 @@ func TestFlags(t *testing.T) {
 
 // TestRunServesAndProgramsTheFabric runs the agent as the binary does, in a
 // user and network namespace, on a reflector with a password and GTSM: it
-// serves the NetworkNode on --endpoint, programs the FDB of an attached
+// serves the NetworkPlugin on --endpoint, programs the FDB of an attached
 // VNI from the routes a backend originates, and leaves the kernel's devices
 // when it stops.
 func TestRunServesAndProgramsTheFabric(t *testing.T) {
@@ -146,7 +146,7 @@ func TestRunServesAndProgramsTheFabric(t *testing.T) {
 	callCtx, callCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer callCancel()
 	gctx := evpncontext.Context{VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
-	resp, err := networknodev1alpha1.NewNetworkNodeClient(conn).Attach(callCtx, &networknodev1alpha1.AttachRequest{
+	resp, err := networkpluginv1alpha1.NewNetworkPluginClient(conn).Attach(callCtx, &networkpluginv1alpha1.AttachRequest{
 		AttachmentId: "att-1", Subject: &corev1alpha1.NetworkSubject{MachineId: "m1", Interface: "eth0"}, Epoch: 1,
 		Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Context: gctx.Encode(),
 		AcceptedDeviceKinds: []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP},

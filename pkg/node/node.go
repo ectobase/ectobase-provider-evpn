@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package node is the evpn host agent's NetworkNode (node tier, through
+// Package node is the evpn host agent's NetworkPlugin (node tier, through
 // eri/subject): Attach plumbs a tap on its VNI's bridge and serves the
 // attachment's lease by DHCP on it; Detach removes them, and the VNI's
 // devices with its last attachment; Promote is bookkeeping (the fabric
@@ -32,7 +32,7 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
-	networknodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networknode/v1alpha1"
+	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/identity"
@@ -60,9 +60,9 @@ type Config struct {
 	Log  *slog.Logger
 }
 
-// Node is the NetworkNode server.
+// Node is the NetworkPlugin server.
 type Node struct {
-	networknodev1alpha1.UnimplementedNetworkNodeServer
+	networkpluginv1alpha1.UnimplementedNetworkPluginServer
 	identity identity.Server
 	cfg      Config
 
@@ -109,7 +109,7 @@ func New(cfg Config) (*Node, error) {
 	}
 	n := &Node{
 		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
-		identity: identity.Server{Services: []string{networknodev1alpha1.NetworkNode_ServiceDesc.ServiceName}},
+		identity: identity.Server{Services: []string{networkpluginv1alpha1.NetworkPlugin_ServiceDesc.ServiceName}},
 	}
 	if _, err := st.tracker(); err != nil {
 		return nil, fmt.Errorf("node.json: %w", err)
@@ -188,7 +188,7 @@ func alive(c io.Closer) bool {
 // Register installs the node and its Identity on s.
 func (n *Node) Register(s *grpc.Server) {
 	identityv1alpha1.RegisterIdentityServer(s, &n.identity)
-	networknodev1alpha1.RegisterNetworkNodeServer(s, n)
+	networkpluginv1alpha1.RegisterNetworkPluginServer(s, n)
 }
 
 // Close stops the DHCP servers; the taps and devices stay.
@@ -364,8 +364,8 @@ func (n *Node) commit(fn func(*State, *subject.Tracker) error) error {
 	return nil
 }
 
-func (n *Node) response(a Attachment) *networknodev1alpha1.AttachResponse {
-	return &networknodev1alpha1.AttachResponse{
+func (n *Node) response(a Attachment) *networkpluginv1alpha1.AttachResponse {
+	return &networkpluginv1alpha1.AttachResponse{
 		Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: a.Tap, Queues: uint32(a.Queues)}}},
 		Mac:    a.MAC,
 		Mtu:    a.Context.MTU,
@@ -375,7 +375,7 @@ func (n *Node) response(a Attachment) *networknodev1alpha1.AttachResponse {
 
 // Attach plumbs a tap for the attachment: only DEVICE_KIND_TAP. A MAC
 // another subject's local attachment uses on the VNI is CONFLICT.
-func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest) (*networknodev1alpha1.AttachResponse, error) {
+func (n *Node) Attach(_ context.Context, req *networkpluginv1alpha1.AttachRequest) (*networkpluginv1alpha1.AttachResponse, error) {
 	id := req.GetAttachmentId()
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "Attach needs an attachment_id")
@@ -450,7 +450,7 @@ func (n *Node) Attach(_ context.Context, req *networknodev1alpha1.AttachRequest)
 }
 
 // Promote switches a migration target to active.
-func (n *Node) Promote(_ context.Context, req *networknodev1alpha1.PromoteRequest) (*networknodev1alpha1.PromoteResponse, error) {
+func (n *Node) Promote(_ context.Context, req *networkpluginv1alpha1.PromoteRequest) (*networkpluginv1alpha1.PromoteResponse, error) {
 	key, err := subjectKey(req.GetSubject())
 	if err != nil {
 		return nil, err
@@ -483,7 +483,7 @@ func (n *Node) Promote(_ context.Context, req *networknodev1alpha1.PromoteReques
 		return nil, err
 	}
 	n.notify()
-	return &networknodev1alpha1.PromoteResponse{}, nil
+	return &networkpluginv1alpha1.PromoteResponse{}, nil
 }
 
 // Detach removes the attachment's tap and DHCP server, and its VNI's
@@ -491,7 +491,7 @@ func (n *Node) Promote(_ context.Context, req *networknodev1alpha1.PromoteReques
 // that fails keeps the attachment, and its retry deletes again. Like every
 // cleanup verb it never fails, but for the kernel refusing or the state not
 // being saved.
-func (n *Node) Detach(_ context.Context, req *networknodev1alpha1.DetachRequest) (*networknodev1alpha1.DetachResponse, error) {
+func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachRequest) (*networkpluginv1alpha1.DetachResponse, error) {
 	id := req.GetAttachmentId()
 	n.mu.Lock()
 	if a, ok := n.state.Attachments[id]; ok {
@@ -515,7 +515,7 @@ func (n *Node) Detach(_ context.Context, req *networknodev1alpha1.DetachRequest)
 		return nil, err
 	}
 	n.notify()
-	return &networknodev1alpha1.DetachResponse{}, nil
+	return &networkpluginv1alpha1.DetachResponse{}, nil
 }
 
 // unplumb removes attachment id's DHCP server and tap, and its VNI's

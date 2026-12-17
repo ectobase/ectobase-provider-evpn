@@ -21,7 +21,7 @@ by a Fence without the lost host's help.
   - It reflects only the controllers' routes.
   - It rejects every route a host sends.
 - **`ectobase-evpn-node`** runs on each hypervisor host. It is the
-  NetworkNode that core's poollet attaches interfaces through.
+  NetworkPlugin that core's poollet attaches interfaces through.
   - Each interface is a guarded tap on a per-VNI bridge (`br-<vni>`, with
     `vx-<vni>`), and the tap has its own DHCP server.
   - Its own nftables table keeps the bridges' frames out of the host's
@@ -88,7 +88,7 @@ central   ectobase-evpn-controller (leader)
                                                      ▼
           ectobase-evpn-rr ×2  (route reflectors: originators' routes only)
                                                      │ iBGP, receive-only
-host      core poollet ──NetworkNode──▶ ectobase-evpn-node ◀┘
+host      core poollet ─NetworkPlugin─▶ ectobase-evpn-node ◀┘
             taps (guarded) · br-<vni> · vx-<vni> · DHCP · FDB from the routes
 ```
 
@@ -127,7 +127,7 @@ Core and its `eri` module come from the Go module proxy at the commit
   - the API, controller and backend tests run against envtest (the CRDs,
     plus core's aggregated apiserver for the controller and the
     integration test);
-  - core's NetworkRuntime and NetworkNode conformance suites run against
+  - core's NetworkRuntime and NetworkPlugin conformance suites run against
     the backend and the agent.
 - **`make test-vm`** runs the end-to-end test in NixOS VMs. It needs
   `/dev/kvm` with nested virtualization, and the sibling checkouts
