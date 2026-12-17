@@ -24,6 +24,8 @@ by a Fence without the lost host's help.
   NetworkNode that core's poollet attaches interfaces through.
   - Each interface is a guarded tap on a per-VNI bridge (`br-<vni>`, with
     `vx-<vni>`), and the tap has its own DHCP server.
+  - Its own nftables table keeps the bridges' frames out of the host's
+    conntrack and NAT (kube-proxy, CNIs) under br_netfilter.
   - Its receive-only speaker takes the fabric's routes, which the agent
     programs into the kernel's FDB, bridge and neighbour tables.
 
@@ -133,10 +135,13 @@ Core and its `eri` module come from the Go module proxy at the commit
   - One VM runs the route reflector (as the example unit) and central
     in-process, with the controller binary running under the example RBAC.
   - Two hosts run cloud-hypervisor, provider-cloud-hypervisor and the
-    agent (as the example unit).
+    agent (as the example unit), with br_netfilter calling iptables for
+    every bridge and a masquerade rule for the tenants, as on Kubernetes
+    nodes.
   - It covers DHCP with renew and rebind, isolation between overlapping
-    Networks, a guest unable to reach its host, a reflector restart, a
-    live migration and a host Fence.
+    Networks, a guest unable to reach its host, tenant traffic the hosts'
+    NAT leaves alone, a reflector restart, a live migration and a host
+    Fence.
 - **`make generate`** regenerates the CRDs and the deepcopy code.
 - **`make test-chart`** lints, renders and validates the Helm chart and
   checks its golden file, its CRDs and `deploy/rbac` (`make rbac`) are

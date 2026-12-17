@@ -71,8 +71,9 @@ Two deployment models are supported. Either one is valid for each part:
     the host's network namespace, where cloud-hypervisor opens the taps,
     and the BGP session leaves from the VTEP address.
   - The capabilities `NET_ADMIN` (links, FDB, neighbours, tc, tap
-    creation) and `NET_RAW` (the DHCP servers' packet sockets). The chart
-    drops every other one, with `allowPrivilegeEscalation: false`.
+    creation, its nftables table) and `NET_RAW` (the DHCP servers'
+    packet sockets). The chart drops every other one, with
+    `allowPrivilegeEscalation: false`.
   - A writable `/proc/sys/net`. Kubernetes mounts `/proc/sys` read-only
     unless the pod is privileged, and runc refuses any mount inside
     `/proc` (the pod does not start), so the chart mounts the host's
@@ -117,8 +118,9 @@ Two deployment models are supported. Either one is valid for each part:
   to. `make kind-smoke` installs the reflector and the agent
   into a kind cluster (the controller needs core's central, so it is
   off): both start, the agent's session comes up with the generated
-  passwords, an Attach through the agent's socket makes its devices and
-  sysctls, and `helm upgrade` keeps the passwords.
+  passwords, an Attach through the agent's socket makes its devices,
+  sysctls and nftables table (gone again with the Detach), and `helm
+  upgrade` keeps the passwords.
 
   A reflector or controller pod also needs a **stable source address**.
   Each reflector lists every controller replica's `--bgp-local-address`
@@ -193,9 +195,9 @@ Upgrade in this order:
    with followers it may withhold updates for `--deferral-time`).
 5. **Agents, host by host.** An agent restart keeps running guests
    connected: it re-adopts the taps, guards and bridges from `node.json`
-   and reprograms the FDB once synced (the end-to-end test's
-   `AgentRestart` stage). Keep the same `--vtep-address`, `--state-dir`
-   and `--tap-queues`.
+   (and its nftables table with them) and reprograms the FDB once
+   synced (the end-to-end test's `AgentRestart` stage). Keep the same
+   `--vtep-address`, `--state-dir` and `--tap-queues`.
 
 **Changing `--vni-range`.** A Network keeps the VNI it has
 (`status.vni`, set once), inside the range or not. New Networks get VNIs
@@ -213,7 +215,11 @@ range. Widening the range ends `VNIRangeExhausted` at the next retry
   - `tun`: the taps;
   - `sch_ingress`, `cls_bpf` and `act_gact`: the clsact qdisc, the
     classic-BPF filter and the drop action of the tap guards and of the
-    bridges' host drop.
+    bridges' host drop;
+  - `nf_tables`, `nft_ct` and `nft_meta_bridge`: the agent's nftables
+    table, which keeps tenant frames out of the host's conntrack and NAT
+    (see [br_netfilter, kube-proxy and host firewalls](#br_netfilter-kube-proxy-and-host-firewalls)).
+    `nft_ct` pulls in `nf_conntrack`.
 
   As root the agent's netlink calls autoload them. If module loading is
   blocked, load them beforehand. The example unit does that with
@@ -249,6 +255,94 @@ range. Widening the range ends `VNIRangeExhausted` at the next retry
   lists, sweeps and deletes only marked devices of canonical names.
   Devices of other software that happen to match the names are left
   alone.
+
+  It also owns one nftables table, `bridge ectobase-evpn` (see below).
+
+### br_netfilter, kube-proxy and host firewalls
+
+A Kubernetes node (kube-proxy and most CNIs), and a Docker host, load
+`br_netfilter` with `net.bridge.bridge-nf-call-iptables=1`. The kernel
+then hands every IPv4 frame **any** bridge forwards to the host's
+iptables and nftables hooks (PREROUTING, FORWARD, POSTROUTING), when
+either that sysctl or the bridge's own `nf_call_iptables` is on: the
+bridge's option cannot turn it off. Tenant frames between two taps, or
+between a tap and `vx-<vni>`, would be tracked by the host's conntrack
+and rewritten by its NAT rules: kindnet's `MASQUERADE`, for one,
+rewrote a guest's source to the node's address, and the other guest's
+reply had no route.
+
+**What the agent does.** It keeps its own nftables table, programmed
+through netlink (no `nft` or `iptables` binary):
+
+```
+table bridge ectobase-evpn {
+  set bridges { type ifname; elements = { "br-100", … } }
+  chain prerouting {
+    type filter hook prerouting priority -300;
+    meta ibrname @bridges notrack
+  }
+}
+```
+
+The chain runs on the bridge's prerouting hook before the bridge's
+conntrack (-200) and before `br_netfilter` (0), for every frame one of
+the agent's bridges receives, on any port. An untracked packet gets no
+conntrack entry, and NAT acts only on tracked flows, so no NAT rule
+matches tenant traffic: iptables-legacy, iptables-nft or nftables alike.
+They share the kernel's one conntrack and its NAT core, which passes a
+packet without a conntrack entry (iptables-legacy's `nat` table too:
+`iptable_nat` hooks into the same core). The host's conntrack table no longer
+fills with tenant flows either. Other bridges (Docker's, a CNI's) are
+not in the set, and no sysctl changes: other workloads depend on the
+global one. Guests cannot reach Services through kube-proxy's DNAT
+either, which suits a tenant L2.
+
+The namespace test (`TestHostNetfilterLeavesTenantsAlone`) proves it with
+br_netfilter on and a masquerade rule: guests keep their addresses on one
+bridge and across VXLAN, and no tenant flow is tracked, while another
+bridge's guests are still masqueraded and tracked. In the VM test both
+hosts have br_netfilter on and a masquerade rule for the tenants' CIDR,
+in iptables-nft on one and in a native nftables table on the other; the
+rules never match. The test kernels have no iptables-legacy
+(`ip_tables`), so that one is covered by the argument above only.
+
+**Its lifetime** is the devices'. The table comes with the first VNI,
+holds exactly the agent's marked `br-<vni>` bridges, and goes with the
+last VNI. Every `EnsureVNI` (each attachment change, and the repair
+every 10 s) rewrites it in one transaction, so a table someone changed
+or deleted (`nft flush ruleset`, as an nftables or firewalld reload
+does) is back within 10 s; meanwhile new tenant flows are tracked. It
+outlives the agent, which takes it over again when it starts. To remove
+the agent from a host for good, delete it with the devices: `nft delete
+table bridge ectobase-evpn`.
+
+**What it does not do: filtering.** With `br_netfilter` on, the host's
+filter chains still see tenant frames, untracked. A rule of the agent's
+cannot override them: every table's chains run at a hook, an `accept`
+ends only its own chain, and a drop anywhere is final. So a host
+firewall that drops forwarded traffic drops tenant traffic: Docker's
+`FORWARD` policy `DROP`, or a chain that accepts only `ct state
+established,related` (untracked frames are neither; they are not
+`invalid` either, so kube-proxy's `KUBE-FORWARD` drop of invalid
+packets does not hit them). On such a host, accept the agent's ports
+first, for example:
+
+```
+iptables -I FORWARD -m physdev --physdev-is-bridged --physdev-in ecto+ -j ACCEPT
+iptables -I FORWARD -m physdev --physdev-is-bridged --physdev-in vx-+ -j ACCEPT
+```
+
+(with Docker, in its `DOCKER-USER` chain), or turn `br_netfilter`'s
+calls off where nothing on the host needs them. Making tenant frames
+skip `br_netfilter` altogether was rejected: it hands a frame to the IP
+hooks whenever the global sysctl is on, and avoiding that would mean
+replacing the bridges (tc forwarding), moving them into a namespace of
+their own (cloud-hypervisor opens the taps in the host's), or VLAN
+tagging tricks.
+
+**The underlay** is the host's own traffic: VXLAN (UDP 4789) between the
+VTEPs is tracked and filtered as such. The host's firewall must let it
+through, and no NAT rule may rewrite it.
 
 ## Configuration
 
@@ -587,8 +681,9 @@ frame enters a tenant's L2.
 - VLANs inside the guest do not work.
 
 **Re-applied.** The agent re-applies every tap's guard, every VNI's
-isolation sysctls and qdiscs, and the FDB every 10 s. A manual `tc` or
-`sysctl` change on these devices lasts at most that long.
+isolation sysctls and qdiscs, its nftables table, and the FDB every
+10 s. A manual `tc`, `nft` or `sysctl` change on these devices lasts at
+most that long.
 
 **Not covered:**
 
@@ -609,6 +704,11 @@ isolation sysctls and qdiscs, and the FDB every 10 s. A manual `tc` or
   lost host.
 - **No host firewall rule** (`nft` input drop on `br-*`) is installed,
   because the bridge's tc drop covers that. It was not verified rootless.
+  The agent's nftables table only marks tenant frames untracked (see
+  [br_netfilter, kube-proxy and host firewalls](#br_netfilter-kube-proxy-and-host-firewalls)).
+- **The host's filter rules** still see tenant frames where
+  `br_netfilter` calls iptables, and one that drops forwarded traffic
+  drops them (same section).
 
 ## IPAM: leases and their lifetime
 
