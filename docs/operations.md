@@ -291,16 +291,20 @@ conntrack entry, and NAT acts only on tracked flows, so no NAT rule
 matches tenant traffic: iptables-legacy, iptables-nft or nftables alike.
 They share the kernel's one conntrack and its NAT core, which passes a
 packet without a conntrack entry (iptables-legacy's `nat` table too:
-`iptable_nat` hooks into the same core). The host's conntrack table no longer
-fills with tenant flows either. Other bridges (Docker's, a CNI's) are
+`iptable_nat` hooks into the same core). IPv6 likewise
+(`bridge-nf-call-ip6tables`). The host's conntrack table no longer
+fills with tenant flows either, while the underlay's VXLAN datagrams
+are tracked as before. Other bridges (Docker's, a CNI's) are
 not in the set, and no sysctl changes: other workloads depend on the
 global one. Guests cannot reach Services through kube-proxy's DNAT
 either, which suits a tenant L2.
 
-The namespace test (`TestHostNetfilterLeavesTenantsAlone`) proves it with
-br_netfilter on and a masquerade rule: guests keep their addresses on one
-bridge and across VXLAN, and no tenant flow is tracked, while another
-bridge's guests are still masqueraded and tracked. In the VM test both
+The namespace tests (`TestHostNetfilterLeavesTenantsAlone`,
+`TestHostNetfilterLeavesTenantIPv6Alone`) prove it with br_netfilter on
+and a masquerade rule: guests keep their addresses on one bridge and
+across VXLAN (IPv6 on one bridge), and no tenant flow is tracked, while
+another bridge's guests are still masqueraded and tracked, and so is the
+underlay's VXLAN. In the VM test both
 hosts have br_netfilter on and a masquerade rule for the tenants' CIDR,
 in iptables-nft on one and in a native nftables table on the other; the
 rules never match. The test kernels have no iptables-legacy
@@ -309,9 +313,15 @@ rules never match. The test kernels have no iptables-legacy
 **Its lifetime** is the devices'. The table comes with the first VNI,
 holds exactly the agent's marked `br-<vni>` bridges, and goes with the
 last VNI. Every `EnsureVNI` (each attachment change, and the repair
-every 10 s) rewrites it in one transaction, so a table someone changed
-or deleted (`nft flush ruleset`, as an nftables or firewalld reload
-does) is back within 10 s; meanwhile new tenant flows are tracked. It
+every 10 s) reads it back and, when it is not exactly as the agent makes
+it, replaces it whole in one atomic transaction (delete and add again),
+whatever it held: a table of that name with another chain priority, a set
+of another type or a chain of someone else's is replaced too. A table as
+it should be is not written. A table someone deleted is back within
+10 s, meanwhile new tenant flows are tracked: `nft flush ruleset`
+deletes it, as the nftables service's reload (`/etc/nftables.conf`
+usually starts with it) does; firewalld's nftables backend replaces only
+its own `firewalld` tables and leaves it alone. It
 outlives the agent, which takes it over again when it starts. To remove
 the agent from a host for good, delete it with the devices: `nft delete
 table bridge ectobase-evpn`.
@@ -332,13 +342,37 @@ iptables -I FORWARD -m physdev --physdev-is-bridged --physdev-in ecto+ -j ACCEPT
 iptables -I FORWARD -m physdev --physdev-is-bridged --physdev-in vx-+ -j ACCEPT
 ```
 
-(with Docker, in its `DOCKER-USER` chain), or turn `br_netfilter`'s
-calls off where nothing on the host needs them. Making tenant frames
+(with Docker, in its `DOCKER-USER` chain). In an nftables `inet` (or
+`ip`) filter table, where `br_netfilter` gives the bridge as both
+`iifname` and `oifname` of a bridged frame, name the agent's bridges
+(a table cannot refer to the agent's set; `"br-*"` would also accept
+Docker's `br-<id>` bridges):
+
+```
+nft insert rule inet filter forward iifname { "br-10000", "br-10001" } oifname { "br-10000", "br-10001" } accept
+```
+
+Or turn `br_netfilter`'s calls off where nothing on the host needs
+them. Making tenant frames
 skip `br_netfilter` altogether was rejected: it hands a frame to the IP
 hooks whenever the global sysctl is on, and avoiding that would mean
 replacing the bridges (tc forwarding), moving them into a namespace of
 their own (cloud-hypervisor opens the taps in the host's), or VLAN
 tagging tricks.
+
+**A conntrack zone rule undoes it.** A rule that sets a conntrack zone
+(`ct zone set`, iptables' `CT --zone`) on tenant frames, in a raw chain
+after the agent's (any IPv4 or IPv6 `raw` priority), attaches a
+conntrack template to the untracked packet: it is tracked, and NATed,
+again. Keep such rules off the agent's bridges.
+
+**nftables is required, br_netfilter or not.** `EnsureVNI` fails, and
+with it every Attach on the VNI, when the table cannot be written (no
+`nf_tables`, `nft_ct` or `nft_meta_bridge`). The agent does not skip
+the table on a host without `br_netfilter`: Docker, kube-proxy or a CNI
+may load it at any time later, and the tenant's traffic would then be
+NATed without a sign. The three modules are in every distribution
+kernel; the chart and the example unit load them.
 
 **The underlay** is the host's own traffic: VXLAN (UDP 4789) between the
 VTEPs is tracked and filtered as such. The host's firewall must let it
