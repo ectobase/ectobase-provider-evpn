@@ -19,6 +19,9 @@ import (
 // named Mark) that holds its bridges' names.
 const exemptSet = "bridges"
 
+// exemptChain is its one chain.
+const exemptChain = "prerouting"
+
 // exemptPriority is the agent's chain's priority on the bridge's
 // prerouting hook: before the bridge's conntrack (-200,
 // nf_conntrack_bridge) and br_netfilter (0), which hands bridged IPv4 and
@@ -36,11 +39,15 @@ const exemptPriority = -300
 // or nftables: all NAT runs on conntrack) touches them. Other bridges
 // (Docker's, a CNI's) are left alone, and no global sysctl is changed.
 //
-// One atomic transaction makes the table, chain and set as they should be
-// (the set and chain are flushed and refilled), so it also repairs a
-// table someone changed or deleted (nft flush ruleset). With no bridge of
-// the agent's left, the table goes; like the devices, it otherwise
-// outlives the agent, which takes it over again when it starts.
+// One transaction replaces the whole table when it is not as it should be
+// (exemptionCurrent): it adds the table (so that deleting a missing one is
+// no error), deletes it with whatever it holds, a foreign chain or a set
+// of another type included, and adds it again with its set, chain and
+// rule. It is atomic: no packet sees the table half made. A table as it
+// should be is left be, so the repair every 10 s writes only what someone
+// changed or deleted (nft flush ruleset). With no bridge of the agent's
+// left, the table goes; like the devices, it otherwise outlives the agent,
+// which takes it over again when it starts.
 func exemptBridges() error {
 	bridges, err := agentBridges()
 	if err != nil {
@@ -50,41 +57,105 @@ func exemptBridges() error {
 	if err != nil {
 		return err
 	}
-	tbl := c.AddTable(&nftables.Table{Family: nftables.TableFamilyBridge, Name: Mark})
-	if len(bridges) == 0 {
-		// Added first, so deleting a missing table is no error.
-		c.DelTable(tbl)
-		if err := c.Flush(); err != nil {
-			return fmt.Errorf("deleting the nftables table %s: %w", Mark, err)
-		}
+	if exemptionCurrent(c, bridges) {
 		return nil
 	}
-	set := &nftables.Set{Table: tbl, Name: exemptSet, KeyType: nftables.TypeIFName}
-	elems := make([]nftables.SetElement, len(bridges))
-	for i, b := range bridges {
-		elems[i] = nftables.SetElement{Key: ifname(b)}
+	tbl := &nftables.Table{Family: nftables.TableFamilyBridge, Name: Mark}
+	c.AddTable(tbl)
+	c.DelTable(tbl)
+	if len(bridges) > 0 {
+		c.AddTable(tbl)
+		set := &nftables.Set{Table: tbl, Name: exemptSet, KeyType: nftables.TypeIFName}
+		elems := make([]nftables.SetElement, len(bridges))
+		for i, b := range bridges {
+			elems[i] = nftables.SetElement{Key: ifname(b)}
+		}
+		if err := c.AddSet(set, elems); err != nil {
+			return err
+		}
+		ch := c.AddChain(&nftables.Chain{
+			Name: exemptChain, Table: tbl, Type: nftables.ChainTypeFilter,
+			Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityRef(exemptPriority),
+		})
+		c.AddRule(&nftables.Rule{Table: tbl, Chain: ch, Exprs: exemptRule(set)})
 	}
-	if err := c.AddSet(set, nil); err != nil {
-		return err
-	}
-	c.FlushSet(set)
-	if err := c.SetAddElements(set, elems); err != nil {
-		return err
-	}
-	ch := c.AddChain(&nftables.Chain{
-		Name: "prerouting", Table: tbl, Type: nftables.ChainTypeFilter,
-		Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityRef(exemptPriority),
-	})
-	c.FlushChain(ch)
-	c.AddRule(&nftables.Rule{Table: tbl, Chain: ch, Exprs: []expr.Any{
-		&expr.Meta{Key: expr.MetaKeyBRIIIFNAME, Register: 1},
-		&expr.Lookup{SourceRegister: 1, SetName: set.Name, SetID: set.ID},
-		&expr.Notrack{},
-	}})
 	if err := c.Flush(); err != nil {
 		return fmt.Errorf("the nftables table %s: %w", Mark, err)
 	}
 	return nil
+}
+
+// exemptRule is the chain's one rule: a frame one of set's bridges
+// received is untracked.
+func exemptRule(set *nftables.Set) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyBRIIIFNAME, Register: 1},
+		&expr.Lookup{SourceRegister: 1, SetName: set.Name, SetID: set.ID},
+		&expr.Notrack{},
+	}
+}
+
+// exemptionCurrent reports whether the kernel's table is as exemptBridges
+// makes it for bridges: none without bridges; else exactly the set of
+// them (ifname, no flags), and exactly the one chain (filter, prerouting,
+// exemptPriority, policy accept) with exactly its one rule, in a table
+// that is not dormant. Whatever it cannot read is not current.
+func exemptionCurrent(c *nftables.Conn, bridges []string) bool {
+	tbl, err := c.ListTableOfFamily(Mark, nftables.TableFamilyBridge)
+	if err != nil || len(bridges) == 0 {
+		return len(bridges) == 0 && errors.Is(err, unix.ENOENT)
+	}
+	if tbl.Flags != 0 {
+		return false
+	}
+	sets, err := c.GetSets(tbl)
+	if err != nil || len(sets) != 1 {
+		return false
+	}
+	s := sets[0]
+	if s.Name != exemptSet || s.KeyType.Name != nftables.TypeIFName.Name || s.KeyType.Bytes != nftables.TypeIFName.Bytes ||
+		s.Anonymous || s.Constant || s.Interval || s.IsMap || s.HasTimeout || s.Dynamic || s.Concatenation {
+		return false
+	}
+	elems, err := c.GetSetElements(s)
+	if err != nil || len(elems) != len(bridges) {
+		return false
+	}
+	var names []string
+	for _, e := range elems {
+		names = append(names, strings.TrimRight(string(e.Key), "\x00"))
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, bridges) {
+		return false
+	}
+	chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyBridge)
+	if err != nil {
+		return false
+	}
+	var ours []*nftables.Chain
+	for _, ch := range chains {
+		if ch.Table != nil && ch.Table.Name == Mark {
+			ours = append(ours, ch)
+		}
+	}
+	if len(ours) != 1 {
+		return false
+	}
+	ch := ours[0]
+	if ch.Name != exemptChain || ch.Type != nftables.ChainTypeFilter || ch.Hooknum == nil || *ch.Hooknum != *nftables.ChainHookPrerouting ||
+		ch.Priority == nil || *ch.Priority != exemptPriority || (ch.Policy != nil && *ch.Policy != nftables.ChainPolicyAccept) {
+		return false
+	}
+	rules, err := c.GetRules(tbl, ch)
+	if err != nil || len(rules) != 1 || len(rules[0].Exprs) != 3 {
+		return false
+	}
+	meta, ok1 := rules[0].Exprs[0].(*expr.Meta)
+	lookup, ok2 := rules[0].Exprs[1].(*expr.Lookup)
+	_, ok3 := rules[0].Exprs[2].(*expr.Notrack)
+	return ok1 && ok2 && ok3 && meta.Key == expr.MetaKeyBRIIIFNAME && !meta.SourceRegister && meta.Register == 1 &&
+		lookup.SourceRegister == 1 && lookup.SetName == exemptSet && !lookup.Invert && !lookup.IsDestRegSet
 }
 
 // agentBridges lists the agent's bridges: marked, named br-<vni>.
