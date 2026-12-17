@@ -75,6 +75,12 @@ var serverMAC = net.HardwareAddr{0x0a, 0xec, 0, 0, 0, 100}
 // it is set up as EnsureTap sets up a tap, else only enslaved and up.
 func addGuest(t *testing.T, host int, vni uint32, port, mac, ip string, guarded bool) *guest {
 	t.Helper()
+	return addGuestOn(t, host, BridgeName(vni), port, mac, ip, guarded)
+}
+
+// addGuestOn is addGuest on any bridge of host.
+func addGuestOn(t *testing.T, host int, bridge, port, mac, ip string, guarded bool) *guest {
+	t.Helper()
 	g := &guest{pid: netnsProc(t), mac: mac, ip: ip, port: port}
 	in(t, host, func() {
 		must(t, netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: port, MTU: 1450}, PeerName: "eth0"}))
@@ -88,7 +94,7 @@ func addGuest(t *testing.T, host int, vni uint32, port, mac, ip string, guarded 
 	}
 	in(t, host, func() {
 		l, _ := netlink.LinkByName(port)
-		br, err := netlink.LinkByName(BridgeName(vni))
+		br, err := netlink.LinkByName(bridge)
 		must(t, err)
 		if guarded {
 			must(t, ensurePort(DefaultSysctlDir, l, br, g.guard()))

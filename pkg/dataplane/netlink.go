@@ -124,6 +124,7 @@ func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 		{"neigh_suppress on " + vn, func() error { return netlink.LinkSetBrNeighSuppress(vx, true) }},
 		{"up " + bn, func() error { return netlink.LinkSetUp(br) }},
 		{"up " + vn, func() error { return netlink.LinkSetUp(vx) }},
+		{"exempting " + bn + " from the host's conntrack and NAT", exemptBridges},
 	})
 }
 
@@ -141,13 +142,15 @@ func setMTU(l netlink.Link, mtu uint32) error {
 	return netlink.LinkSetMTU(l, int(mtu))
 }
 
+// DeleteVNI deletes the VNI's devices, then takes its bridge out of the
+// agent's nftables table (which goes with the last of them).
 func (Netlink) DeleteVNI(vni uint32) error {
 	for _, name := range []string{VXLANName(vni), BridgeName(vni)} {
 		if err := deleteLink(name); err != nil {
 			return err
 		}
 	}
-	return nil
+	return exemptBridges()
 }
 
 // deleteLink deletes the agent's link name: one it did not mark is left.
