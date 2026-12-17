@@ -25,8 +25,10 @@
 # no IPv6 on them, the bridges' arp_ignore and rp_filter), so it must not
 # run with ProtectKernelTunables=yes, and it needs the tc modules of its
 # taps' guards and the bridges' host drop (sch_ingress, cls_bpf,
-# act_gact), loaded below with vxlan, bridge and tun in case module
-# loading is blocked later.
+# act_gact) and the nftables modules of its table, which keeps the
+# bridges' frames out of the host's conntrack and NAT when br_netfilter
+# is loaded (nf_tables, nft_ct, nft_meta_bridge), loaded below with vxlan,
+# bridge and tun in case module loading is blocked later.
 #
 # The host's own DHCP client or network manager must leave the agent's
 # devices alone: ecto*, br-*, vx-* (for dhcpcd: denyinterfaces).
@@ -48,6 +50,9 @@ ExecStartPre=-modprobe tun
 ExecStartPre=-modprobe sch_ingress
 ExecStartPre=-modprobe cls_bpf
 ExecStartPre=-modprobe act_gact
+ExecStartPre=-modprobe nf_tables
+ExecStartPre=-modprobe nft_ct
+ExecStartPre=-modprobe nft_meta_bridge
 ExecStart=/usr/bin/ectobase-evpn-node --vtep-address=192.0.2.11 --rr=192.0.2.1 --rr=192.0.2.2 --bgp-password-file=/etc/ectobase/evpn-bgp-password --ttl-security-hops=1
 KillMode=process
 Restart=always

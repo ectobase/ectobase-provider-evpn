@@ -179,6 +179,9 @@ spec:
             - "sch_ingress"
             - "cls_bpf"
             - "act_gact"
+            - "nf_tables"
+            - "nft_ct"
+            - "nft_meta_bridge"
           resources:
             limits:
               memory: 64Mi

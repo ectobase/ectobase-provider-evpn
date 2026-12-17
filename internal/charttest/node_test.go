@@ -49,7 +49,7 @@ func TestNodeLoadsModules(t *testing.T) {
 	ds := nodeDaemonSet(t)
 	c := charttest.Container(t, ds, "modules")
 	cmd, _, _ := unstructured.NestedStringSlice(c, "command")
-	want := []string{"/opt/ectobase/bin/ectobase-evpn-load-modules", "vxlan", "bridge", "tun", "sch_ingress", "cls_bpf", "act_gact"}
+	want := []string{"/opt/ectobase/bin/ectobase-evpn-load-modules", "vxlan", "bridge", "tun", "sch_ingress", "cls_bpf", "act_gact", "nf_tables", "nft_ct", "nft_meta_bridge"}
 	if !slices.Equal(cmd, want) {
 		t.Errorf("command %q, want %q", cmd, want)
 	}

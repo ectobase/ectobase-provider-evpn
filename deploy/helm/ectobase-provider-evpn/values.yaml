@@ -106,12 +106,16 @@ node:
   image: ectobase-evpn-node
   nodeSelector: {}
   tolerations: []
-  # Kernel modules the agent needs. An init container (privileged) loads
-  # those not loaded yet (no /sys/module/<name>) before the agent starts.
-  # loadModules: false (or no modules) drops it: the host loads them
-  # (/etc/modules-load.d; NixOS: boot.kernelModules).
+  # Kernel modules the agent needs: its devices (vxlan, bridge, tun), the
+  # taps' guards and the bridges' host drop (sch_ingress, cls_bpf,
+  # act_gact) and its nftables table, which keeps its bridges' frames out
+  # of the host's conntrack and NAT (nf_tables, nft_ct, nft_meta_bridge).
+  # An init container (privileged) loads those not loaded yet (no
+  # /sys/module/<name>) before the agent starts. loadModules: false (or no
+  # modules) drops it: the host loads them (/etc/modules-load.d; NixOS:
+  # boot.kernelModules).
   loadModules: true
-  modules: [vxlan, bridge, tun, sch_ingress, cls_bpf, act_gact]
+  modules: [vxlan, bridge, tun, sch_ingress, cls_bpf, act_gact, nf_tables, nft_ct, nft_meta_bridge]
   # The host's module directory (holding <kernel release>/), mounted at
   # /lib/modules. NixOS: /run/booted-system/kernel-modules/lib/modules,
   # with mountNixStore: true (its files link into /nix/store).
