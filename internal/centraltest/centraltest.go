@@ -12,6 +12,7 @@
 package centraltest
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"io"
@@ -22,6 +23,8 @@ import (
 
 	utilsenvtest "github.com/ironcore-dev/ironcore/utils/envtest"
 	utilapiserver "github.com/ironcore-dev/ironcore/utils/envtest/apiserver"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -31,12 +34,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
+	networkingv1alpha1 "github.com/ectobase/ectobase/api/networking/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/config/crd"
+	"github.com/ectobase/ectobase-provider-evpn/internal/version"
 )
+
+// NetworkClass is the NetworkAttachmentClass Start creates, of plugin
+// evpn.ectobase.dev, allowing live migration.
+const NetworkClass = "evpn"
 
 // EnvAPIServerBinary names a prebuilt ectobase-apiserver.
 const EnvAPIServerBinary = "ECTOBASE_APISERVER_BINARY"
@@ -53,6 +62,7 @@ func Scheme() *runtime.Scheme {
 	utilruntime.Must(apiregistrationv1.AddToScheme(s))
 	utilruntime.Must(computev1alpha1.AddToScheme(s))
 	utilruntime.Must(runtimev1alpha1.AddToScheme(s))
+	utilruntime.Must(networkingv1alpha1.AddToScheme(s))
 	utilruntime.Must(storagev1alpha1.AddToScheme(s))
 	utilruntime.Must(evpnv1alpha1.AddToScheme(s))
 	return s
@@ -129,6 +139,19 @@ func Start(out io.Writer) (*Central, error) {
 	}
 	if err := utilsenvtest.WaitUntilAPIServicesReadyWithTimeout(5*time.Minute, ext, cfg, c, scheme); err != nil {
 		return nil, fmt.Errorf("%w (stopping: %v)", err, stop())
+	}
+	// Central's namespace, where networkpoollets renew their provider
+	// Leases by default.
+	system := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.DefaultProviderLeaseNamespace}}
+	if err := c.Create(context.Background(), system); err != nil {
+		return nil, fmt.Errorf("creating namespace %s: %w (stopping: %v)", system.Name, err, stop())
+	}
+	// The network class the tests' Machines and grants name: core rejects
+	// a Machine interface whose class does not exist.
+	class := &networkingv1alpha1.NetworkAttachmentClass{ObjectMeta: metav1.ObjectMeta{Name: NetworkClass},
+		Spec: networkingv1alpha1.NetworkAttachmentClassSpec{Plugin: version.Provider, LiveMigration: true}}
+	if err := c.Create(context.Background(), class); err != nil {
+		return nil, fmt.Errorf("creating the %s NetworkAttachmentClass: %w (stopping: %v)", NetworkClass, err, stop())
 	}
 	return &Central{Client: c, Config: cfg, stop: stop}, nil
 }

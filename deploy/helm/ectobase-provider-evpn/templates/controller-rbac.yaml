@@ -22,6 +22,10 @@
 # gone), the FabricEpoch (the leader-token counter; deleted, the next
 # leader creates it again above every stored token) and the
 # leader-election Lease.
+# In --provider-lease-namespace, core's --pool-lease-namespace (Role): the
+# networkpoollet's provider Lease, network-plugin.evpn.ectobase.dev, which
+# it renews by server-side apply while it leads; central reports the
+# plugin's Pending grants NoProvider while it is not renewed.
 #
 # Tenants must get none of networks/status, networkleases,
 # networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
@@ -109,6 +113,30 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ .Release.Name }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-controller
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-controller-provider-lease
+  namespace: {{ index .Values.controller.flags "provider-lease-namespace" }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-controller-provider-lease
+  namespace: {{ index .Values.controller.flags "provider-lease-namespace" }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-controller-provider-lease
 subjects:
   - kind: ServiceAccount
     name: {{ .Release.Name }}-controller

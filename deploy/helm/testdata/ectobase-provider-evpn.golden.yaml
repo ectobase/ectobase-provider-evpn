@@ -22,6 +22,10 @@
 # gone), the FabricEpoch (the leader-token counter; deleted, the next
 # leader creates it again above every stored token) and the
 # leader-election Lease.
+# In --provider-lease-namespace, core's --pool-lease-namespace (Role): the
+# networkpoollet's provider Lease, network-plugin.evpn.ectobase.dev, which
+# it renews by server-side apply while it leads; central reports the
+# plugin's Pending grants NoProvider while it is not renewed.
 #
 # Tenants must get none of networks/status, networkleases,
 # networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
@@ -109,6 +113,18 @@ rules:
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ectobase-provider-evpn-controller-provider-lease
+  namespace: ectobase-system
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+
+---
+# Source: ectobase-provider-evpn/templates/controller-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: ectobase-provider-evpn-controller
@@ -117,6 +133,22 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: ectobase-provider-evpn-controller
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-provider-evpn-controller
+    namespace: ectobase-evpn-system
+
+---
+# Source: ectobase-provider-evpn/templates/controller-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ectobase-provider-evpn-controller-provider-lease
+  namespace: ectobase-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ectobase-provider-evpn-controller-provider-lease
 subjects:
   - kind: ServiceAccount
     name: ectobase-provider-evpn-controller
@@ -202,6 +234,7 @@ spec:
             - "--asn=65000"
             - "--bgp-password-file=/etc/ectobase/evpn/clients/password"
             - "--endpoint=unix:///run/ectobase/evpn-node.sock"
+            - "--fabric=default"
             - "--graceful-restart-time=120"
             - "--log-level=info"
             - "--rr=172.18.0.2"
@@ -328,6 +361,7 @@ spec:
             - "--log-level=info"
             - "--metrics-bind-address=0"
             - "--namespace=ectobase-evpn-system"
+            - "--provider-lease-namespace=ectobase-system"
             - "--resync-interval=10s"
             - "--router-id=$(HOST_IP)"
             - "--rr=172.18.0.2"
@@ -339,6 +373,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            # The provider Lease's holder (with hostNetwork the hostname is
+            # the node's).
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           ports:
             - name: probes
               containerPort: 8091

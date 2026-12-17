@@ -60,6 +60,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            # The provider Lease's holder (with hostNetwork the hostname is
+            # the node's).
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           {{- include "evpn.probes" (list "ports" $flags) | nindent 10 }}
           {{- include "evpn.probes" (list "probes" $flags) | nindent 10 }}
           resources:

@@ -72,6 +72,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.StringVar(&v.passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the clients' password, the reflectors' --bgp-password-file, the same on every agent. The controllers' (the originators') password is another, which no agent gets. Default: none.")
 	fs.UintVar(&v.ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&c.node.StateDir, "state-dir", defaultStateDir, "Agent state (node.json).")
+	fs.StringVar(&c.node.Fabric, "fabric", node.DefaultFabric, "The fabric this host is on: the evpn.ectobase.dev/fabric attribute the plugin advertises, which network classes select by; the controller's --fabric and the pools' evpn.ectobase.dev/fabric label.")
 	fs.IntVar(&c.node.TapQueues, "tap-queues", 1, "Queue pairs of every tap (multi-queue above 1).")
 	fs.StringVar(&c.dataplane.SysctlDir, "sysctl-dir", dataplane.DefaultSysctlDir, "The host's network sysctls, where the agent sets its devices'; in a container, the host's /proc/sys/net mounted elsewhere (a container cannot have it writable at /proc/sys/net).")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")
@@ -94,6 +95,9 @@ func parseFlags(args []string) (*config, error) {
 	}
 	if !strings.HasPrefix(c.endpoint, "unix:///") {
 		return nil, fmt.Errorf("--endpoint %q: must be a unix socket, unix:///abs/path", c.endpoint)
+	}
+	if err := node.ValidFabric(c.node.Fabric); err != nil {
+		return nil, fmt.Errorf("--fabric: %w", err)
 	}
 	if c.node.TapQueues < 1 {
 		return nil, fmt.Errorf("--tap-queues %d: at least 1", c.node.TapQueues)
@@ -124,7 +128,7 @@ func main() { os.Exit(runMain(os.Args[1:])) }
 func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-node --vtep-address=IP --rr=IP[:port] [--rr=…] [--endpoint=unix:///...] [--state-dir=DIR] [--tap-queues=1] [--asn=65000] [--graceful-restart-time=120] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-node --vtep-address=IP --rr=IP[:port] [--rr=…] [--endpoint=unix:///...] [--state-dir=DIR] [--tap-queues=1] [--fabric=default] [--asn=65000] [--graceful-restart-time=120] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--log-level=info]")
 		return 0
 	}
 	if err != nil {

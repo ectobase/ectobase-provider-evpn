@@ -324,11 +324,11 @@ func grantFor(t *testing.T, m *vm, epoch int64, mode runtimev1alpha1.GrantMode) 
 	ctx := context.Background()
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: m.ns, Name: fmt.Sprintf("%s.e%d.eth0", m.name, epoch), Labels: map[string]string{
-			runtimev1alpha1.LabelProvider: "evpn", runtimev1alpha1.LabelMachine: m.name,
+			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: m.name,
 			runtimev1alpha1.LabelMachineUID: m.uid, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", InstanceName: fmt.Sprintf("%s.e%d", m.name, epoch), Interface: "eth0", Epoch: epoch, Mode: mode,
+			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", m.name, epoch), Interface: "eth0", Epoch: epoch, Mode: mode,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: m.network},
 			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
 		},

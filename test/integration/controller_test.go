@@ -79,11 +79,11 @@ func grant(t *testing.T, ns, machine string, epoch int64, mode runtimev1alpha1.G
 	t.Helper()
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d.eth0", machine, epoch), Labels: map[string]string{
-			runtimev1alpha1.LabelProvider: "evpn", runtimev1alpha1.LabelMachine: machine,
+			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: machine,
 			runtimev1alpha1.LabelMachineUID: "m-" + machine, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), Interface: "eth0", Epoch: epoch, Mode: mode,
+			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), Interface: "eth0", Epoch: epoch, Mode: mode,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
 			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
 		},
@@ -316,8 +316,8 @@ func fenceHost(t *testing.T, ns, machine string, epoch int64, addr string, host 
 		Spec: runtimev1alpha1.FenceSpec{
 			MachineRef: runtimev1alpha1.MachineReference{Name: machine, UID: types.UID("m-" + machine)}, Epoch: epoch, Reason: runtimev1alpha1.FenceReasonHostLost,
 			Network: &runtimev1alpha1.FenceNetwork{MachineUID: types.UID("m-" + machine), UpToEpoch: epoch, Interfaces: []string{"eth0"},
-				Classes: []runtimev1alpha1.FenceNetworkClass{{Class: "evpn", Interfaces: []string{"eth0"}}}},
-			Enforcers: []string{"evpn"}, HostAddresses: []string{addr},
+				Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
+			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{addr},
 		},
 	}
 	must(t, c.Create(ctx, f))
@@ -325,7 +325,7 @@ func fenceHost(t *testing.T, ns, machine string, epoch int64, addr string, host 
 		if c.Get(ctx, client.ObjectKeyFromObject(f), f) != nil {
 			return false
 		}
-		e := runtimev1alpha1.EnforcerStatus(f, "evpn")
+		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
 		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 	})
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {

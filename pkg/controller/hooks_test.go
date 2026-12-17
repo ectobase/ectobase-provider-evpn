@@ -29,8 +29,8 @@ import (
 func grant(ns, network, machineUID, iface string, epoch int64) *runtimev1alpha1.NetworkAttachment {
 	return &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("m.e%d.%s", epoch, iface), UID: types.UID(fmt.Sprintf("%s-e%d-%s", machineUID, epoch, iface)),
-			Labels: map[string]string{runtimev1alpha1.LabelMachineUID: machineUID, runtimev1alpha1.LabelProvider: "evpn"}},
-		Spec: runtimev1alpha1.NetworkAttachmentSpec{ClassName: "evpn", Interface: iface, Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
+			Labels: map[string]string{runtimev1alpha1.LabelMachineUID: machineUID, runtimev1alpha1.LabelProvider: "evpn.ectobase.dev"}},
+		Spec: runtimev1alpha1.NetworkAttachmentSpec{ClassName: "evpn", Plugin: "evpn.ectobase.dev", Interface: iface, Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: network}},
 	}
 }

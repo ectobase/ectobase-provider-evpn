@@ -17,6 +17,7 @@ import (
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
+	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 )
 
@@ -28,7 +29,7 @@ func machineOn(t *testing.T, ns, name, network string) *computev1alpha1.Machine 
 		Spec: computev1alpha1.MachineSpec{
 			MachineClassRef: computev1alpha1.LocalObjectReference{Name: "small"},
 			Interfaces: []computev1alpha1.MachineInterface{{Name: "eth0", Attachment: computev1alpha1.NetworkAttachmentSource{
-				ClassName: "evpn", Ref: &computev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: network},
+				ClassName: centraltest.NetworkClass, Ref: &computev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: network},
 			}}},
 		},
 	}
@@ -42,11 +43,11 @@ func machineGrant(t *testing.T, m *computev1alpha1.Machine, epoch int64, network
 	t.Helper()
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: m.Namespace, Name: fmt.Sprintf("%s.e%d.eth0", m.Name, epoch), Labels: map[string]string{
-			runtimev1alpha1.LabelProvider: "evpn", runtimev1alpha1.LabelMachine: m.Name,
+			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: m.Name,
 			runtimev1alpha1.LabelMachineUID: string(m.UID), runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", InstanceName: fmt.Sprintf("%s.e%d", m.Name, epoch), Interface: "eth0", Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
+			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", m.Name, epoch), Interface: "eth0", Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: network},
 			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
 		},

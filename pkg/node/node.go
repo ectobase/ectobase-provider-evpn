@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ectobase/ectobase/eri/capability"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
@@ -40,6 +41,28 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dhcpd"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 )
+
+// The node's Identity as a network plugin (core's network plugins): its
+// typed attributes and device kinds.
+const (
+	// AttributeFabric is the attribute naming the host's fabric: the pools'
+	// label evpn.ectobase.dev/fabric (api/v1alpha1.LabelFabric, not imported
+	// here to keep the agent free of Kubernetes packages).
+	AttributeFabric = "evpn.ectobase.dev/fabric"
+	// DefaultFabric is the fabric of an agent that names none, the
+	// controller's default.
+	DefaultFabric = "default"
+)
+
+// ValidFabric checks a fabric: advertised as a string attribute, it is
+// non-empty, has no typed prefix (int:, bool:, version:) and has at most
+// capability.MaxValueLength characters.
+func ValidFabric(fabric string) error {
+	if v, err := capability.ParseValue(fabric); fabric == "" || err != nil || v.String == nil {
+		return fmt.Errorf("fabric %q: want a plain string of 1 to %d characters", fabric, capability.MaxValueLength)
+	}
+	return nil
+}
 
 // Config configures a Node.
 type Config struct {
@@ -57,7 +80,12 @@ type Config struct {
 	// Done() <-chan struct{} method (dhcpd.Server) that is closed has died
 	// and is started again.
 	DHCP func(tap string, l dhcpd.Lease, log *slog.Logger) (io.Closer, error)
-	Log  *slog.Logger
+	// Fabric is the fabric the host is on: the AttributeFabric attribute
+	// it advertises, which network classes select by. A plain string (no
+	// typed prefix), at most capability.MaxValueLength characters. Default
+	// DefaultFabric.
+	Fabric string
+	Log    *slog.Logger
 }
 
 // Node is the NetworkPlugin server.
@@ -97,6 +125,12 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
+	if cfg.Fabric == "" {
+		cfg.Fabric = DefaultFabric
+	}
+	if err := ValidFabric(cfg.Fabric); err != nil {
+		return nil, fmt.Errorf("node: %w", err)
+	}
 	if cfg.DHCP == nil {
 		cfg.DHCP = func(tap string, l dhcpd.Lease, log *slog.Logger) (io.Closer, error) { return dhcpd.Serve(tap, l, log) }
 	}
@@ -109,7 +143,15 @@ func New(cfg Config) (*Node, error) {
 	}
 	n := &Node{
 		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
-		identity: identity.Server{Services: []string{networkpluginv1alpha1.NetworkPlugin_ServiceDesc.ServiceName}},
+		identity: identity.Server{
+			Services: []string{networkpluginv1alpha1.NetworkPlugin_ServiceDesc.ServiceName},
+			// The plugin's device kinds and typed attributes: it plumbs tap
+			// devices on its fabric.
+			Capabilities: map[string]string{
+				capability.DeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String(),
+				AttributeFabric:        cfg.Fabric,
+			},
+		},
 	}
 	if _, err := st.tracker(); err != nil {
 		return nil, fmt.Errorf("node.json: %w", err)

@@ -55,7 +55,8 @@ func TestFlags(t *testing.T) {
 	}
 	o := c.options
 	if o.VNIs != (controller.VNIRange{First: 100, Last: 199}) || !o.DisableLeaderElection || o.Fabric != "f1" || o.FabricMTU != 1500 ||
-		o.Speaker.RouterID != "10.255.0.2" || o.Speaker.LocalAddress != "10.0.0.21" || len(o.Speaker.RRs) != 1 || o.Namespace != controller.DefaultNamespace || o.Speaker.ASN != 65000 {
+		o.Speaker.RouterID != "10.255.0.2" || o.Speaker.LocalAddress != "10.0.0.21" || len(o.Speaker.RRs) != 1 || o.Namespace != controller.DefaultNamespace || o.Speaker.ASN != 65000 ||
+		o.ProviderLeaseNamespace != "ectobase-system" {
 		t.Fatalf("options %+v", o)
 	}
 	// The controller's short timers by default; no auth unless asked.
@@ -75,6 +76,9 @@ func TestFlags(t *testing.T) {
 	with := func(extra ...string) []string { return append(slices.Clone(ok), extra...) }
 	if c, err := parseFlags(with("--address-fence-duration=30m", "--collect-interval=10s")); err != nil || c.options.AddressFenceDuration != 30*time.Minute || c.options.CollectInterval != 10*time.Second {
 		t.Fatalf("--address-fence-duration, --collect-interval: %+v, %v", c, err)
+	}
+	if c, err := parseFlags(with("--provider-lease-namespace=central-system")); err != nil || c.options.ProviderLeaseNamespace != "central-system" {
+		t.Fatalf("--provider-lease-namespace: %+v, %v", c, err)
 	}
 	if c, err := parseFlags(with("--asn=4200000001")); err != nil || c.options.Speaker.ASN != 4200000001 {
 		t.Fatalf("a four-octet AS: %+v, %v", c, err)
@@ -107,6 +111,7 @@ func TestFlags(t *testing.T) {
 		with("--bgp-keepalive=0"),
 		with("--bgp-password-file=/nonexistent"),
 		with("--ttl-security-hops=255"),
+		with("--provider-lease-namespace="),
 		with("--graceful-restart-time=30"), // renamed --bgp-graceful-restart-time
 		{"--what"},
 	} {
@@ -163,12 +168,14 @@ func must(t *testing.T, err error) {
 }
 
 // applyRBAC creates deploy/rbac/ectobase-evpn-controller.yaml's objects
-// with ns in place of its namespace, and returns its ServiceAccount's user.
-func applyRBAC(t *testing.T, c client.Client, ns string) string {
+// with ns in place of its namespace and leaseNS in place of the provider
+// Lease's, and returns its ServiceAccount's user.
+func applyRBAC(t *testing.T, c client.Client, ns, leaseNS string) string {
 	t.Helper()
 	b, err := os.ReadFile("../../deploy/rbac/ectobase-evpn-controller.yaml")
 	must(t, err)
 	b = bytes.ReplaceAll(b, []byte(controller.DefaultNamespace), []byte(ns))
+	b = bytes.ReplaceAll(b, []byte(runtimev1alpha1.DefaultProviderLeaseNamespace), []byte(leaseNS))
 	d := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(b), 4096)
 	var sa string
 	for {
@@ -226,7 +233,11 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "evpn-"}}
 	must(t, c.Create(ctx, nsObj))
 	ns := nsObj.Name
-	user := applyRBAC(t, c, ns)
+	// The provider Lease's namespace, central's --pool-lease-namespace.
+	leaseNSObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "ectobase-"}}
+	must(t, c.Create(ctx, leaseNSObj))
+	leaseNS := leaseNSObj.Name
+	user := applyRBAC(t, c, ns, leaseNS)
 
 	const password, clientPassword = "originator-secret", "client-secret"
 	local, recvAddr := bgptest.Loopback(t), bgptest.Loopback(t)
@@ -252,7 +263,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s", "--address-fence-duration=3s",
-		"--health-probe-bind-address=" + probeAddr})
+		"--health-probe-bind-address=" + probeAddr, "--provider-lease-namespace=" + leaseNS})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -309,11 +320,11 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1.eth0", Labels: map[string]string{
-			runtimev1alpha1.LabelProvider: "evpn", runtimev1alpha1.LabelMachine: "web",
+			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: "web",
 			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelEpoch: "1",
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", InstanceName: "web.e1", Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
+			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: "web.e1", Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
 			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
 		},
@@ -347,8 +358,8 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		Spec: runtimev1alpha1.FenceSpec{
 			MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: 1, Reason: runtimev1alpha1.FenceReasonHostLost,
 			Network: &runtimev1alpha1.FenceNetwork{MachineUID: "m-web", UpToEpoch: 1, Interfaces: []string{"eth0"},
-				Classes: []runtimev1alpha1.FenceNetworkClass{{Class: "evpn", Interfaces: []string{"eth0"}}}},
-			Enforcers: []string{"evpn"}, HostAddresses: []string{"192.0.2.1"},
+				Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
+			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{"192.0.2.1"},
 		},
 	}
 	must(t, c.Create(ctx, f))
@@ -357,7 +368,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		if c.Get(ctx, client.ObjectKeyFromObject(f), f) != nil {
 			return false
 		}
-		e := runtimev1alpha1.EnforcerStatus(f, "evpn")
+		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
 		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 	})
 	eventually(t, "no route after the Fence", func() bool {
@@ -384,6 +395,15 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: controller.LeaderElectionID}, lease))
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
 		t.Fatalf("the leader-election Lease has no holder: %+v", lease.Spec)
+	}
+	// The networkpoollet renewed its provider Lease in
+	// --provider-lease-namespace, as this replica.
+	provider := &coordinationv1.Lease{}
+	must(t, c.Get(ctx, client.ObjectKey{Namespace: leaseNS, Name: runtimev1alpha1.ProviderLeaseName("evpn.ectobase.dev")}, provider))
+	hostname, err := os.Hostname()
+	must(t, err)
+	if h := provider.Spec.HolderIdentity; h == nil || (*h != hostname && *h != os.Getenv("POD_NAME")) || provider.Spec.RenewTime == nil {
+		t.Fatalf("the provider Lease %+v: want this replica (%s) as its holder, renewed", provider.Spec, hostname)
 	}
 }
 

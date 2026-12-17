@@ -570,8 +570,8 @@ func TestFabric(t *testing.T) {
 			Spec: runtimev1alpha1.FenceSpec{
 				MachineRef: runtimev1alpha1.MachineReference{Name: "m3", UID: types.UID(m3.uid)}, Epoch: 1, Reason: runtimev1alpha1.FenceReasonHostLost,
 				Network: &runtimev1alpha1.FenceNetwork{MachineUID: types.UID(m3.uid), UpToEpoch: 1, Interfaces: []string{"eth0"},
-					Classes: []runtimev1alpha1.FenceNetworkClass{{Class: "evpn", Interfaces: []string{"eth0"}}}},
-				Enforcers: []string{"evpn"}, HostAddresses: []string{a.vtep},
+					Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
+				Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{a.vtep},
 			},
 		}
 		begin := time.Now()
@@ -582,7 +582,7 @@ func TestFabric(t *testing.T) {
 			if c.Get(ctx, client.ObjectKeyFromObject(fence), fence) != nil {
 				return false
 			}
-			e := runtimev1alpha1.EnforcerStatus(fence, "evpn")
+			e := runtimev1alpha1.EnforcerStatus(fence, "evpn.ectobase.dev")
 			return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 		})
 		b.waitFDB(t, "no entry towards hostA", func(l []string) bool { return !containsAny(l, "dst "+a.vtep) })

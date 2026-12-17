@@ -27,6 +27,8 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+
 	"github.com/ectobase/ectobase-provider-evpn/internal/cliflag"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
@@ -74,6 +76,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the MachinePools whose hosts run the agent.")
 	fs.IntVar(&v.fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
 	fs.StringVar(&o.Namespace, "namespace", controller.DefaultNamespace, "Namespace of the FabricSubjects and the leader-election Lease.")
+	fs.StringVar(&o.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Central namespace of the networkpoollet's provider Lease (network-plugin.evpn.ectobase.dev): core's --pool-lease-namespace, where central looks for it.")
 	fs.StringVar(&o.Speaker.RouterID, "router-id", "", "The backend speaker's BGP identifier (an IPv4 address). Required.")
 	fs.StringVar(&o.Speaker.LocalAddress, "bgp-local-address", "", "Source address of the backend's BGP sessions: an --originator of every reflector. Required.")
 	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
@@ -109,6 +112,9 @@ func parseFlags(args []string) (*config, error) {
 	}
 	if o.Speaker.RouterID == "" || o.Speaker.LocalAddress == "" || len(rrs) == 0 {
 		return nil, errors.New("--router-id, --bgp-local-address and --rr are required")
+	}
+	if o.ProviderLeaseNamespace == "" {
+		return nil, errors.New("--provider-lease-namespace must not be empty")
 	}
 	if asn == 0 || asn > math.MaxUint32 {
 		return nil, fmt.Errorf("--asn %d: not an AS number (1..%d)", asn, uint64(math.MaxUint32))
@@ -155,7 +161,7 @@ func main() { os.Exit(runMain(os.Args[1:])) }
 func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-19999] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--kubeconfig=PATH] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-19999] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …")
 		return 0
 	}
 	if err != nil {

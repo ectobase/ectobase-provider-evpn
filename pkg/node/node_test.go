@@ -23,10 +23,13 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ectobase/ectobase/eri/capability"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 
+	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dhcpd"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
@@ -450,5 +453,48 @@ func TestTheSweepLeavesATapInUse(t *testing.T) {
 	newNode(t, dir, dp)
 	if taps, _ := dp.Taps(); slices.Contains(taps, busy.Name) {
 		t.Fatalf("taps %v: a tap no longer in use stays", taps)
+	}
+}
+
+func TestIdentityNamesThePluginItsFabricAndTAP(t *testing.T) {
+	if AttributeFabric != evpnv1alpha1.LabelFabric {
+		t.Fatalf("AttributeFabric = %q, want the pools' label %q", AttributeFabric, evpnv1alpha1.LabelFabric)
+	}
+	n, _ := newNode(t, t.TempDir(), dataplane.NewFake())
+	info, err := n.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := capability.ParsePlugin(info)
+	if err != nil {
+		t.Fatalf("the node's Identity does not parse as a network plugin: %v", err)
+	}
+	if p.Name != "evpn.ectobase.dev" || !slices.Equal(p.DeviceKinds, []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP}) {
+		t.Fatalf("plugin %+v", p)
+	}
+	if v := p.Attributes[evpnv1alpha1.LabelFabric]; v.String == nil || *v.String != "default" {
+		t.Fatalf("fabric attribute %+v, want the configured fabric (default)", v)
+	}
+}
+
+func TestIdentityAdvertisesTheConfiguredFabric(t *testing.T) {
+	n, err := New(Config{VTEP: vtep, StateDir: t.TempDir(), Dataplane: dataplane.NewFake(), Fabric: "blue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Close)
+	info, err := n.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.GetCapabilities()[AttributeFabric]; got != "blue" {
+		t.Fatalf("fabric %q, want blue", got)
+	}
+	// A fabric is advertised as a string attribute: a typed prefix would
+	// make it an int, bool or version.
+	for _, bad := range []string{"int:1", "bool:true", strings.Repeat("f", capability.MaxValueLength+1)} {
+		if _, err := New(Config{VTEP: vtep, StateDir: t.TempDir(), Dataplane: dataplane.NewFake(), Fabric: bad}); err == nil {
+			t.Fatalf("fabric %q accepted", bad)
+		}
 	}
 }

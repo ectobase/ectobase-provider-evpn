@@ -40,18 +40,22 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
+	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/networkpoollet"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/ctlsock"
+	"github.com/ectobase/ectobase-provider-evpn/internal/version"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/fabric"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
 // Defaults.
 const (
-	DefaultClass           = "evpn"
+	// DefaultPlugin is the network plugin served: the provider name every
+	// evpn endpoint reports, which the agents advertise to core's poollet.
+	DefaultPlugin          = version.Provider
 	DefaultFabric          = "default"
 	DefaultNamespace       = "ectobase-evpn-system"
 	DefaultFabricMTU       = 1500
@@ -74,8 +78,16 @@ const (
 type Options struct {
 	// Config reaches central. Required.
 	Config *rest.Config
-	// Class is the network provider class served. Default DefaultClass.
-	Class string
+	// Plugin is the network plugin served: the plugin of the network
+	// classes whose interfaces evpn realizes (the grants'
+	// runtime.ectobase.dev/provider label and Fence enforcer name). Default
+	// DefaultPlugin.
+	Plugin string
+	// ProviderLeaseNamespace is where the networkpoollet renews its
+	// provider Lease (network-plugin.<Plugin>): core's
+	// --pool-lease-namespace. Default
+	// runtimev1alpha1.DefaultProviderLeaseNamespace.
+	ProviderLeaseNamespace string
 	// Fabric is the evpn.ectobase.dev/fabric label value of the pools
 	// whose hosts run the agent. Default DefaultFabric.
 	Fabric string
@@ -120,8 +132,11 @@ func (o *Options) complete() error {
 	if o.VNIs.First < 1 || o.VNIs.Last < o.VNIs.First || o.VNIs.Last > 65535 {
 		return fmt.Errorf("controller: VNI range %d-%d is not within 1-65535", o.VNIs.First, o.VNIs.Last)
 	}
-	if o.Class == "" {
-		o.Class = DefaultClass
+	if o.Plugin == "" {
+		o.Plugin = DefaultPlugin
+	}
+	if o.ProviderLeaseNamespace == "" {
+		o.ProviderLeaseNamespace = runtimev1alpha1.DefaultProviderLeaseNamespace
 	}
 	if o.Fabric == "" {
 		o.Fabric = DefaultFabric
@@ -363,13 +378,14 @@ func (l *leader) Start(ctx context.Context) error {
 	}
 	defer stop()
 	err = networkpoollet.Run(ctx, networkpoollet.Options{
-		Class:                 o.Class,
-		Hooks:                 l.hooks,
-		Config:                o.Config,
-		NetworkRuntime:        conn,
-		ResyncInterval:        o.ResyncInterval,
-		DisableLeaderElection: true,
-		MetricsBindAddress:    "0",
+		Plugin:                 o.Plugin,
+		ProviderLeaseNamespace: o.ProviderLeaseNamespace,
+		Hooks:                  l.hooks,
+		Config:                 o.Config,
+		NetworkRuntime:         conn,
+		ResyncInterval:         o.ResyncInterval,
+		DisableLeaderElection:  true,
+		MetricsBindAddress:     "0",
 	})
 	if cause := context.Cause(ctx); errors.Is(cause, errDeposed) {
 		o.Log.Error("stopping the leader's part", "reason", "Deposed", "error", cause)

@@ -8,6 +8,8 @@ import (
 
 	"k8s.io/client-go/rest"
 
+	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
@@ -71,5 +73,23 @@ func TestOptionsRequire(t *testing.T) {
 		if err := o.complete(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// TestOptionsPlugin: the controller serves plugin evpn.ectobase.dev, the
+// provider name its agents advertise, and renews its provider Lease where
+// core's controller manager looks (ectobase-system) unless told otherwise.
+func TestOptionsPlugin(t *testing.T) {
+	o := validOptions()
+	if err := o.complete(); err != nil {
+		t.Fatal(err)
+	}
+	if DefaultPlugin != "evpn.ectobase.dev" || o.Plugin != DefaultPlugin || o.ProviderLeaseNamespace != runtimev1alpha1.DefaultProviderLeaseNamespace {
+		t.Fatalf("plugin %q, provider Lease namespace %q", o.Plugin, o.ProviderLeaseNamespace)
+	}
+	o = validOptions()
+	o.ProviderLeaseNamespace = "central-system"
+	if err := o.complete(); err != nil || o.ProviderLeaseNamespace != "central-system" {
+		t.Fatalf("a set namespace: %q, %v", o.ProviderLeaseNamespace, err)
 	}
 }

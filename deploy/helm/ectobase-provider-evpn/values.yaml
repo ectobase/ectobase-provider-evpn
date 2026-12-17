@@ -57,6 +57,10 @@ controller:
     health-probe-bind-address: ""
     metrics-bind-address: "0"
     namespace: ectobase-evpn-system
+    # Central's --pool-lease-namespace: the networkpoollet renews its
+    # provider Lease (network-plugin.evpn.ectobase.dev) there, and the
+    # chart grants it the Lease there (a Role).
+    provider-lease-namespace: ectobase-system
     resync-interval: 10s
     router-id: ""
     rr: []  # required: the reflectors, IP or IP:port
@@ -127,6 +131,9 @@ node:
     asn: 65000
     bgp-password-file: ""
     endpoint: unix:///run/ectobase/evpn-node.sock
+    # The evpn.ectobase.dev/fabric attribute the agent advertises (network
+    # classes select by it): controller.flags.fabric.
+    fabric: default
     graceful-restart-time: 120
     log-level: info
     rr: []  # required: the reflectors, IP or IP:port

@@ -151,30 +151,57 @@ Two deployment models are supported. Either one is valid for each part:
    - `--router-id` and `--bgp-local-address`;
    - `--rr`, once per reflector;
    - `--vni-range`, `--fabric` and `--fabric-mtu`;
-   - `--namespace` (default `ectobase-evpn-system`).
+   - `--namespace` (default `ectobase-evpn-system`);
+   - `--provider-lease-namespace` (default `ectobase-system`): core's
+     `--pool-lease-namespace`.
 
    The leader serves the NetworkRuntime in-process, on
-   `--runtime-endpoint`, and it enforces Fences that name the class
-   `evpn`.
+   `--runtime-endpoint`, and runs core's networkpoollet for the network
+   plugin `evpn.ectobase.dev`: it prepares that plugin's grants, enforces
+   Fences that name `evpn.ectobase.dev` among their enforcers, and renews
+   the provider Lease `network-plugin.evpn.ectobase.dev` in
+   `--provider-lease-namespace`. While no leader renews it, central marks
+   the plugin's Pending grants `ProviderAvailable=False/NoProvider`, and
+   their Machines show `NetworkReady=False/NoProvider`.
 5. **Hosts.** Run `ectobase-evpn-node` on each host:
-   - with `--vtep-address` and `--rr`;
+   - with `--vtep-address`, `--rr` and `--fabric` (the controller's);
    - give core's poollet
      `--network-plugin-endpoint=unix:///run/ectobase/evpn-node.sock`
-     (core's chart: `poollet.flags.network-plugin-endpoint`);
+     (core's chart: an entry of the list
+     `poollet.flags.network-plugin-endpoint`);
    - make the poollet's `--storage-address` include the
      `--vtep-address` (see [Address fencing](#address-fencing));
    - keep the host's DHCP client and network manager away from `ecto*`,
      `br-*` and `vx-*` (for dhcpcd, use `denyinterfaces`).
 6. **Pools.** Label the MachinePools whose hosts run the agent
-   `evpn.ectobase.dev/fabric=<--fabric>`. The provider's class is `evpn`,
-   which is the `className` of a Machine interface.
+   `evpn.ectobase.dev/fabric=<--fabric>`: the controller's hooks keep
+   `evpn.ectobase.dev` grants on those pools.
+7. **Network class.** Create a NetworkAttachmentClass whose `plugin` is
+   `evpn.ectobase.dev`, with the selector
+   `plugin.attributes["evpn.ectobase.dev/fabric"].string == "<--fabric>"`,
+   `liveMigration: true` and `deviceKinds: [TAP]`; a Machine interface
+   names it in `className`:
 
-   **One network class per pool.** Core's poollet has a single
-   `--network-plugin-endpoint`, so every host of a pool attaches its
-   interfaces through one NetworkPlugin: a pool serves the `evpn` class
-   only, and a Machine whose interfaces need another network provider
-   must go to another pool. The `evpn.ectobase.dev/fabric` label keeps
-   `evpn` grants off pools without the agent.
+   ```yaml
+   apiVersion: networking.ectobase.dev/v1alpha1
+   kind: NetworkAttachmentClass
+   metadata:
+     name: evpn
+   spec:
+     plugin: evpn.ectobase.dev
+     selectors:
+       - cel:
+           expression: 'plugin.attributes["evpn.ectobase.dev/fabric"].string == "default"'
+     liveMigration: true
+     deviceKinds: [TAP]
+   ```
+
+   Every agent advertises the plugin `evpn.ectobase.dev` through its
+   Identity, with the attribute `evpn.ectobase.dev/fabric=<its --fabric>`
+   and the device kind `DEVICE_KIND_TAP`. Core's poollet takes one
+   `--network-plugin-endpoint` per plugin, so a host may serve evpn beside
+   other network plugins, and a Machine may have interfaces of several
+   classes.
 
 ### Upgrades
 
@@ -446,6 +473,9 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--fabric`** (default `default`) is the MachinePool label value.
 - **`--namespace`** (default `ectobase-evpn-system`) holds the
   FabricSubjects, the `FabricEpoch` and the Lease.
+- **`--provider-lease-namespace`** (default `ectobase-system`) holds the
+  networkpoollet's provider Lease, `network-plugin.evpn.ectobase.dev`. It
+  must equal core's `--pool-lease-namespace`, where central looks for it.
 - **`--leader-elect`** (default true) should stay on.
 - **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
 - **`--health-probe-bind-address`** (default `:8091`; `0` is off) serves
@@ -473,6 +503,11 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   cloud-hypervisor opens.
 - **`--endpoint`** (default `unix:///run/ectobase/evpn-node.sock`) is the
   socket the poollet connects to.
+- **`--fabric`** (default `default`) is the fabric the host is on: the
+  attribute `evpn.ectobase.dev/fabric` the agent advertises, which network
+  classes select by. Set it to the controller's `--fabric` (the pools'
+  label). A plain string of at most 64 characters, without an `int:`,
+  `bool:` or `version:` prefix.
 - **`--state-dir`** (default `/var/lib/ectobase-evpn`) holds `node.json`.
 - **`--sysctl-dir`** (default `/proc/sys/net`) is where the agent sets
   its devices' sysctls. In a container, mount the host's `/proc/sys/net`
@@ -602,6 +637,9 @@ controller with exactly these permissions, through impersonation.
     once their Machine is gone);
   - `fabricepochs`;
   - `coordination.k8s.io` `leases`.
+- **Role in `--provider-lease-namespace`** (`ectobase-system`): `leases`
+  (get, create, update, patch), for the provider Lease. Rename the
+  namespace if core's `--pool-lease-namespace` differs.
 
 **Tenants.** Tenants may create, read and delete `Network`s. They may be
 allowed to read `NetworkLease`s, which show their interfaces' addresses.
@@ -1014,8 +1052,6 @@ The CRD also enforces these rules:
 - **Requested MACs are not checked.** A host can bind any MAC for its own
   grants (a requested MAC wins over the lease's), provided no other
   subject has it on that VNI.
-- **One network class per pool.** The poollet has one NetworkPlugin
-  endpoint (see [Deployment](#steps)).
 - **An address fence also cuts off Machines core did not fence** on the
   lost host, for as long as it lasts (see
   [Address fencing](#address-fencing)).

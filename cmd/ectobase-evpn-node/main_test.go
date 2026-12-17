@@ -53,7 +53,7 @@ func TestFlags(t *testing.T) {
 		!reflect.DeepEqual([]string(c.speaker.RRs), []string{"192.168.1.1", "192.168.1.2:1179"}) || c.node.TapQueues != 2 ||
 		c.endpoint != defaultEndpoint || c.node.StateDir != defaultStateDir || c.speaker.ASN != 65000 ||
 		c.speaker.GracefulRestartTime != rr.DefaultGracefulRestartTime || c.speaker.Password != "" || c.speaker.TTLSecurityHops != 0 ||
-		c.dataplane.SysctlDir != dataplane.DefaultSysctlDir {
+		c.dataplane.SysctlDir != dataplane.DefaultSysctlDir || c.node.Fabric != node.DefaultFabric {
 		t.Fatalf("config %+v", c)
 	}
 	// The agent originates nothing and imports every route the reflectors send.
@@ -62,6 +62,9 @@ func TestFlags(t *testing.T) {
 	}
 	if c, err := parseFlags([]string{"--vtep-address=192.168.1.11", "--rr=192.168.1.1", "--asn=4200000001"}); err != nil || c.speaker.ASN != 4200000001 {
 		t.Fatalf("a four-octet AS: %+v, %v", c, err)
+	}
+	if c, err := parseFlags([]string{"--vtep-address=192.168.1.11", "--rr=192.168.1.1", "--fabric=blue"}); err != nil || c.node.Fabric != "blue" {
+		t.Fatalf("--fabric: %+v, %v", c, err)
 	}
 	if c, err := parseFlags([]string{"--vtep-address=192.168.1.11", "--rr=192.168.1.1", "--sysctl-dir=/host/proc/sys/net"}); err != nil || c.dataplane.SysctlDir != "/host/proc/sys/net" {
 		t.Fatalf("--sysctl-dir: %+v, %v", c, err)
@@ -78,6 +81,8 @@ func TestFlags(t *testing.T) {
 		{"--vtep-address=192.168.1.11"},
 		append(slices.Clone(ok), "--endpoint=/run/x.sock"),
 		append(slices.Clone(ok), "--tap-queues=0"),
+		append(slices.Clone(ok), "--fabric="),
+		append(slices.Clone(ok), "--fabric=int:1"),
 		append(slices.Clone(ok), "--asn=0"),
 		append(slices.Clone(ok), "--asn=4294967296"),
 		append(slices.Clone(ok), "--graceful-restart-time=0"),
