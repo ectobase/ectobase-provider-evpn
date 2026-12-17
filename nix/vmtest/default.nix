@@ -26,13 +26,17 @@ let
     virtualisation.memorySize = 3072;
     virtualisation.diskSize = 2048;
     # Nested KVM for cloud-hypervisor; the agent's VXLAN devices, bridges
-    # and taps; its guards and host drop (tc clsact, cls_bpf, gact). The
-    # agent loads them itself as root; loaded here, a missing one fails
-    # the boot rather than an Attach.
-    boot.kernelModules = [ "kvm-amd" "kvm-intel" "vxlan" "bridge" "tun" "sch_ingress" "cls_bpf" "act_gact" ];
+    # and taps; its guards and host drop (tc clsact, cls_bpf, gact); its
+    # nftables table (nf_tables, nft_ct, nft_meta_bridge). The agent loads
+    # them itself as root; loaded here, a missing one fails the boot rather
+    # than an Attach. br_netfilter with bridge-nf-call-iptables 1 makes the
+    # hosts Kubernetes nodes as far as bridged frames go: every bridge's
+    # IPv4 frames pass the host's iptables (e2e.py adds a masquerade rule).
+    boot.kernelModules = [ "kvm-amd" "kvm-intel" "vxlan" "bridge" "tun" "sch_ingress" "cls_bpf" "act_gact" "nf_tables" "nft_ct" "nft_meta_bridge" "br_netfilter" ];
+    boot.kernel.sysctl."net.bridge.bridge-nf-call-iptables" = 1;
     # The agent's devices are no business of the host's DHCP client.
     networking.dhcpcd.denyInterfaces = [ "ecto*" "br-*" "vx-*" ];
-    environment.systemPackages = with pkgs; [ cloud-hypervisor socat curl iproute2 jq openssl dosfstools mtools util-linux kmod ];
+    environment.systemPackages = with pkgs; [ cloud-hypervisor socat curl iproute2 jq openssl dosfstools mtools util-linux kmod iptables nftables ];
     environment.variables = {
       ECTOBASE_CH_FIRMWARE = pkgs.OVMF-cloud-hypervisor.firmware;
       ECTOBASE_EVPN_TEST_GUEST = "${testGuest}";

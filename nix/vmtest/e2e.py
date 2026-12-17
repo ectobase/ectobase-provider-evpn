@@ -83,9 +83,31 @@ systemctl restart ectobase-evpn-node >/dev/null 2>&1
 echo "$old $(systemctl show -P MainPID ectobase-evpn-node) $(systemctl is-active ectobase-evpn-node)"
 echo end
 """
+# Kubernetes nodes, as far as bridged frames go: br_netfilter hands every
+# bridge's IPv4 frames to the host's iptables and nftables (nix/vmtest),
+# and a masquerade rule matches the tenants' traffic, as kindnet's did:
+# hostA's in iptables-nft (kindnet's), hostB's in a native nftables table
+# (kube-proxy's nftables mode). The test kernel has no iptables-legacy
+# (ip_tables). The agent's nftables table keeps the tenants' frames
+# untracked, so neither rule ever matches one (its counter stays 0), and
+# the guests keep their addresses.
+MASQUERADE = {
+    "hostA": "iptables-nft -t nat -A POSTROUTING -s 10.10.0.0/24 -j MASQUERADE",
+    "hostB": "nft add table ip host-nat && "
+             "nft add chain ip host-nat postrouting '{ type nat hook postrouting priority srcnat; }' && "
+             "nft add rule ip host-nat postrouting ip saddr 10.10.0.0/24 counter masquerade",
+}
+# The packets each rule masqueraded.
+MASQUERADED = {
+    "hostA": "iptables-nft -t nat -L POSTROUTING -n -v -x | awk '/MASQUERADE/ {print $1}'",
+    "hostB": "nft list chain ip host-nat postrouting | awk '/masquerade/ {for (i = 1; i < NF; i++) if ($i == \"packets\") print $(i + 1)}'",
+}
+
 addrs = {}
 for h in hosts:
     h.succeed('test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs')
+    h.succeed('test "$(sysctl -n net.bridge.bridge-nf-call-iptables)" = 1')
+    h.succeed(MASQUERADE[h.name])
     for b in ["ectobase-ch-machineruntime", "ectobase-ch-relay", "ectobase-evpn-node"]:
         h.copy_from_host(f"{bindir}/{b}", f"/usr/local/bin/{b}")
     put(h, "/usr/local/bin/ectobase-fdb", FDB, "0755")
@@ -109,7 +131,7 @@ for h in hosts:
     # Its ExecStartPre modprobes resolve (ExecSearchPath names NixOS's
     # /run/current-system/sw/bin) and succeed.
     pre = h.succeed("systemctl show -p ExecStartPre ectobase-evpn-node")
-    assert pre.count("argv[]=modprobe ") == 6 and pre.count("code=exited ; status=0 }") == 6, f"the agent's ExecStartPre: {pre}"
+    assert pre.count("argv[]=modprobe ") == 9 and pre.count("code=exited ; status=0 }") == 9, f"the agent's ExecStartPre: {pre}"
     h.succeed(f"{run} --unit=fdb-probe socat TCP-LISTEN:7104,fork,reuseaddr EXEC:/usr/local/bin/ectobase-fdb")
     h.succeed(f"{run} --unit=bridges-probe socat TCP-LISTEN:7105,fork,reuseaddr EXEC:/usr/local/bin/ectobase-bridges")
     h.succeed(f"{run} --unit=taps-probe socat TCP-LISTEN:7106,fork,reuseaddr EXEC:/usr/local/bin/ectobase-taps")
@@ -160,3 +182,9 @@ assert status == 0, "endtoend.test failed"
 for h in hosts:
     h.succeed("! systemctl list-units --all --plain --no-legend 'ectobase-vm-*' | grep .")
     h.succeed("! ip -br link | grep -E '^(ecto|br-|vx-)'")
+    # The agent's nftables table went with the last VNI.
+    h.succeed("! nft list table bridge ectobase-evpn")
+    # No tenant packet was ever masqueraded (a NAT rule sees a flow's
+    # first packet, and untracked ones not at all).
+    masqueraded = h.succeed(MASQUERADED[h.name]).split()
+    assert masqueraded == ["0"], f"{h.name}'s masquerade rule matched tenant packets: {masqueraded}"
