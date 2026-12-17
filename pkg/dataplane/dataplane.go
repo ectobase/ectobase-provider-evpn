@@ -13,11 +13,14 @@ import (
 // Dataplane plumbs the kernel. Every method is idempotent.
 type Dataplane interface {
 	// EnsureVNI creates, or adopts, br-<vni> and vx-<vni> with local as the
-	// VXLAN source and mtu, enslaved and up, out of the host's IP stack.
+	// VXLAN source and mtu, enslaved and up, out of the host's IP stack,
+	// with the bridge's frames untracked by the host's netfilter (the
+	// agent's nftables table: no conntrack, no NAT).
 	// An adopted vx-<vni> of another VXLAN id, source, port or learning is
 	// made again.
 	EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error
-	// DeleteVNI deletes both; gone (or not the agent's) is done.
+	// DeleteVNI deletes both, and the bridge from the nftables table (the
+	// table with the last); gone (or not the agent's) is done.
 	DeleteVNI(vni uint32) error
 	// EnsureTap creates, or adopts, the persistent tap, enslaved to
 	// br-<vni>, guarded (Guard) and up.

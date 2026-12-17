@@ -12,6 +12,7 @@ package kindsmoke
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +61,11 @@ func TestAttachThroughTheChartsAgent(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// The agent's nftables table exempts its bridge from the node's
+	// conntrack and NAT (kindnet's masquerade, kube-proxy).
+	if got, err := dataplane.Exempted(); err != nil || !slices.Equal(got, []string{dataplane.BridgeName(7)}) {
+		t.Errorf("the agent's nftables table holds %v (%v), want %s", got, err, dataplane.BridgeName(7))
+	}
 	// Written through the pod's /host/proc/sys/net.
 	for name, want := range map[string]string{
 		"ipv4/conf/br-7/arp_ignore": "8", "ipv4/conf/br-7/rp_filter": "1", "ipv6/conf/" + tap + "/disable_ipv6": "1",
@@ -74,5 +80,8 @@ func TestAttachThroughTheChartsAgent(t *testing.T) {
 	}
 	if _, err := netlink.LinkByName(tap); err == nil {
 		t.Errorf("%s is still there after the Detach", tap)
+	}
+	if got, err := dataplane.Exempted(); err != nil || got != nil {
+		t.Errorf("after the last Detach the agent's nftables table holds %v (%v), want no table", got, err)
 	}
 }

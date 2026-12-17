@@ -172,26 +172,12 @@ func TestHostNetfilterLeavesTenantsAlone(t *testing.T) {
 	}
 }
 
-// exempted returns the bridges in the agent's nftables set, or nil without
-// its table.
+// exempted returns the bridges in the agent's nftables table, or nil
+// without the table.
 func exempted(t *testing.T) []string {
 	t.Helper()
-	c, err := nftables.New()
+	out, err := Exempted()
 	must(t, err)
-	tbl, err := c.ListTableOfFamily(Mark, nftables.TableFamilyBridge)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	must(t, err)
-	set, err := c.GetSetByName(tbl, exemptSet)
-	must(t, err)
-	elems, err := c.GetSetElements(set)
-	must(t, err)
-	out := []string{}
-	for _, e := range elems {
-		out = append(out, strings.TrimRight(string(e.Key), "\x00"))
-	}
-	slices.Sort(out)
 	return out
 }
 

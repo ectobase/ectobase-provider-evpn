@@ -4,6 +4,7 @@
 package dataplane
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -112,4 +113,34 @@ func ifname(name string) []byte {
 	b := make([]byte, unix.IFNAMSIZ)
 	copy(b, name)
 	return b
+}
+
+// Exempted returns the bridges the agent's nftables table holds, sorted;
+// nil when there is no table.
+func Exempted() ([]string, error) {
+	c, err := nftables.New()
+	if err != nil {
+		return nil, err
+	}
+	tbl, err := c.ListTableOfFamily(Mark, nftables.TableFamilyBridge)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	set, err := c.GetSetByName(tbl, exemptSet)
+	if err != nil {
+		return nil, err
+	}
+	elems, err := c.GetSetElements(set)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	for _, e := range elems {
+		out = append(out, strings.TrimRight(string(e.Key), "\x00"))
+	}
+	slices.Sort(out)
+	return out, nil
 }
