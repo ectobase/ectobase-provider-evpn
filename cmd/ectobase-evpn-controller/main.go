@@ -3,7 +3,7 @@
 
 // Command ectobase-evpn-controller is the evpn provider's central
 // component (pkg/controller): the Network controller and, on the leader,
-// the NetworkRuntime backend with its speaker and core's networkpoollet.
+// the NetworkRuntime backend with its speaker and core's networkprovider.
 // It runs against central's kube-apiserver, where the operator applied
 // config/crd/bases and the permissions of
 // deploy/rbac/ectobase-evpn-controller.yaml.
@@ -76,7 +76,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the MachinePools whose hosts run the agent.")
 	fs.IntVar(&v.fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
 	fs.StringVar(&o.Namespace, "namespace", controller.DefaultNamespace, "Namespace of the FabricSubjects and the leader-election Lease.")
-	fs.StringVar(&o.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Central namespace of the networkpoollet's provider Lease (network-plugin.evpn.ectobase.dev): core's --pool-lease-namespace, where central looks for it.")
+	fs.StringVar(&o.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Central namespace of the networkprovider's provider Lease (network-plugin.evpn.ectobase.dev): core's --pool-lease-namespace, where central looks for it.")
 	fs.StringVar(&o.Speaker.RouterID, "router-id", "", "The backend speaker's BGP identifier (an IPv4 address). Required.")
 	fs.StringVar(&o.Speaker.LocalAddress, "bgp-local-address", "", "Source address of the backend's BGP sessions: an --originator of every reflector. Required.")
 	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
@@ -90,7 +90,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.DurationVar(&o.ResyncInterval, "resync-interval", 10*time.Second, "How often grants are committed again and the routes synced.")
 	fs.DurationVar(&o.AddressFenceDuration, "address-fence-duration", controller.DefaultAddressFenceDuration, "How long a Fence with host addresses cuts off the attachments of other Machines on those hosts, at most: they come back once every Machine whose Fence carried the address is unfenced, or this long after the last such Fence.")
 	fs.DurationVar(&o.CollectInterval, "collect-interval", controller.DefaultCollectInterval, "How often leases without grants and the backend's subjects are checked against the Machines, and those of gone Machines deleted.")
-	fs.BoolVar(&v.leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkpoollet.")
+	fs.BoolVar(&v.leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkprovider.")
 	fs.StringVar(&o.MetricsBindAddress, "metrics-bind-address", "0", "Metrics address; 0 disables them.")
 	fs.StringVar(&o.HealthProbeBindAddress, "health-probe-bind-address", ":8091", "Address of the liveness (/healthz) and readiness (/readyz) probes; 0 disables them.")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")

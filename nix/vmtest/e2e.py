@@ -121,7 +121,7 @@ for h in hosts:
               f"--migration-listen=0.0.0.0:7461 --migration-advertise={ip[h.name]}:7461 "
               f"--migration-ca=/etc/ectobase/migration/ca.pem --migration-cert=/etc/ectobase/migration/{h.name}.pem "
               f"--migration-key=/etc/ectobase/migration/{h.name}-key.pem")
-    # The agent's VTEP is the host's VLAN address, the one a poollet would
+    # The agent's VTEP is the host's VLAN address, the one a computelet would
     # give as --storage-address (core's Host addresses), so a Fence's host
     # addresses name it.
     unit(h, "ectobase-evpn-node", f"/usr/local/bin/ectobase-evpn-node --vtep-address={ip[h.name]} --rr={ip['rr']} "

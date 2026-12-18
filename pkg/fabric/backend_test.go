@@ -588,7 +588,7 @@ func TestAnAddressFenceExpires(t *testing.T) {
 
 // TestAnAddressFenceMissingTheVTEPWarns (final review I5): a Fence whose
 // host_addresses do not include the VTEP of a fenced attachment (the
-// poollet's --storage-address without the VTEP) suppresses nothing of that
+// computelet's --storage-address without the VTEP) suppresses nothing of that
 // node: the backend says so, naming the VTEP and the addresses.
 func TestAnAddressFenceMissingTheVTEPWarns(t *testing.T) {
 	var logs bytes.Buffer
@@ -670,7 +670,7 @@ func TestAHostLossCostsLinearWrites(t *testing.T) {
 // TestARecoveryBackOnTheFencedHostEndsItsAddressFence (re-review P1):
 // after a PoolLost (no quarantine) the fenced Machines recover onto the
 // same host. A Commit above the subject's own fenced epoch on the fenced
-// node comes from that host's poollet after the Fence: the host lives, so
+// node comes from that host's computelet after the Fence: the host lives, so
 // every address fence of the node ends, its route is originated, and the
 // other attachments held there (committed while cut off) come back at
 // once. A repeated Fence afterwards cuts nothing off again.

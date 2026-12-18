@@ -396,7 +396,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
 		t.Fatalf("the leader-election Lease has no holder: %+v", lease.Spec)
 	}
-	// The networkpoollet renewed its provider Lease in
+	// The networkprovider renewed its provider Lease in
 	// --provider-lease-namespace, as this replica.
 	provider := &coordinationv1.Lease{}
 	must(t, c.Get(ctx, client.ObjectKey{Namespace: leaseNS, Name: runtimev1alpha1.ProviderLeaseName("evpn.ectobase.dev")}, provider))

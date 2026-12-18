@@ -8,15 +8,15 @@
 // (envtest's kube-apiserver and etcd, core's ectobase-apiserver), this
 // repo's controller binary there (leader-elected, with exactly the example
 // RBAC's permissions; its leader runs the backend, its speaker and core's
-// networkpoollet), the route reflector there as the example unit, and on
+// networkprovider), the route reflector there as the example unit, and on
 // two hosts provider-cloud-hypervisor's MachineRuntime and this repo's
 // agent as the example unit. Every BGP session is authenticated (the
 // clients' and the originators' TCP-MD5 passwords) and GTSM-checked. The
-// test plays core's parts that are not the networkpoollet: it creates the
+// test plays core's parts that are not the networkprovider: it creates the
 // grants (instance controller, scheduler), attaches and creates the
-// machines (poollet), reflects the bindings (broker), switches a migration
+// machines (computelet), reflects the bindings (broker), switches a migration
 // over and fences (lifecycle controller). A Fence's host addresses are the
-// lost host's VTEP address, which core's Host addresses (the poollet's
+// lost host's VTEP address, which core's Host addresses (the computelet's
 // --storage-address) must include: here the hosts' one VLAN address is
 // both.
 package endtoend
@@ -86,7 +86,7 @@ func spec(att *networkpluginv1alpha1.AttachResponse, disk string) *machinev1alph
 	}
 }
 
-// attach plumbs m's grant on h at epoch in mode, as the poollet does, and
+// attach plumbs m's grant on h at epoch in mode, as the computelet does, and
 // arranges its release when the test ends.
 func attach(t *testing.T, m *vm, h *host, na *runtimev1alpha1.NetworkAttachment, mode corev1alpha1.GrantMode) *networkpluginv1alpha1.AttachResponse {
 	t.Helper()
@@ -498,7 +498,7 @@ func TestFabric(t *testing.T) {
 			t.Fatalf("the live migration: %v", moved.GetMigration())
 		}
 		t.Logf("the live migration succeeded after %s", time.Since(begin).Round(time.Millisecond))
-		// The switch-over, as the poollet and the lifecycle controller do it.
+		// The switch-over, as the computelet and the lifecycle controller do it.
 		if _, err := b.nn.Promote(ctx, &networkpluginv1alpha1.PromoteRequest{AttachmentId: string(e2.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 2}); err != nil {
 			t.Fatal(err)
 		}
@@ -593,7 +593,7 @@ func TestFabric(t *testing.T) {
 		if m2.con.ping(t, m5.ip) {
 			t.Fatal("m2 still reaches m5 on the fenced host: the address fence did not cut it off")
 		}
-		// The networkpoollet committed m5's grant again meanwhile (every 2 s):
+		// The networkprovider committed m5's grant again meanwhile (every 2 s):
 		// refused as Unavailable, retried, never held as Superseded.
 		if err := c.Get(ctx, client.ObjectKeyFromObject(m5.grant), m5.grant); err != nil {
 			t.Fatal(err)
@@ -637,7 +637,7 @@ func TestFabric(t *testing.T) {
 			r := meta.FindStatusCondition(m5.grant.Status.Conditions, runtimev1alpha1.ConditionReady)
 			return r != nil && r.Status == metav1.ConditionTrue && m5.grant.Status.CommittedEpoch == 1
 		})
-		// The Fence goes too (the networkpoollet unfences m3): nothing
+		// The Fence goes too (the networkprovider unfences m3): nothing
 		// changes, and m3's epoch 1 stays fenced.
 		if err := c.Delete(ctx, fence); err != nil {
 			t.Fatal(err)

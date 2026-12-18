@@ -140,7 +140,7 @@ func Start(out io.Writer) (*Central, error) {
 	if err := utilsenvtest.WaitUntilAPIServicesReadyWithTimeout(5*time.Minute, ext, cfg, c, scheme); err != nil {
 		return nil, fmt.Errorf("%w (stopping: %v)", err, stop())
 	}
-	// Central's namespace, where networkpoollets renew their provider
+	// Central's namespace, where networkproviders renew their provider
 	// Leases by default.
 	system := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.DefaultProviderLeaseNamespace}}
 	if err := c.Create(context.Background(), system); err != nil {

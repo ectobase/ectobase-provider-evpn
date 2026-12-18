@@ -4,8 +4,8 @@
 // Package controller is the evpn provider's central component
 // (ectobase-evpn-controller): the Network controller, and, on the leader
 // only, the fabric speaker, the NetworkRuntime backend served in-process
-// over a unix socket, and core's networkpoollet with this provider's hooks.
-// One leader election covers all of them, so the networkpoollet always
+// over a unix socket, and core's networkprovider with this provider's hooks.
+// One leader election covers all of them, so the networkprovider always
 // talks to a backend whose speaker runs.
 package controller
 
@@ -42,7 +42,7 @@ import (
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
-	"github.com/ectobase/ectobase/pkg/networkpoollet"
+	"github.com/ectobase/ectobase/pkg/networkprovider"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/ctlsock"
@@ -54,7 +54,7 @@ import (
 // Defaults.
 const (
 	// DefaultPlugin is the network plugin served: the provider name every
-	// evpn endpoint reports, which the agents advertise to core's poollet.
+	// evpn endpoint reports, which the agents advertise to core's computelet.
 	DefaultPlugin          = version.Provider
 	DefaultFabric          = "default"
 	DefaultNamespace       = "ectobase-evpn-system"
@@ -83,7 +83,7 @@ type Options struct {
 	// runtime.ectobase.dev/provider label and Fence enforcer name). Default
 	// DefaultPlugin.
 	Plugin string
-	// ProviderLeaseNamespace is where the networkpoollet renews its
+	// ProviderLeaseNamespace is where the networkprovider renews its
 	// provider Lease (network-plugin.<Plugin>): core's
 	// --pool-lease-namespace. Default
 	// runtimev1alpha1.DefaultProviderLeaseNamespace.
@@ -104,9 +104,9 @@ type Options struct {
 	// and RRs are required.
 	Speaker speaker.Config
 	// RuntimeEndpoint is where the backend is served, for the
-	// networkpoollet. Default DefaultRuntimeEndpoint.
+	// networkprovider. Default DefaultRuntimeEndpoint.
 	RuntimeEndpoint string
-	// ResyncInterval of the networkpoollet and the backend. Default 10 s.
+	// ResyncInterval of the networkprovider and the backend. Default 10 s.
 	ResyncInterval time.Duration
 	// CollectInterval is how often a Network with leases without grants
 	// looks at their Machines again, and how often the backend deletes the
@@ -208,7 +208,7 @@ func Run(ctx context.Context, o Options) error {
 		Scheme:                 Scheme(),
 		Metrics:                metricsserver.Options{BindAddress: o.MetricsBindAddress},
 		HealthProbeBindAddress: o.HealthProbeBindAddress,
-		// As core's networkpoollet: Run may run more than once in a process
+		// As core's networkprovider: Run may run more than once in a process
 		// (tests), and its controllers' names are fixed.
 		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
 	}
@@ -236,7 +236,7 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	l.direct = direct
-	// One Hooks for the networkpoollet and the Network controller: its mutex
+	// One Hooks for the networkprovider and the Network controller: its mutex
 	// serializes a collection with the Prepares and Releases of this replica.
 	l.hooks = &Hooks{Client: direct, Reader: direct, Fabric: o.Fabric, Machines: MachineReader{Reader: direct}}
 	if err := (&NetworkReconciler{Client: mgr.GetClient(), Reader: direct, VNIs: o.VNIs, FabricMTU: o.FabricMTU,
@@ -275,7 +275,7 @@ func leaseLock(o Options) (resourcelock.Interface, error) {
 		resourcelock.ResourceLockConfig{Identity: host + "_" + string(uuid.NewUUID())})
 }
 
-// leader runs the fabric on the leader: speaker, backend, networkpoollet.
+// leader runs the fabric on the leader: speaker, backend, networkprovider.
 type leader struct {
 	o      Options
 	direct client.Client
@@ -377,7 +377,7 @@ func (l *leader) Start(ctx context.Context) error {
 		return err
 	}
 	defer stop()
-	err = networkpoollet.Run(ctx, networkpoollet.Options{
+	err = networkprovider.Run(ctx, networkprovider.Options{
 		Plugin:                 o.Plugin,
 		ProviderLeaseNamespace: o.ProviderLeaseNamespace,
 		Hooks:                  l.hooks,

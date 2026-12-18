@@ -30,7 +30,7 @@ func scaleCommit(b *Backend, i int) error {
 }
 
 // TestResyncScales (final review I2): with 4,000 interfaces, what the
-// networkpoollet does every resync interval (a Commit of every Ready
+// networkprovider does every resync interval (a Commit of every Ready
 // grant again) and the backend's own resync take under 2 s together.
 func TestResyncScales(t *testing.T) {
 	const n = 4000

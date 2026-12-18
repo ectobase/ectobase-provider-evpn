@@ -15,13 +15,13 @@ by a Fence without the lost host's help.
     finalizer, and the collection of leases whose Machine is gone);
   - the NetworkRuntime backend, which originates the fabric's EVPN routes
     through an embedded, originate-only GoBGP speaker;
-  - core's networkpoollet, with this provider's hooks (IPAM leases and
+  - core's networkprovider, with this provider's hooks (IPAM leases and
     the grant context `{vni, mac, ip, prefixLen, mtu}`).
 - **`ectobase-evpn-rr`** is the route reflector, built on GoBGP. Run two.
   - It reflects only the controllers' routes.
   - It rejects every route a host sends.
 - **`ectobase-evpn-node`** runs on each hypervisor host. It is the
-  NetworkPlugin that core's poollet attaches interfaces through.
+  NetworkPlugin that core's computelet attaches interfaces through.
   - Each interface is a guarded tap on a per-VNI bridge (`br-<vni>`, with
     `vx-<vni>`), and the tap has its own DHCP server.
   - Its own nftables table keeps the bridges' frames out of the host's
@@ -83,12 +83,12 @@ attachment: {className: evpn, ref: {apiGroup: evpn.ectobase.dev, kind: Network, 
 
 ```
 central   ectobase-evpn-controller (leader)
-            Network controller · networkpoollet + hooks · NetworkRuntime backend
+            Network controller · networkprovider + hooks · NetworkRuntime backend
             └─ GoBGP speaker, originate-only ──iBGP──┐
                                                      ▼
           ectobase-evpn-rr ×2  (route reflectors: originators' routes only)
                                                      │ iBGP, receive-only
-host      core poollet ─NetworkPlugin─▶ ectobase-evpn-node ◀┘
+host      computelet ──NetworkPlugin──▶ ectobase-evpn-node ◀┘
             taps (guarded) · br-<vni> · vx-<vni> · DHCP · FDB from the routes
 ```
 

@@ -1,7 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Example unit of the evpn host agent, one per host next to core's poollet
+# Example unit of the evpn host agent, one per host next to core's computelet
 # (one of its --network-plugin-endpoint flags is this --endpoint, the default
 # unix:///run/ectobase/evpn-node.sock).
 #
@@ -13,7 +13,7 @@
 # (the VXLAN source, the BGP session source and the host's fabric
 # identity), --rr to each route reflector and --fabric to the controller's
 # (the evpn.ectobase.dev/fabric attribute network classes select by;
-# default "default"). The poollet's --storage-address (core's Host
+# default "default"). The computelet's --storage-address (core's Host
 # addresses) must include the --vtep-address, or a Fence's host addresses
 # never match this host.
 #

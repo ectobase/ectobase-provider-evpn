@@ -16,7 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	"github.com/ectobase/ectobase/pkg/poollet"
+	"github.com/ectobase/ectobase/pkg/computelet"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
@@ -88,7 +88,7 @@ func TestPrepareRacingANetworkDeletion(t *testing.T) {
 	n := newNetwork(t, c, ns, "blue", "10.10.0.0/24")
 	waitNetwork(t, c, ns, "blue", "Ready", ready)
 	h := &Hooks{Client: beforeLease(t, func() { deleteNetwork(t, c, n) }), Reader: c, Fabric: "default"}
-	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
+	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, computelet.ErrInvalid) {
 		t.Fatalf("Prepare racing the Network's deletion: %v, want ErrInvalid", err)
 	}
 	expectNothingLeased(t, c, ns, "m1", "eth0")
@@ -107,7 +107,7 @@ func TestPrepareRacingANetworkRecreation(t *testing.T) {
 		newNetwork(t, c, ns, "blue", "10.10.0.0/24")
 		waitNetwork(t, c, ns, "blue", "Ready", ready)
 	}), Reader: c, Fabric: "default"}
-	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
+	if _, err := h.Prepare(context.Background(), grant(ns, "blue", "m1", "eth0", 1)); !errors.Is(err, computelet.ErrInvalid) {
 		t.Fatalf("Prepare racing the Network's recreation: %v, want ErrInvalid", err)
 	}
 	expectNothingLeased(t, c, ns, "m1", "eth0")

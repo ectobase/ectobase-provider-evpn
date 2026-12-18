@@ -20,7 +20,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	"github.com/ectobase/ectobase/pkg/poollet"
+	"github.com/ectobase/ectobase/pkg/computelet"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
@@ -209,7 +209,7 @@ func TestADeletedNetworkStillTakesItsMachinesNewGrants(t *testing.T) {
 	if after := prepare(t, h, machineGrant(ns, "blue", "m1", "eth0", 2)); after != before {
 		t.Fatalf("the recovered epoch's context %+v, want %+v", after, before)
 	}
-	if _, err := h.Prepare(context.Background(), machineGrant(ns, "blue", "m2", "eth0", 1)); !errors.Is(err, poollet.ErrInvalid) {
+	if _, err := h.Prepare(context.Background(), machineGrant(ns, "blue", "m2", "eth0", 1)); !errors.Is(err, computelet.ErrInvalid) {
 		t.Fatalf("a new subject on a Network being deleted: %v, want ErrInvalid", err)
 	}
 	expectNothingLeased(t, c, ns, "m2", "eth0")

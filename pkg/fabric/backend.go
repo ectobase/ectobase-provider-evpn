@@ -499,7 +499,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 		// held: not originated until the node's last fence ends (FENCED
 		// would hold the grant for good; Unavailable would leave it to core's
 		// backoff). One above the subject's own fenced epoch of that node
-		// was bound by that host's poollet after the Fence: the host lives,
+		// was bound by that host's computelet after the Fence: the host lives,
 		// and every address fence of the node ends (alive).
 		if f, ok := s.AddressFences[want.Node]; ok && want.Epoch > f.UpTo && b.x.cutOff(want.Node) {
 			alive = true
@@ -645,13 +645,13 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 
 // missed warns of every attachment of the fenced subject, at or below
 // upTo and not withdrawn, whose node (its VTEP) is none of the Fence's host
-// addresses: the address fence does not cut that host off. The poollet's
+// addresses: the address fence does not cut that host off. The computelet's
 // --storage-address must include the host's VTEP address. FenceResponse
 // has no field to carry it, so it is only logged.
 func (b *Backend) missed(s *Subject, upTo int64, nodes map[string]bool, addrs []string) {
 	for _, id := range slices.Sorted(maps.Keys(s.Attachments)) {
 		if a := s.Attachments[id]; a.Epoch <= upTo && !a.Released && !nodes[a.Node] {
-			b.cfg.Log.Warn("an address fence does not include the VTEP of a fenced attachment: that host is not cut off by address (does the poollet's --storage-address list the VTEP address?)",
+			b.cfg.Log.Warn("an address fence does not include the VTEP of a fenced attachment: that host is not cut off by address (does the computelet's --storage-address list the VTEP address?)",
 				"subject", s.Key(), "attachment", id, "epoch", a.Epoch, "vtep", a.Node, "hostAddresses", addrs)
 		}
 	}
@@ -800,7 +800,7 @@ func (b *Backend) collect(ctx context.Context) {
 }
 
 // endNode ends every address fence of node: a Commit of subject evidence
-// above its own fenced epoch there showed the host alive (its poollet
+// above its own fenced epoch there showed the host alive (its computelet
 // bound the new epoch after the Fence). That subject's own fence ends
 // last, so a failed write leaves the evidence for the retried Commit.
 // One write per subject with a standing fence of the node.

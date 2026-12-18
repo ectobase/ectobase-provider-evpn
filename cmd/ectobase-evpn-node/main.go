@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command ectobase-evpn-node is the evpn host agent: the NetworkPlugin the
-// poollet attaches interfaces through, and a receive-only fabric speaker
+// computelet attaches interfaces through, and a receive-only fabric speaker
 // whose routes it programs into the kernel's FDB. It needs CAP_NET_ADMIN
 // and CAP_NET_RAW (root). Taps, bridges and VXLAN devices are the kernel's
 // and outlive the agent, which re-adopts them when it starts.
@@ -64,7 +64,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.SetOutput(io.Discard)
 	v := &flagValues{c: &config{}}
 	c := v.c
-	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the NetworkPlugin listens on; the poollet's --network-plugin-endpoint.")
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the NetworkPlugin listens on; the computelet's --network-plugin-endpoint.")
 	fs.StringVar(&v.vtep, "vtep-address", "", "The host's VTEP address (IPv4): VXLAN source, BGP identifier and session source, and AttachResponse.node. Required.")
 	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
 	fs.UintVar(&v.asn, "asn", rr.DefaultASN, "The fabric's AS.")

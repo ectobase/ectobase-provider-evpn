@@ -12,10 +12,10 @@
 # - evpn: Networks (in every tenant namespace) and their status, the
 #   NetworkLeases and NetworkAddressClaims of the IPAM, and the
 #   cluster-scoped NetworkVNIClaims;
-# - core's networkpoollet (pkg/networkpoollet's doc): NetworkAttachments,
+# - core's networkprovider (pkg/networkprovider's doc): NetworkAttachments,
 #   patched by server-side apply with their status; Fences read and their
 #   status patched (its own enforcer entry); Machines read (get, past the
-#   cache), by the networkpoollet and by the IPAM, which keeps a lease
+#   cache), by the networkprovider and by the IPAM, which keeps a lease
 #   while its Machine wants it; and listed (live, by pages), by the
 #   backend, which deletes the FabricSubjects of gone Machines;
 # - events, for the manager's leader-election events.
@@ -25,7 +25,7 @@
 # leader creates it again above every stored token) and the
 # leader-election Lease.
 # In --provider-lease-namespace, core's --pool-lease-namespace (Role): the
-# networkpoollet's provider Lease, network-plugin.evpn.ectobase.dev, which
+# networkprovider's provider Lease, network-plugin.evpn.ectobase.dev, which
 # it renews by server-side apply while it leads; central reports the
 # plugin's Pending grants NoProvider while it is not renewed.
 #

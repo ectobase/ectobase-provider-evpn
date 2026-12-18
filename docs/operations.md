@@ -12,7 +12,7 @@ The provider has three parts:
 |---|---|---|
 | `ectobase-evpn-rr` | two machines that the hosts and the controllers can reach | 2 recommended |
 | `ectobase-evpn-controller` | against central's kube-apiserver | 1 or more replicas, leader-elected |
-| `ectobase-evpn-node` | every hypervisor host, next to core's poollet | 1 per host |
+| `ectobase-evpn-node` | every hypervisor host, next to core's computelet | 1 per host |
 
 Two deployment models are supported. Either one is valid for each part:
 
@@ -97,11 +97,11 @@ Two deployment models are supported. Either one is valid for each part:
     (`/var/lib/ectobase-evpn`). The kernel devices outlive the pod, and
     the agent re-adopts them from `node.json`. Without that file, the
     agent would sweep them on start as devices of no attachment.
-  - The socket directory shared with core's poollet: a `hostPath` for
+  - The socket directory shared with core's computelet: a `hostPath` for
     `/run/ectobase`, where `--endpoint` is. In core's chart set
-    `poollet.flags.network-plugin-endpoint` to
+    `computelet.flags.network-plugin-endpoint` to
     `unix:///run/ectobase/evpn-node.sock` (the agent's `--endpoint`); its
-    poollet mounts the same `/run/ectobase`.
+    computelet mounts the same `/run/ectobase`.
   - One pod per host (a DaemonSet), with no rolling-update surge.
 
   `make test-chart` lints and renders the chart (kubeconform) and
@@ -156,7 +156,7 @@ Two deployment models are supported. Either one is valid for each part:
      `--pool-lease-namespace`.
 
    The leader serves the NetworkRuntime in-process, on
-   `--runtime-endpoint`, and runs core's networkpoollet for the network
+   `--runtime-endpoint`, and runs core's networkprovider for the network
    plugin `evpn.ectobase.dev`: it prepares that plugin's grants, enforces
    Fences that name `evpn.ectobase.dev` among their enforcers, and renews
    the provider Lease `network-plugin.evpn.ectobase.dev` in
@@ -165,11 +165,11 @@ Two deployment models are supported. Either one is valid for each part:
    their Machines show `NetworkReady=False/NoProvider`.
 5. **Hosts.** Run `ectobase-evpn-node` on each host:
    - with `--vtep-address`, `--rr` and `--fabric` (the controller's);
-   - give core's poollet
+   - give core's computelet
      `--network-plugin-endpoint=unix:///run/ectobase/evpn-node.sock`
      (core's chart: an entry of the list
-     `poollet.flags.network-plugin-endpoint`);
-   - make the poollet's `--storage-address` include the
+     `computelet.flags.network-plugin-endpoint`);
+   - make the computelet's `--storage-address` include the
      `--vtep-address` (see [Address fencing](#address-fencing));
    - keep the host's DHCP client and network manager away from `ecto*`,
      `br-*` and `vx-*` (for dhcpcd, use `denyinterfaces`).
@@ -198,7 +198,7 @@ Two deployment models are supported. Either one is valid for each part:
 
    Every agent advertises the plugin `evpn.ectobase.dev` through its
    Identity, with the attribute `evpn.ectobase.dev/fabric=<its --fabric>`
-   and the device kind `DEVICE_KIND_TAP`. Core's poollet takes one
+   and the device kind `DEVICE_KIND_TAP`. Core's computelet takes one
    `--network-plugin-endpoint` per plugin, so a host may serve evpn beside
    other network plugins, and a Machine may have interfaces of several
    classes.
@@ -474,7 +474,7 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--namespace`** (default `ectobase-evpn-system`) holds the
   FabricSubjects, the `FabricEpoch` and the Lease.
 - **`--provider-lease-namespace`** (default `ectobase-system`) holds the
-  networkpoollet's provider Lease, `network-plugin.evpn.ectobase.dev`. It
+  networkprovider's provider Lease, `network-plugin.evpn.ectobase.dev`. It
   must equal core's `--pool-lease-namespace`, where central looks for it.
 - **`--leader-elect`** (default true) should stay on.
 - **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
@@ -502,7 +502,7 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   this one flag applies to every tap. It must match what
   cloud-hypervisor opens.
 - **`--endpoint`** (default `unix:///run/ectobase/evpn-node.sock`) is the
-  socket the poollet connects to.
+  socket the computelet connects to.
 - **`--fabric`** (default `default`) is the fabric the host is on: the
   attribute `evpn.ectobase.dev/fabric` the agent advertises, which network
   classes select by. Set it to the controller's `--fabric` (the pools'
@@ -516,7 +516,7 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 ### Address fencing
 
 A Fence for a lost host carries core's Host addresses (`host_addresses`).
-These come from the poollet's `--storage-address`. The backend records an
+These come from the computelet's `--storage-address`. The backend records an
 address fence of each address in the fenced Machine's FabricSubject
 (`spec.addressFences`: the node, the fenced epoch, the time of its first
 Fence). While one stands for a node, every attachment on that node, of
@@ -548,7 +548,7 @@ A host loss costs one write per Fence, whatever the number of attachments
 on the host, and a repeated Fence writes nothing and keeps the fence's
 start time.
 
-**The poollet's `--storage-address` must therefore list the host's
+**The computelet's `--storage-address` must therefore list the host's
 `--vtep-address`.** Give it once per address, the storage network's and
 the VTEP, for example
 `--storage-address=10.0.1.11 --storage-address=192.0.2.11`, or use one
@@ -565,7 +565,7 @@ controller's log.
 
 - **when the host proves alive:** a fenced Machine's next epoch (above its
   fenced epoch) is committed on the fenced node. Its binding came from
-  that host's poollet after the Fence, so the host runs, and **every**
+  that host's computelet after the Fence, so the host runs, and **every**
   address fence of that node ends at once (log: `a host cut off by an
   address fence is alive`). This is what happens after a `PoolLost`,
   whose hosts are not quarantined and whose Machines recover back onto
@@ -583,7 +583,7 @@ retry or by core's re-fencing, cuts nothing off again; a Fence of a later
 epoch starts a new one. It goes with its FabricSubject.
 
 **Trust.** The host-alive rule trusts the binding's node: a compromised
-poollet that writes a forged node into a fenced Machine's new-epoch
+computelet that writes a forged node into a fenced Machine's new-epoch
 binding can end the address fence of another host (see
 [What a compromised host can and cannot do](#what-a-compromised-host-can-and-cannot-do)).
 
@@ -627,7 +627,7 @@ controller with exactly these permissions, through impersonation.
 - **ClusterRole:**
   - `networks` and `networks/status`;
   - `networkleases`, `networkaddressclaims` and `networkvniclaims`;
-  - core's networkpoollet set: `networkattachments` and their status,
+  - core's networkprovider set: `networkattachments` and their status,
     `fences` and their status, `machines` (get, and list: the backend
     deletes the FabricSubjects of gone Machines, and a lease stays while
     its Machine wants it);
@@ -693,7 +693,7 @@ tenant roles.
 - report bindings (node, mac) for its own grants, which the backend
   originates. One limit applies: two subjects never share a MAC on one
   VNI (that Commit is CONFLICT).
-- through a compromised poollet, which reports the bindings: write a
+- through a compromised computelet, which reports the bindings: write a
   forged node into a fenced Machine's new-epoch binding, and so end the
   address fence of another (lost) host (see
   [Address fencing](#address-fencing)). The binding's node is not checked
@@ -821,7 +821,7 @@ most that long.
   number of interfaces: it keeps its routes indexed per key, and checks
   and updates only a verb's own routes at its speaker. With 4,000
   interfaces (in memory, `pkg/fabric`'s `TestResyncScales`), a Commit of
-  every one again, as the networkpoollet does each resync interval, takes
+  every one again, as the networkprovider does each resync interval, takes
   about 20 ms, and the backend's own resync as long.
 
 ## Leader election
@@ -832,7 +832,7 @@ leader runs, in this order:
 
 1. the speaker;
 2. the backend;
-3. core's networkpoollet (with its own leader election disabled, so it
+3. core's networkprovider (with its own leader election disabled, so it
    never talks to a backend whose speaker is down).
 
 The Network controller runs on the leader too (controller-runtime's

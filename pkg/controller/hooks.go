@@ -18,14 +18,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	"github.com/ectobase/ectobase/pkg/poollet"
+	"github.com/ectobase/ectobase/pkg/computelet"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/ipam"
 )
 
-// Hooks are the evpn provider's networkpoollet hooks.
+// Hooks are the evpn provider's networkprovider hooks.
 type Hooks struct {
 	// Client writes the leases; Reader reads them and the Networks,
 	// uncached.
@@ -82,7 +82,7 @@ func (h *Hooks) leaseOf(ctx context.Context, ns, machineID, iface, network strin
 func subject(g *runtimev1alpha1.NetworkAttachment) (string, string, error) {
 	id := g.Labels[runtimev1alpha1.LabelMachineUID]
 	if id == "" || g.Spec.Interface == "" {
-		return "", "", fmt.Errorf("%w: grant %s has no %s label or no interface", poollet.ErrInvalid, g.Name, runtimev1alpha1.LabelMachineUID)
+		return "", "", fmt.Errorf("%w: grant %s has no %s label or no interface", computelet.ErrInvalid, g.Name, runtimev1alpha1.LabelMachineUID)
 	}
 	return id, g.Spec.Interface, nil
 }
@@ -94,7 +94,7 @@ func subject(g *runtimev1alpha1.NetworkAttachment) (string, string, error) {
 func (h *Hooks) network(ctx context.Context, g *runtimev1alpha1.NetworkAttachment) (*evpnv1alpha1.Network, netip.Prefix, error) {
 	ref := g.Spec.BackendRef
 	if ref == nil || ref.APIGroup != evpnv1alpha1.Group || ref.Kind != evpnv1alpha1.KindNetwork || ref.Name == "" {
-		return nil, netip.Prefix{}, fmt.Errorf("%w: the interface's attachment must reference a %s.%s", poollet.ErrInvalid, evpnv1alpha1.KindNetwork, evpnv1alpha1.Group)
+		return nil, netip.Prefix{}, fmt.Errorf("%w: the interface's attachment must reference a %s.%s", computelet.ErrInvalid, evpnv1alpha1.KindNetwork, evpnv1alpha1.Group)
 	}
 	n := &evpnv1alpha1.Network{}
 	if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: ref.Name}, n); err != nil {
@@ -105,7 +105,7 @@ func (h *Hooks) network(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	}
 	cidr, err := netip.ParsePrefix(n.Spec.CIDR)
 	if err != nil {
-		return nil, netip.Prefix{}, fmt.Errorf("%w: network %s: %v", poollet.ErrInvalid, n.Name, err)
+		return nil, netip.Prefix{}, fmt.Errorf("%w: network %s: %v", computelet.ErrInvalid, n.Name, err)
 	}
 	return n, cidr.Masked(), nil
 }
@@ -137,7 +137,7 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 	if apierrors.IsNotFound(err) && !n.DeletionTimestamp.IsZero() {
 		// A Network being deleted takes no new subject; one leased on it
 		// already (a recovery, a migration) gets its new grant.
-		return nil, fmt.Errorf("%w: network %s is being deleted", poollet.ErrInvalid, n.Name)
+		return nil, fmt.Errorf("%w: network %s is being deleted", computelet.ErrInvalid, n.Name)
 	}
 	if apierrors.IsNotFound(err) {
 		var created bool
@@ -269,7 +269,7 @@ func (h *Hooks) unlessGone(ctx context.Context, n *evpnv1alpha1.Network, lease *
 	if err := h.dropClaims(ctx, n.Namespace, lease.Spec.MachineID, lease.Spec.Interface, n.Name, nil); err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: network %s was deleted while the interface was leased on it", poollet.ErrInvalid, n.Name)
+	return fmt.Errorf("%w: network %s was deleted while the interface was leased on it", computelet.ErrInvalid, n.Name)
 }
 
 // claim creates the claim of an address for the subject, and reports

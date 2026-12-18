@@ -16,7 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	"github.com/ectobase/ectobase/pkg/poollet"
+	"github.com/ectobase/ectobase/pkg/computelet"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
@@ -152,16 +152,16 @@ func TestPrepareRefuses(t *testing.T) {
 	h, c, ns := hooksFor(t)
 	bad := grant(ns, "blue", "m1", "eth0", 1)
 	bad.Spec.BackendRef.Kind = "Subnet"
-	if _, err := h.Prepare(context.Background(), bad); !errors.Is(err, poollet.ErrInvalid) {
+	if _, err := h.Prepare(context.Background(), bad); !errors.Is(err, computelet.ErrInvalid) {
 		t.Fatalf("a ref to another kind: %v, want ErrInvalid", err)
 	}
 	noLabel := grant(ns, "blue", "m1", "eth0", 1)
 	delete(noLabel.Labels, runtimev1alpha1.LabelMachineUID)
-	if _, err := h.Prepare(context.Background(), noLabel); !errors.Is(err, poollet.ErrInvalid) {
+	if _, err := h.Prepare(context.Background(), noLabel); !errors.Is(err, computelet.ErrInvalid) {
 		t.Fatalf("no machine-uid label: %v, want ErrInvalid", err)
 	}
 	missing := grant(ns, "nowhere", "m1", "eth0", 1)
-	if _, err := h.Prepare(context.Background(), missing); err == nil || errors.Is(err, poollet.ErrInvalid) {
+	if _, err := h.Prepare(context.Background(), missing); err == nil || errors.Is(err, computelet.ErrInvalid) {
 		t.Fatalf("a Network that does not exist (yet): %v, want a transient error", err)
 	}
 	newNetwork(t, c, ns, "blue", "10.10.0.0/24")

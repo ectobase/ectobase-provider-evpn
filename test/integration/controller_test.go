@@ -3,7 +3,7 @@
 
 // Package integration runs ectobase-evpn-controller's Run against central
 // (core's aggregated apiserver and the evpn CRDs) and an in-process route
-// reflector, with core's networkpoollet inside it: a grant is prepared,
+// reflector, with core's networkprovider inside it: a grant is prepared,
 // committed once bound, promoted at switch-over, and fenced, and the
 // fabric's routes follow.
 package integration
