@@ -487,7 +487,7 @@ func TestFabric(t *testing.T) {
 		bind(t, e2, att2)
 		wait := m2.con.pingInBackground(t, m1.ip, 150)
 		begin := time.Now()
-		if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1.ref, TargetEndpoint: prep.GetEndpoint()}); err != nil {
+		if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1.ref, TargetEndpoint: prep.GetEndpoint(), AttemptId: unique("attempt")}); err != nil {
 			t.Fatal(err)
 		}
 		moved := a.wait(t, m1.ref.Id, "a terminal migration phase", func(m *machinev1alpha1.Machine) bool {
