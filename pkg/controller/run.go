@@ -84,8 +84,8 @@ type Options struct {
 	// DefaultPlugin.
 	Plugin string
 	// ProviderLeaseNamespace is where the networkprovider renews its
-	// provider Lease (network-plugin.<Plugin>): core's
-	// --pool-lease-namespace. Default
+	// provider Lease (network-plugin.<Plugin>): the core controller
+	// manager's --provider-lease-namespace. Default
 	// runtimev1alpha1.DefaultProviderLeaseNamespace.
 	ProviderLeaseNamespace string
 	// Fabric is the evpn.ectobase.dev/fabric label value of the pools

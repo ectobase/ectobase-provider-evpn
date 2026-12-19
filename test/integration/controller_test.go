@@ -77,13 +77,15 @@ func must(t *testing.T, err error) {
 // on the Network blue.
 func grant(t *testing.T, ns, machine string, epoch int64, mode runtimev1alpha1.GrantMode) *runtimev1alpha1.NetworkAttachment {
 	t.Helper()
+	instance, err := centraltest.EnsureInstance(context.Background(), central.Client, ns, fmt.Sprintf("%s.e%d", machine, epoch), "pool-a")
+	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d.eth0", machine, epoch), Labels: map[string]string{
 			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: machine,
 			runtimev1alpha1.LabelMachineUID: "m-" + machine, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), Interface: "eth0", Epoch: epoch, Mode: mode,
+			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
 			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
 		},

@@ -76,7 +76,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the MachinePools whose hosts run the agent.")
 	fs.IntVar(&v.fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
 	fs.StringVar(&o.Namespace, "namespace", controller.DefaultNamespace, "Namespace of the FabricSubjects and the leader-election Lease.")
-	fs.StringVar(&o.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Central namespace of the networkprovider's provider Lease (network-plugin.evpn.ectobase.dev): core's --pool-lease-namespace, where central looks for it.")
+	fs.StringVar(&o.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Central namespace of the networkprovider's provider Lease (network-plugin.evpn.ectobase.dev): the core controller manager's --provider-lease-namespace, where central looks for it.")
 	fs.StringVar(&o.Speaker.RouterID, "router-id", "", "The backend speaker's BGP identifier (an IPv4 address). Required.")
 	fs.StringVar(&o.Speaker.LocalAddress, "bgp-local-address", "", "Source address of the backend's BGP sessions: an --originator of every reflector. Required.")
 	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")

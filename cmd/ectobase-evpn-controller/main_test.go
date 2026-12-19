@@ -233,7 +233,8 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "evpn-"}}
 	must(t, c.Create(ctx, nsObj))
 	ns := nsObj.Name
-	// The provider Lease's namespace, central's --pool-lease-namespace.
+	// The provider Lease's namespace, the core controller manager's
+	// --provider-lease-namespace.
 	leaseNSObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "ectobase-"}}
 	must(t, c.Create(ctx, leaseNSObj))
 	leaseNS := leaseNSObj.Name
@@ -318,13 +319,15 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		}
 	}
 
+	instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", "pool-a")
+	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1.eth0", Labels: map[string]string{
 			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: "web",
 			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelEpoch: "1",
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: "web.e1", Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
+			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: "web.e1", InstanceUID: instance, Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
 			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
 		},

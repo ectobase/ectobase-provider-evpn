@@ -152,8 +152,8 @@ Two deployment models are supported. Either one is valid for each part:
    - `--rr`, once per reflector;
    - `--vni-range`, `--fabric` and `--fabric-mtu`;
    - `--namespace` (default `ectobase-evpn-system`);
-   - `--provider-lease-namespace` (default `ectobase-system`): core's
-     `--pool-lease-namespace`.
+   - `--provider-lease-namespace` (default `ectobase-system`): the core
+     controller manager's `--provider-lease-namespace`.
 
    The leader serves the NetworkRuntime in-process, on
    `--runtime-endpoint`, and runs core's networkprovider for the network
@@ -475,7 +475,8 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   FabricSubjects, the `FabricEpoch` and the Lease.
 - **`--provider-lease-namespace`** (default `ectobase-system`) holds the
   networkprovider's provider Lease, `network-plugin.evpn.ectobase.dev`. It
-  must equal core's `--pool-lease-namespace`, where central looks for it.
+  must equal the core controller manager's `--provider-lease-namespace`,
+  where central looks for it.
 - **`--leader-elect`** (default true) should stay on.
 - **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
 - **`--health-probe-bind-address`** (default `:8091`; `0` is off) serves
@@ -639,7 +640,8 @@ controller with exactly these permissions, through impersonation.
   - `coordination.k8s.io` `leases`.
 - **Role in `--provider-lease-namespace`** (`ectobase-system`): `leases`
   (get, create, update, patch), for the provider Lease. Rename the
-  namespace if core's `--pool-lease-namespace` differs.
+  namespace if the core controller manager's `--provider-lease-namespace`
+  differs.
 
 **Tenants.** Tenants may create, read and delete `Network`s. They may be
 allowed to read `NetworkLease`s, which show their interfaces' addresses.

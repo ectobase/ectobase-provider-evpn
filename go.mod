@@ -3,8 +3,8 @@ module github.com/ectobase/ectobase-provider-evpn
 go 1.27.4
 
 require (
-	github.com/ectobase/ectobase v0.0.0-20261218063802-d47b317ce9cb
-	github.com/ectobase/ectobase/eri v0.0.0-20261218063802-d47b317ce9cb
+	github.com/ectobase/ectobase v0.0.0-20261219052400-06e097908068
+	github.com/ectobase/ectobase/eri v0.0.0-20261219052400-06e097908068
 	github.com/go-logr/logr v1.4.4
 	github.com/google/nftables v0.3.0
 	github.com/google/uuid v1.6.0
@@ -164,3 +164,8 @@ tool (
 	sigs.k8s.io/controller-runtime/tools/setup-envtest
 	sigs.k8s.io/controller-tools/cmd/controller-gen
 )
+
+// Core requires apiserver-kit's standalone builder (branch
+// feat/standalone-server on the trevex fork); a replace in a dependency
+// does not apply here, so this module repeats core's. Drop it with core's.
+replace go.opendefense.cloud/kit => github.com/trevex/apiserver-kit v0.0.0-20261219010715-385d2031a3ac

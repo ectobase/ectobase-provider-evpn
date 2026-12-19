@@ -24,10 +24,11 @@
 # gone), the FabricEpoch (the leader-token counter; deleted, the next
 # leader creates it again above every stored token) and the
 # leader-election Lease.
-# In --provider-lease-namespace, core's --pool-lease-namespace (Role): the
-# networkprovider's provider Lease, network-plugin.evpn.ectobase.dev, which
-# it renews by server-side apply while it leads; central reports the
-# plugin's Pending grants NoProvider while it is not renewed.
+# In --provider-lease-namespace, which equals the core controller
+# manager's (Role): the networkprovider's provider Lease,
+# network-plugin.evpn.ectobase.dev, which it renews by server-side apply
+# while it leads; central reports the plugin's Pending grants NoProvider
+# while it is not renewed.
 #
 # Tenants must get none of networks/status, networkleases,
 # networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs

@@ -57,8 +57,8 @@ controller:
     health-probe-bind-address: ""
     metrics-bind-address: "0"
     namespace: ectobase-evpn-system
-    # Central's --pool-lease-namespace: the networkprovider renews its
-    # provider Lease (network-plugin.evpn.ectobase.dev) there, and the
+    # The core controller manager's --provider-lease-namespace: the
+    # networkprovider renews its provider Lease (network-plugin.evpn.ectobase.dev) there, and the
     # chart grants it the Lease there (a Role).
     provider-lease-namespace: ectobase-system
     resync-interval: 10s
