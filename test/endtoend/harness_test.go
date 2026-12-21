@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -382,15 +383,15 @@ var bounded = grpc.WithUnaryInterceptor(func(ctx context.Context, method string,
 })
 
 // applyRBAC creates the objects of the controller's example RBAC manifest
-// (deploy/rbac, at path) and returns its ServiceAccount's user.
-func applyRBAC(t *testing.T, path string) string {
+// (deploy/rbac, at path) and returns its ServiceAccount's user and name.
+func applyRBAC(t *testing.T, path string) (user, name string) {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(b), 4096)
-	var sa string
+	var sa, saName string
 	for {
 		u := &unstructured.Unstructured{}
 		if err := d.Decode(&u.Object); errors.Is(err, io.EOF) {
@@ -403,6 +404,7 @@ func applyRBAC(t *testing.T, path string) string {
 		}
 		if u.GetKind() == "ServiceAccount" {
 			sa = "system:serviceaccount:" + u.GetNamespace() + ":" + u.GetName()
+			saName = u.GetName()
 		}
 		if err := central.Client.Create(context.Background(), u); err != nil {
 			t.Fatal(err)
@@ -411,16 +413,17 @@ func applyRBAC(t *testing.T, path string) string {
 	if sa == "" {
 		t.Fatal("the RBAC manifest has no ServiceAccount")
 	}
-	return sa
+	return sa, saName
 }
 
-// kubeconfig writes a kubeconfig of central that acts as user, in dir.
-func kubeconfig(t *testing.T, dir, user string) string {
+// kubeconfig writes a kubeconfig of central that acts as user with uid,
+// in dir.
+func kubeconfig(t *testing.T, dir, user string, uid types.UID) string {
 	t.Helper()
 	cfg := central.Config
 	kc := clientcmdapi.NewConfig()
 	kc.Clusters["central"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
-	kc.AuthInfos["controller"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user}
+	kc.AuthInfos["controller"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user, ImpersonateUID: string(uid)}
 	kc.Contexts["central"] = &clientcmdapi.Context{Cluster: "central", AuthInfo: "controller"}
 	kc.CurrentContext = "central"
 	p := filepath.Join(dir, "kubeconfig")

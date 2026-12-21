@@ -29,7 +29,9 @@ Two deployment models are supported. Either one is valid for each part:
   (images `ghcr.io/ectobase/ectobase-evpn-{controller,rr,node}`, `make
   images`) installs the CRDs (`crds/`, copied from `config/crd/bases` by
   `make generate`; Helm installs them but never upgrades them: apply
-  `crds/` before an upgrade), the controller (Deployment with its RBAC),
+  `crds/` before an upgrade), the controller (Deployment with its RBAC,
+  in `controller.namespace`, default `ectobase-providers`: see
+  [Steps](#steps), step 2),
   the reflectors (Deployment, host network, one per node) and the agent
   (DaemonSet). Every flag is a `flags` value at the binary's default; the
   addresses default to the node's IP. A render fails, naming the value,
@@ -47,7 +49,9 @@ Two deployment models are supported. Either one is valid for each part:
   see no Secrets and draw new passwords at every render, so each sync
   replaces them. With those tools, use
   `bgpPasswords.existingSecrets.{clients,originators}`: Secrets of your
-  own (both or neither), made outside the chart. Unauthenticated
+  own (both or neither), made outside the chart; the originators' one
+  also in `controller.namespace`, where the chart puts its own copy of
+  the generated one. Unauthenticated
   sessions need `bgpPasswords.insecure: true` (tests only; the release
   notes warn). It must be a bool: the render fails on anything else,
   such as `--set-string bgpPasswords.insecure=false`.
@@ -138,9 +142,30 @@ Two deployment models are supported. Either one is valid for each part:
    - `networkvniclaims`
    - `fabricsubjects`
    - `fabricepochs`
-2. **RBAC.** Apply `deploy/rbac/ectobase-evpn-controller.yaml` (rendered
-   from the chart by `make rbac`), adjusted to the controller's identity
-   and namespace (see [RBAC](#rbac)).
+2. **RBAC and the provider identity.** Apply
+   `deploy/rbac/ectobase-evpn-controller.yaml` (rendered from the chart by
+   `make rbac`), adjusted to the controller's namespace (see
+   [RBAC](#rbac)). Its ServiceAccount, `ectobase-evpn-controller` in
+   central's providers' namespace `ectobase-providers` (create the
+   namespace first), is the plugin's provider identity. Register it on
+   the NetworkPlugin named after the plugin before the controller starts:
+
+   ```yaml
+   apiVersion: networking.ectobase.dev/v1alpha1
+   kind: NetworkPlugin
+   metadata: {name: evpn.ectobase.dev}
+   spec:
+     identityRef: {name: ectobase-evpn-controller, uid: <the ServiceAccount's UID>}
+   ```
+
+   Central admits the controller's Fence entries, the plugin's status and
+   its HostProviderStatus reports only from that identity, by name and
+   UID (core's `docs/deployment.md`, *Provider identities*): every replica
+   runs as it, recreating the ServiceAccount needs a new registration, and
+   the controller creates no NetworkPlugin. kube-apiserver must forward
+   the user's UID to central. The controller does not implement
+   `AssessHosts`: it writes no reports, so leave the NetworkPlugin's
+   `spec.hostReadiness` unset.
 3. **Reflectors.** Run two.
    - `--router-id`: an IPv4 address; it is also the cluster id.
    - `--clients`: the prefixes the hosts connect from.
@@ -623,15 +648,20 @@ rbac`; `make test-chart` fails when it is stale): edit the template.
 `cmd/ectobase-evpn-controller`'s run test and the end-to-end test run the
 controller with exactly these permissions, through impersonation.
 
-- **ServiceAccount:** `ectobase-evpn-controller` in `ectobase-evpn-system`.
-  Rename both throughout if your identity or `--namespace` differs.
+- **ServiceAccount:** `ectobase-evpn-controller` in `ectobase-providers`
+  (the chart's `controller.namespace`), the plugin's registered provider
+  identity (see [Steps](#steps)). Rename it throughout if your identity
+  differs, and `ectobase-evpn-system` if your `--namespace` does.
 - **ClusterRole:**
   - `networks` and `networks/status`;
   - `networkleases`, `networkaddressclaims` and `networkvniclaims`;
   - core's networkprovider set: `networkattachments` and their status,
     `fences` and their status, `machines` (get, and list: the backend
     deletes the FabricSubjects of gone Machines, and a lease stays while
-    its Machine wants it);
+    its Machine wants it), `networkplugins` (get: the plugin's UID), and
+    `hostproviderstatuses` (read) with their status (patch), for core's
+    host reporter, which writes nothing while the backend has no
+    `AssessHosts`;
   - events.
 - **Role in `--namespace`:**
   - `fabricsubjects` (read through an informer: list and watch; deleted

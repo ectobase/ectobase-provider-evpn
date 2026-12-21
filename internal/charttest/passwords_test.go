@@ -199,3 +199,52 @@ func TestNotesWarnWhenInsecure(t *testing.T) {
 		t.Errorf("with passwords: notes %q warn", notes)
 	}
 }
+
+// The controller runs as its ServiceAccount in controller.namespace
+// (central's providers' namespace, ectobase-providers, by default): its
+// Deployment, its ServiceAccount and the generated originators' password
+// are there, the latter the same as the reflectors' in the release's
+// namespace; the bindings name that ServiceAccount. In the release's
+// namespace itself there is one Secret only.
+func TestControllerInTheProvidersNamespace(t *testing.T) {
+	const providers = "ectobase-providers"
+	objs := charttest.Render(t, chart, charttest.Required...)
+	name := charttest.Release + "-controller"
+	for _, kind := range []string{"Deployment", "ServiceAccount"} {
+		if ns := charttest.Find(t, objs, kind, name).GetNamespace(); ns != providers {
+			t.Errorf("%s %s in namespace %q, want %q", kind, name, ns, providers)
+		}
+	}
+	for _, o := range objs {
+		if k := o.GetKind(); k != "ClusterRoleBinding" && k != "RoleBinding" {
+			continue
+		}
+		subjects, _, _ := unstructured.NestedSlice(o.Object, "subjects")
+		for _, s := range subjects {
+			if m := s.(map[string]any); m["name"] != name || m["namespace"] != providers {
+				t.Errorf("%s %s binds %v, want ServiceAccount %s/%s", o.GetKind(), o.GetName(), m, providers, name)
+			}
+		}
+	}
+	originators := charttest.Release + "-bgp-originators"
+	byNS := map[string]string{}
+	for _, o := range objs {
+		if o.GetKind() == "Secret" && o.GetName() == originators {
+			byNS[o.GetNamespace()], _, _ = unstructured.NestedString(o.Object, "data", "password")
+		}
+	}
+	if len(byNS) != 2 || byNS[providers] == "" || byNS[providers] != byNS[charttest.Namespace] {
+		t.Errorf("Secret %s by namespace %v: want the same password in %s and %s", originators, byNS, providers, charttest.Namespace)
+	}
+
+	same := charttest.Render(t, chart, append(charttest.Required, "--set", "controller.namespace="+charttest.Namespace)...)
+	n := 0
+	for _, o := range same {
+		if o.GetKind() == "Secret" && o.GetName() == originators {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("controller.namespace = the release's: %d Secrets %s, want 1", n, originators)
+	}
+}

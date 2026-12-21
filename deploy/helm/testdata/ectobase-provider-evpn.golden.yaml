@@ -15,8 +15,18 @@
 #   status patched (its own enforcer entry); Machines read (get, past the
 #   cache), by the networkprovider and by the IPAM, which keeps a lease
 #   while its Machine wants it; and listed (live, by pages), by the
-#   backend, which deletes the FabricSubjects of gone Machines;
+#   backend, which deletes the FabricSubjects of gone Machines; the
+#   NetworkPlugin read (get, past the cache: its UID) and the plugin's
+#   HostProviderStatus reports read and their status patched, by the host
+#   reporter (which writes nothing while the backend has no AssessHosts);
 # - events, for the manager's leader-election events.
+#
+# The ServiceAccount is the plugin's provider identity: it lives in
+# controller.namespace, central's providers' namespace
+# (ectobase-providers), and an operator registers it, by name and UID, on
+# the NetworkPlugin named after the plugin (spec.identityRef). Central
+# admits the controller's Fence entries, the plugin's status and its
+# reports only from that registered identity.
 # In --namespace only (Role): the FabricSubjects (the backend's state, read
 # through an informer, so list and watch; deleted once their Machine is
 # gone), the FabricEpoch (the leader-token counter; deleted, the next
@@ -35,7 +45,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: ectobase-provider-evpn-controller
-  namespace: ectobase-evpn-system
+  namespace: ectobase-providers
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -74,6 +84,15 @@ rules:
   - apiGroups: ["compute.ectobase.dev"]
     resources: ["machines"]
     verbs: ["get", "list"]
+  - apiGroups: ["networking.ectobase.dev"]
+    resources: ["networkplugins"]
+    verbs: ["get"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["hostproviderstatuses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["hostproviderstatuses/status"]
+    verbs: ["get", "patch"]
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch"]
@@ -91,7 +110,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: ectobase-provider-evpn-controller
-    namespace: ectobase-evpn-system
+    namespace: ectobase-providers
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -137,7 +156,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: ectobase-provider-evpn-controller
-    namespace: ectobase-evpn-system
+    namespace: ectobase-providers
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -153,7 +172,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: ectobase-provider-evpn-controller
-    namespace: ectobase-evpn-system
+    namespace: ectobase-providers
 
 ---
 # Source: ectobase-provider-evpn/templates/node.yaml
@@ -310,7 +329,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ectobase-provider-evpn-controller
-  namespace: ectobase-evpn-system
+  namespace: ectobase-providers
   labels:
     app.kubernetes.io/instance: ectobase-provider-evpn
     app.kubernetes.io/component: controller

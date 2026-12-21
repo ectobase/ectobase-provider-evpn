@@ -245,12 +245,18 @@ func TestFabric(t *testing.T) {
 
 	vnis := map[string]uint32{}
 	stage("ControllerLeadsWithItsRBAC", func(t *testing.T) {
-		for _, ns := range []string{"tenant", controller.DefaultNamespace} {
+		for _, ns := range []string{"tenant", controller.DefaultNamespace, runtimev1alpha1.ProviderNamespace} {
 			if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		user := applyRBAC(t, os.Getenv("ECTOBASE_E2E_RBAC"))
+		user, name := applyRBAC(t, os.Getenv("ECTOBASE_E2E_RBAC"))
+		// The ServiceAccount is the plugin's registered provider identity,
+		// and the controller acts as it, by name and UID.
+		uid, err := central.RegisterPlugin(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
 		dir, err := os.MkdirTemp("/tmp", "evpn-ctl-") // unix socket paths are short
 		if err != nil {
 			t.Fatal(err)
@@ -260,7 +266,7 @@ func TestFabric(t *testing.T) {
 		// with the originators' password, GTSM and its default timers
 		// (graceful restart 30 s, hold 9 s, keepalive 3 s).
 		startController(t, os.Getenv("ECTOBASE_E2E_CONTROLLER"),
-			"--kubeconfig="+kubeconfig(t, dir, user), "--vni-range=10000-10099",
+			"--kubeconfig="+kubeconfig(t, dir, user, uid), "--vni-range=10000-10099",
 			"--router-id=10.255.255.1", "--bgp-local-address=127.0.0.2", "--rr=127.0.0.1",
 			"--bgp-password-file="+os.Getenv("ECTOBASE_E2E_ORIGINATOR_PASSWORD_FILE"), "--ttl-security-hops=1",
 			"--runtime-endpoint=unix://"+dir+"/rt.sock", "--resync-interval=2s")

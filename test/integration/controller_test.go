@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -39,6 +40,10 @@ import (
 
 var central *centraltest.Central
 
+// provider acts as the plugin's registered provider identity: the
+// controller's config (central admits its Fence entries only from it).
+var provider *rest.Config
+
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		fmt.Fprintln(os.Stderr, "KUBEBUILDER_ASSETS is not set: run the tests with make test")
@@ -47,6 +52,11 @@ func TestMain(m *testing.M) {
 	var err error
 	if central, err = centraltest.Start(os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "starting central:", err)
+		os.Exit(1)
+	}
+	if provider, err = central.ProviderConfig(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, "registering the provider identity:", err)
+		_ = central.Stop()
 		os.Exit(1)
 	}
 	code := m.Run()
@@ -146,7 +156,7 @@ func runController(t *testing.T, ns string, leaderElection bool) *controllerRun 
 	go func() {
 		defer close(run.stopped)
 		run.err = controller.Run(ctx, controller.Options{
-			Config: central.Config, VNIs: controller.VNIRange{First: 1000, Last: 1099},
+			Config: provider, VNIs: controller.VNIRange{First: 1000, Last: 1099},
 			Namespace: ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
 			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}},
 			ResyncInterval: time.Second, CollectInterval: time.Second, DisableLeaderElection: !leaderElection,

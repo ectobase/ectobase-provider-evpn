@@ -26,9 +26,11 @@ import (
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -169,15 +171,19 @@ func must(t *testing.T, err error) {
 
 // applyRBAC creates deploy/rbac/ectobase-evpn-controller.yaml's objects
 // with ns in place of its namespace and leaseNS in place of the provider
-// Lease's, and returns its ServiceAccount's user.
-func applyRBAC(t *testing.T, c client.Client, ns, leaseNS string) string {
+// Lease's, and returns its ServiceAccount's user and name.
+func applyRBAC(t *testing.T, c client.Client, ns, leaseNS string) (user, name string) {
 	t.Helper()
+	// The ServiceAccount's namespace, central's providers' namespace.
+	if err := c.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.ProviderNamespace}}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
 	b, err := os.ReadFile("../../deploy/rbac/ectobase-evpn-controller.yaml")
 	must(t, err)
 	b = bytes.ReplaceAll(b, []byte(controller.DefaultNamespace), []byte(ns))
 	b = bytes.ReplaceAll(b, []byte(runtimev1alpha1.DefaultProviderLeaseNamespace), []byte(leaseNS))
 	d := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(b), 4096)
-	var sa string
+	var sa, saName string
 	for {
 		u := &unstructured.Unstructured{}
 		if err := d.Decode(&u.Object); errors.Is(err, io.EOF) {
@@ -196,22 +202,23 @@ func applyRBAC(t *testing.T, c client.Client, ns, leaseNS string) string {
 		}
 		if u.GetKind() == "ServiceAccount" {
 			sa = "system:serviceaccount:" + u.GetNamespace() + ":" + u.GetName()
+			saName = u.GetName()
 		}
 		must(t, c.Create(context.Background(), u))
 	}
 	if sa == "" {
 		t.Fatal("the RBAC manifest has no ServiceAccount")
 	}
-	return sa
+	return sa, saName
 }
 
-// kubeconfig writes a kubeconfig of central that acts as user.
-func kubeconfig(t *testing.T, cen *centraltest.Central, user string) string {
+// kubeconfig writes a kubeconfig of central that acts as user with uid.
+func kubeconfig(t *testing.T, cen *centraltest.Central, user string, uid types.UID) string {
 	t.Helper()
 	cfg := cen.Config
 	kc := clientcmdapi.NewConfig()
 	kc.Clusters["central"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
-	kc.AuthInfos["controller"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user}
+	kc.AuthInfos["controller"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user, ImpersonateUID: string(uid)}
 	kc.Contexts["central"] = &clientcmdapi.Context{Cluster: "central", AuthInfo: "controller"}
 	kc.CurrentContext = "central"
 	p := filepath.Join(t.TempDir(), "kubeconfig")
@@ -238,7 +245,11 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	leaseNSObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "ectobase-"}}
 	must(t, c.Create(ctx, leaseNSObj))
 	leaseNS := leaseNSObj.Name
-	user := applyRBAC(t, c, ns, leaseNS)
+	user, name := applyRBAC(t, c, ns, leaseNS)
+	// The ServiceAccount is the plugin's registered provider identity, and
+	// the controller acts as it, by name and UID.
+	uid, err := cen.RegisterPlugin(ctx, name)
+	must(t, err)
 
 	const password, clientPassword = "originator-secret", "client-secret"
 	local, recvAddr := bgptest.Loopback(t), bgptest.Loopback(t)
@@ -261,7 +272,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	must(t, probeLis.Close())
 
 	dir := shorttmp.Dir(t, "ctl") // unix socket paths are short
-	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user), "--namespace=" + ns, "--vni-range=2000-2099",
+	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user, uid), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s", "--address-fence-duration=3s",
 		"--health-probe-bind-address=" + probeAddr, "--provider-lease-namespace=" + leaseNS})
