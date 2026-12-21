@@ -330,7 +330,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		}
 	}
 
-	instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", "pool-a")
+	instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", centraltest.CellA())
 	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1.eth0", Labels: map[string]string{
@@ -340,7 +340,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
 			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: "web.e1", InstanceUID: instance, Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
-			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
+			CellRef:    centraltest.CellA(),
 		},
 	}
 	must(t, c.Create(ctx, na))

@@ -73,7 +73,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	c, o := v.c, &v.c.options
 	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Central's kubeconfig; empty uses the in-cluster config or $KUBECONFIG.")
 	fs.StringVar(&v.vnis, "vni-range", "10000-19999", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
-	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the MachinePools whose hosts run the agent.")
+	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the ComputeCells whose hosts run the agent.")
 	fs.IntVar(&v.fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
 	fs.StringVar(&o.Namespace, "namespace", controller.DefaultNamespace, "Namespace of the FabricSubjects and the leader-election Lease.")
 	fs.StringVar(&o.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Central namespace of the networkprovider's provider Lease (network-plugin.evpn.ectobase.dev): the core controller manager's --provider-lease-namespace, where central looks for it.")

@@ -668,7 +668,7 @@ func TestAHostLossCostsLinearWrites(t *testing.T) {
 }
 
 // TestARecoveryBackOnTheFencedHostEndsItsAddressFence (re-review P1):
-// after a PoolLost (no quarantine) the fenced Machines recover onto the
+// after a CellLost (no quarantine) the fenced Machines recover onto the
 // same host. A Commit above the subject's own fenced epoch on the fenced
 // node comes from that host's computelet after the Fence: the host lives, so
 // every address fence of the node ends, its route is originated, and the
@@ -678,7 +678,7 @@ func TestARecoveryBackOnTheFencedHostEndsItsAddressFence(t *testing.T) {
 	b, st, rec := newBackend(t)
 	commitOther := suppressedPair(t, b, rec) // m1 fenced with nodeA; m2's o1 held
 	third := &corev1alpha1.NetworkSubject{MachineId: "m3", Interface: "eth0"}
-	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: third, UpToEpoch: 1, Reason: "PoolLost", HostAddresses: []string{nodeA}})
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: third, UpToEpoch: 1, Reason: "CellLost", HostAddresses: []string{nodeA}})
 	must(t, err)
 	c := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:21", IP: "10.10.0.21", PrefixLen: 24, MTU: 1450}.Encode()
 	_, err = b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
@@ -690,7 +690,7 @@ func TestARecoveryBackOnTheFencedHostEndsItsAddressFence(t *testing.T) {
 	must(t, commitOther())
 	puts := st.puts
 	for _, s := range []*corev1alpha1.NetworkSubject{subj, third} {
-		_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: s, UpToEpoch: 1, Reason: "PoolLost", HostAddresses: []string{nodeA}})
+		_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: s, UpToEpoch: 1, Reason: "CellLost", HostAddresses: []string{nodeA}})
 		must(t, err)
 	}
 	if st.puts != puts {

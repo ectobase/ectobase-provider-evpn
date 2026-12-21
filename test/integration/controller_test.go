@@ -87,7 +87,7 @@ func must(t *testing.T, err error) {
 // on the Network blue.
 func grant(t *testing.T, ns, machine string, epoch int64, mode runtimev1alpha1.GrantMode) *runtimev1alpha1.NetworkAttachment {
 	t.Helper()
-	instance, err := centraltest.EnsureInstance(context.Background(), central.Client, ns, fmt.Sprintf("%s.e%d", machine, epoch), "pool-a")
+	instance, err := centraltest.EnsureInstance(context.Background(), central.Client, ns, fmt.Sprintf("%s.e%d", machine, epoch), centraltest.CellA())
 	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d.eth0", machine, epoch), Labels: map[string]string{
@@ -97,7 +97,7 @@ func grant(t *testing.T, ns, machine string, epoch int64, mode runtimev1alpha1.G
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
 			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
-			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
+			CellRef:    centraltest.CellA(),
 		},
 	}
 	must(t, central.Client.Create(context.Background(), na))

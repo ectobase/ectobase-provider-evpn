@@ -32,7 +32,7 @@ type Hooks struct {
 	Client client.Client
 	Reader client.Reader
 	// Fabric is the value of the evpn.ectobase.dev/fabric label of the
-	// MachinePools whose hosts run the agent.
+	// ComputeCells whose hosts run the agent.
 	Fabric string
 	// Machines tells whether a lease's Machine still wants it. Nil: none
 	// does, and a lease goes with its last grant.
@@ -44,7 +44,7 @@ type Hooks struct {
 	mu sync.Mutex
 }
 
-// Constrain: a MachinePool of the fabric, live migration allowed.
+// Constrain: a ComputeCell of the fabric, live migration allowed.
 func (h *Hooks) Constrain(context.Context, *runtimev1alpha1.NetworkAttachment) ([]metav1.LabelSelector, bool, error) {
 	return []metav1.LabelSelector{{MatchLabels: map[string]string{evpnv1alpha1.LabelFabric: h.Fabric}}}, true, nil
 }

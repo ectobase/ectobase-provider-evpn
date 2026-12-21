@@ -38,7 +38,7 @@ const (
 	// AnnotationLease marks a NetworkAddressClaim with the UID of the
 	// NetworkLease that uses it (Prepare binds a new lease's claims).
 	AnnotationLease = "evpn.ectobase.dev/lease-uid"
-	// LabelFabric selects the MachinePools whose hosts run the evpn agent:
+	// LabelFabric selects the ComputeCells whose hosts run the evpn agent:
 	// evpn.ectobase.dev/fabric=<fabric>.
 	LabelFabric = "evpn.ectobase.dev/fabric"
 	// FinalizerNetwork keeps a Network while a NetworkLease of it exists.

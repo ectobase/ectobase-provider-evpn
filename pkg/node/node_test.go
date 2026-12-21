@@ -458,7 +458,7 @@ func TestTheSweepLeavesATapInUse(t *testing.T) {
 
 func TestIdentityNamesThePluginItsFabricAndTAP(t *testing.T) {
 	if AttributeFabric != evpnv1alpha1.LabelFabric {
-		t.Fatalf("AttributeFabric = %q, want the pools' label %q", AttributeFabric, evpnv1alpha1.LabelFabric)
+		t.Fatalf("AttributeFabric = %q, want the cells' label %q", AttributeFabric, evpnv1alpha1.LabelFabric)
 	}
 	n, _ := newNode(t, t.TempDir(), dataplane.NewFake())
 	info, err := n.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})

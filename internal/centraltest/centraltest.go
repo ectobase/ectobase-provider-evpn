@@ -217,14 +217,20 @@ func centralKinds(s *runtime.Scheme) *runtime.Scheme {
 	return r
 }
 
+// CellA is the ComputeCell the tests commit instances and grants to, by
+// name and UID.
+func CellA() *runtimev1alpha1.CellObjectReference {
+	return &runtimev1alpha1.CellObjectReference{Name: "cell-a", UID: "cell-a-uid"}
+}
+
 // EnsureInstance returns the UID of the instance namespace/name on c,
 // creating it (Active, class "small", its Machine the name before ".e")
-// if there is none, and committing it to pool unless pool is empty or it
-// is committed already: central creates a grant only for an existing
-// instance (spec.instanceUID) and assigns it only to the pool its
+// if there is none, and committing it to cell unless cell is nil or it is
+// committed already: central creates a grant only for an existing
+// instance (spec.instanceUID) and assigns it only to the cell its
 // instance is committed to. Core's testenv.EnsureInstance, for plain Go
 // tests.
-func EnsureInstance(ctx context.Context, c client.Client, namespace, name, pool string) (types.UID, error) {
+func EnsureInstance(ctx context.Context, c client.Client, namespace, name string, cell *runtimev1alpha1.CellObjectReference) (types.UID, error) {
 	inst := &runtimev1alpha1.MachineInstance{}
 	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, inst)
 	if apierrors.IsNotFound(err) {
@@ -238,9 +244,7 @@ func EnsureInstance(ctx context.Context, c client.Client, namespace, name, pool 
 				Class:      runtimev1alpha1.InstanceClass{Name: "small"},
 			},
 		}
-		if pool != "" {
-			inst.Spec.PoolRef = &runtimev1alpha1.LocalObjectReference{Name: pool}
-		}
+		inst.Spec.CellRef = cell
 		if err := c.Create(ctx, inst); err != nil {
 			return "", fmt.Errorf("creating the instance %s/%s: %w", namespace, name, err)
 		}
@@ -249,10 +253,10 @@ func EnsureInstance(ctx context.Context, c client.Client, namespace, name, pool 
 	if err != nil {
 		return "", err
 	}
-	if pool != "" && inst.Spec.PoolRef == nil {
-		inst.Spec.PoolRef = &runtimev1alpha1.LocalObjectReference{Name: pool}
+	if cell != nil && inst.Spec.CellRef == nil {
+		inst.Spec.CellRef = cell
 		if err := c.Update(ctx, inst); err != nil {
-			return "", fmt.Errorf("committing the instance %s/%s to %s: %w", namespace, name, pool, err)
+			return "", fmt.Errorf("committing the instance %s/%s to %s: %w", namespace, name, cell.Name, err)
 		}
 	}
 	return inst.UID, nil

@@ -1,5 +1,5 @@
 # As the e2e suite deploys it: the controller and one reflector on
-# central's node (hostNetwork), the agents on the pool clusters' hosts.
+# central's node (hostNetwork), the agents on the cells' hosts.
 image:
   tag: e2e
 # Password Secrets made beforehand (kubectl create secret generic

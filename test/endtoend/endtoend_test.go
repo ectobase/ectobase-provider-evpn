@@ -610,7 +610,7 @@ func TestFabric(t *testing.T) {
 	})
 
 	stage("AddressFenceEndsWhenTheHostLives", func(t *testing.T) {
-		// A PoolLost-style return: hostA was not lost after all, and m3
+		// A CellLost-style return: hostA was not lost after all, and m3
 		// recovers back onto it at epoch 2 (its old VM and attachment gone,
 		// as when the host's pool returns). That Commit, above m3's fenced
 		// epoch on the fenced node, shows hostA alive: the address fence

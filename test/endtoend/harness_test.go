@@ -323,7 +323,7 @@ type vm struct {
 func grantFor(t *testing.T, m *vm, epoch int64, mode runtimev1alpha1.GrantMode) *runtimev1alpha1.NetworkAttachment {
 	t.Helper()
 	ctx := context.Background()
-	instance, err := centraltest.EnsureInstance(ctx, central.Client, m.ns, fmt.Sprintf("%s.e%d", m.name, epoch), "pool-a")
+	instance, err := centraltest.EnsureInstance(ctx, central.Client, m.ns, fmt.Sprintf("%s.e%d", m.name, epoch), centraltest.CellA())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func grantFor(t *testing.T, m *vm, epoch int64, mode runtimev1alpha1.GrantMode) 
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
 			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", m.name, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: m.network},
-			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
+			CellRef:    centraltest.CellA(),
 		},
 	}
 	if err := central.Client.Create(ctx, na); err != nil {

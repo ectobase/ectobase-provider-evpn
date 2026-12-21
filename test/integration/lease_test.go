@@ -41,7 +41,7 @@ func machineOn(t *testing.T, ns, name, network string) *computev1alpha1.Machine 
 // epoch.
 func machineGrant(t *testing.T, m *computev1alpha1.Machine, epoch int64, network string) *runtimev1alpha1.NetworkAttachment {
 	t.Helper()
-	instance, err := centraltest.EnsureInstance(context.Background(), central.Client, m.Namespace, fmt.Sprintf("%s.e%d", m.Name, epoch), "pool-a")
+	instance, err := centraltest.EnsureInstance(context.Background(), central.Client, m.Namespace, fmt.Sprintf("%s.e%d", m.Name, epoch), centraltest.CellA())
 	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: m.Namespace, Name: fmt.Sprintf("%s.e%d.eth0", m.Name, epoch), Labels: map[string]string{
@@ -51,7 +51,7 @@ func machineGrant(t *testing.T, m *computev1alpha1.Machine, epoch int64, network
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
 			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", m.Name, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: network},
-			PoolRef:    &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
+			CellRef:    centraltest.CellA(),
 		},
 	}
 	must(t, central.Client.Create(context.Background(), na))

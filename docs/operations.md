@@ -198,9 +198,9 @@ Two deployment models are supported. Either one is valid for each part:
      `--vtep-address` (see [Address fencing](#address-fencing));
    - keep the host's DHCP client and network manager away from `ecto*`,
      `br-*` and `vx-*` (for dhcpcd, use `denyinterfaces`).
-6. **Pools.** Label the MachinePools whose hosts run the agent
+6. **Cells.** Label the ComputeCells whose hosts run the agent
    `evpn.ectobase.dev/fabric=<--fabric>`: the controller's hooks keep
-   `evpn.ectobase.dev` grants on those pools.
+   `evpn.ectobase.dev` grants on those cells.
 7. **Network class.** Create a NetworkAttachmentClass whose `plugin` is
    `evpn.ectobase.dev`, with the selector
    `plugin.attributes["evpn.ectobase.dev/fabric"].string == "<--fabric>"`,
@@ -495,7 +495,7 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--router-id`** (required) is the speaker's BGP identifier.
 - **`--fabric-mtu`** (default 1500) is the underlay's MTU. A Network's MTU
   is at most this minus 50.
-- **`--fabric`** (default `default`) is the MachinePool label value.
+- **`--fabric`** (default `default`) is the ComputeCell label value.
 - **`--namespace`** (default `ectobase-evpn-system`) holds the
   FabricSubjects, the `FabricEpoch` and the Lease.
 - **`--provider-lease-namespace`** (default `ectobase-system`) holds the
@@ -531,7 +531,7 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   socket the computelet connects to.
 - **`--fabric`** (default `default`) is the fabric the host is on: the
   attribute `evpn.ectobase.dev/fabric` the agent advertises, which network
-  classes select by. Set it to the controller's `--fabric` (the pools'
+  classes select by. Set it to the controller's `--fabric` (the cells'
   label). A plain string of at most 64 characters, without an `int:`,
   `bool:` or `version:` prefix.
 - **`--state-dir`** (default `/var/lib/ectobase-evpn`) holds `node.json`.
@@ -564,7 +564,7 @@ the host ends its address fences. A live migration's target, or a new
 Machine, of a subject that was not fenced, placed on a cut-off host that
 core does not quarantine, is accepted and held like any other attachment
 there: after the switch-over it stays unrouted until the fence ends.
-This can happen after a `PoolLost` (its hosts get no `LostAt`, so no
+This can happen after a `CellLost` (its hosts get no `LostAt`, so no
 quarantine) or for a `HostLost` host between the end of core's
 quarantine (3 h from `LostAt`) and the end of the fence (3 h from the
 later Fence). A grant condition that shows the held state (rather than a
@@ -593,7 +593,7 @@ controller's log.
   fenced epoch) is committed on the fenced node. Its binding came from
   that host's computelet after the Fence, so the host runs, and **every**
   address fence of that node ends at once (log: `a host cut off by an
-  address fence is alive`). This is what happens after a `PoolLost`,
+  address fence is alive`). This is what happens after a `CellLost`,
   whose hosts are not quarantined and whose Machines recover back onto
   them, and after a `HostLost` whose host returns before
   `--address-fence-duration`; or
