@@ -49,16 +49,21 @@ func TestNetworkRuntimeConformance(t *testing.T) {
 	b, _, _ := realBackend(t)
 	conn := eritest.Serve(t, b.Register)
 	conformance.NetworkRuntime(t, conformance.NetworkRuntimeFixture{
-		Dial: eritest.Dialer(conn),
-		NewContext: func(t *testing.T, s *corev1alpha1.NetworkSubject) []byte {
-			h := sha256.Sum256([]byte(s.GetMachineId() + "/" + s.GetInterface()))
-			return evpncontext.Context{
-				VNI: 10001, MAC: fmt.Sprintf("02:ec:%02x:%02x:%02x:%02x", h[0], h[1], h[2], h[3]),
-				IP: fmt.Sprintf("10.%d.%d.%d", h[4], h[5], max(h[6], 2)), PrefixLen: 8, MTU: 1450,
-			}.Encode()
-		},
-		CallTimeout: 30 * time.Second,
+		Dial:          eritest.Dialer(conn),
+		NewContext:    func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return contextOf(s).Encode() },
+		SourceBinding: func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return bindingOf(nodeA, contextOf(s).MAC) },
+		TargetBinding: func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return bindingOf(nodeB, contextOf(s).MAC) },
+		CallTimeout:   30 * time.Second,
 	})
+}
+
+// contextOf is a grant context of s's own.
+func contextOf(s *corev1alpha1.NetworkSubject) evpncontext.Context {
+	h := sha256.Sum256([]byte(s.GetMachineId() + "/" + s.GetInterface()))
+	return evpncontext.Context{
+		VNI: 10001, MAC: fmt.Sprintf("02:ec:%02x:%02x:%02x:%02x", h[0], h[1], h[2], h[3]),
+		IP: fmt.Sprintf("10.%d.%d.%d", h[4], h[5], max(h[6], 2)), PrefixLen: 8, MTU: 1450,
+	}
 }
 
 // TestRoutesReachTheFabricAndSurviveARestart: a committed attachment's

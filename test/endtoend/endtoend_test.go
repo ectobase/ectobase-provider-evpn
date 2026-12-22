@@ -49,6 +49,7 @@ import (
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/node"
 )
 
@@ -101,8 +102,8 @@ func attach(t *testing.T, m *vm, h *host, na *runtimev1alpha1.NetworkAttachment,
 	atEnd(func() {
 		_, _ = h.nn.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: string(na.UID), Subject: subj, Epoch: na.Spec.Epoch})
 	})
-	if att.GetNode() != h.vtep || att.GetDevice().GetTap() == nil {
-		t.Fatalf("Attach on %s: %v, want a tap and node %s", h.name, att, h.vtep)
+	if b, err := evpncontext.DecodeBinding(att.GetBinding()); err != nil || b.VTEP.String() != h.vtep || b.MAC != att.GetMac() || att.GetDevice().GetTap() == nil {
+		t.Fatalf("Attach on %s: %v (%v), want a tap and a binding of its MAC to %s", h.name, att, err, h.vtep)
 	}
 	return att
 }
@@ -151,7 +152,7 @@ func start(t *testing.T, ns, name, network string, h *host) *vm {
 	m.mac = m.attached.GetMac()
 	m.ref = &machinev1alpha1.MachineRef{Id: unique(name), MachineId: m.uid, Epoch: 1}
 	create(t, h, m.ref, active, spec(m.attached, guestDisk(t)))
-	bind(t, m.grant, m.attached)
+	bind(t, m.grant, h, m.attached)
 	h.wait(t, m.ref.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
 	m.con = h.exec(t, m.ref)
 	m.con.waitFor(t, regexp.MustCompile(`ECTOBASE-GUEST-UP`), 0, 2*time.Minute)
@@ -491,7 +492,7 @@ func TestFabric(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bind(t, e2, att2)
+		bind(t, e2, b, att2)
 		wait := m2.con.pingInBackground(t, m1.ip, 150)
 		begin := time.Now()
 		if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1.ref, TargetEndpoint: prep.GetEndpoint(), AttemptId: attempt}); err != nil {
@@ -648,7 +649,7 @@ func TestFabric(t *testing.T) {
 		e2 := grantFor(t, m3, 2, runtimev1alpha1.GrantModeActive)
 		att := attach(t, m3, a, e2, active)
 		begin := time.Now()
-		bind(t, e2, att)
+		bind(t, e2, a, att)
 		eventually(t, "m3's epoch 2 committed on hostA", func() bool {
 			return c.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.CommittedEpoch == 2
 		})

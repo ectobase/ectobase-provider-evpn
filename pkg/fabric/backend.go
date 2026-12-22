@@ -456,8 +456,9 @@ func grantMode(m corev1alpha1.GrantMode) (subject.Mode, error) {
 	}
 }
 
-// Commit originates an attachment: its MAC/IP route from node, with the
-// context's VNI and IP and the request's mac, at its epoch.
+// Commit originates an attachment: its MAC/IP route from the VTEP its
+// host's agent plumbed it on, with that MAC (the binding), and the context's
+// VNI and IP, at its epoch.
 func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.CommitRequest) (*networkruntimev1alpha1.CommitResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -471,11 +472,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "Commit needs an attachment_id")
 	}
-	node, err := netip.ParseAddr(req.GetNode())
-	if err != nil || !node.Is4() {
-		return nil, status.Errorf(codes.InvalidArgument, "node %q is not an IPv4 VTEP address", req.GetNode())
-	}
-	mac, err := evpncontext.ParseMAC(req.GetMac())
+	binding, err := evpncontext.DecodeBinding(req.GetBinding())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -483,10 +480,13 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if binding.MAC != gctx.MAC {
+		return nil, status.Errorf(codes.InvalidArgument, "the binding has mac %s, and the grant's context %s", binding.MAC, gctx.MAC)
+	}
 	if req.GetEpoch() > math.MaxUint32 {
 		return nil, status.Errorf(codes.InvalidArgument, "epoch %d does not fit the MAC Mobility sequence number", req.GetEpoch())
 	}
-	want := evpnv1alpha1.FabricAttachment{ID: id, Epoch: req.GetEpoch(), Node: node.String(), MAC: mac, IP: gctx.IP, VNI: int32(gctx.VNI), Context: req.GetContext()}
+	want := evpnv1alpha1.FabricAttachment{ID: id, Epoch: req.GetEpoch(), Node: binding.VTEP.String(), MAC: binding.MAC, IP: gctx.IP, VNI: int32(gctx.VNI), Context: req.GetContext()}
 	alive := false
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
 		if a, ok := s.Attachments[id]; ok && a.Fenced {
@@ -506,7 +506,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 		}
 		if a, ok := s.Attachments[id]; ok {
 			if a.Epoch != want.Epoch || a.Node != want.Node || a.MAC != want.MAC || string(a.Context) != string(want.Context) {
-				return eristatus.Conflict("attachment %s is already committed with a different node, mac or context", id)
+				return eristatus.Conflict("attachment %s is already committed with a different epoch, binding or context", id)
 			}
 			liftRecovered(s)
 			return nil

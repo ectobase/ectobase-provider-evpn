@@ -125,7 +125,7 @@ func TestFenceIsEnforcedWhileAnAddIsRefused(t *testing.T) {
 	m2 := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
 	ctx2 := evpncontext.Context{VNI: 10001, MAC: mac2, IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
 	for i := range 2 {
-		_, err := b.Commit(ctx, &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: m2, Epoch: 1, Mode: active, Context: ctx2, Node: nodeB, Mac: mac2})
+		_, err := b.Commit(ctx, &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: m2, Epoch: 1, Mode: active, Context: ctx2, Binding: bindingOf(nodeB, mac2)})
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("Commit #%d of the refused route: %v, want Unavailable", i+1, err)
 		}

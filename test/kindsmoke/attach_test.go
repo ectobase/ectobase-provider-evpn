@@ -53,8 +53,8 @@ func TestAttachThroughTheChartsAgent(t *testing.T) {
 		t.Fatalf("Attach: %v", err)
 	}
 	tap := node.TapName("att-smoke")
-	if resp.GetNode() != vtep || resp.GetDevice().GetTap().GetName() != tap {
-		t.Fatalf("Attach = %v, want node %s and tap %s", resp, vtep, tap)
+	if b, err := evpncontext.DecodeBinding(resp.GetBinding()); err != nil || b.VTEP.String() != vtep || resp.GetDevice().GetTap().GetName() != tap {
+		t.Fatalf("Attach = %v, want VTEP %s and tap %s (%v)", resp, vtep, tap, err)
 	}
 	for _, name := range []string{tap, dataplane.BridgeName(7), "vx-7"} {
 		if _, err := netlink.LinkByName(name); err != nil {

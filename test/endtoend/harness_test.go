@@ -36,7 +36,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	machinev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/machine/v1alpha1"
 	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
@@ -327,13 +326,17 @@ func grantFor(t *testing.T, m *vm, epoch int64, mode runtimev1alpha1.GrantMode) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	plugin, err := central.PluginRef(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: m.ns, Name: fmt.Sprintf("%s.e%d.eth0", m.name, epoch), Labels: map[string]string{
 			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: m.name,
 			runtimev1alpha1.LabelMachineUID: m.uid, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", m.name, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
+			ClassName: "evpn", PluginRef: plugin, InstanceName: fmt.Sprintf("%s.e%d", m.name, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: m.network},
 			CellRef:    centraltest.CellA(),
 		},
@@ -347,14 +350,13 @@ func grantFor(t *testing.T, m *vm, epoch int64, mode runtimev1alpha1.GrantMode) 
 	return na
 }
 
-// bind reports the binding of na as the broker reflects it, and waits
-// until the provider committed it.
-func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, att *networkpluginv1alpha1.AttachResponse) {
+// bind reports that na was plumbed on h, with the binding its Attach
+// answered, as the broker reflects it, and waits until the provider
+// committed it.
+func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, h *host, att *networkpluginv1alpha1.AttachResponse) {
 	t.Helper()
 	ctx := context.Background()
-	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).
-		WithStatus(runtimeac.NetworkAttachmentStatus().WithBinding(runtimeac.NetworkBinding().WithNode(att.GetNode()).WithMac(att.GetMac()).WithEpoch(na.Spec.Epoch)))
-	if err := central.Client.Status().Apply(ctx, obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership); err != nil {
+	if err := central.Bind(ctx, na, h.name, att.GetBinding()); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, na.Name+" committed", func() bool {

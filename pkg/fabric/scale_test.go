@@ -24,7 +24,7 @@ func scaleCommit(b *Backend, i int) error {
 	c := evpncontext.Context{VNI: uint32(10000 + i%50), MAC: m, IP: ip, PrefixLen: 8, MTU: 1450}.Encode()
 	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
 		AttachmentId: fmt.Sprintf("a%d", i), Subject: &corev1alpha1.NetworkSubject{MachineId: fmt.Sprintf("m%d", i), Interface: "eth0"},
-		Epoch: 1, Mode: active, Context: c, Node: fmt.Sprintf("192.0.2.%d", 1+i%100), Mac: m,
+		Epoch: 1, Mode: active, Context: c, Binding: bindingOf(fmt.Sprintf("192.0.2.%d", 1+i%100), m),
 	})
 	return err
 }

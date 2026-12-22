@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -131,8 +132,19 @@ var (
 	active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
 	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
 	subj   = &corev1alpha1.NetworkSubject{MachineId: "m1", Interface: "eth0"}
-	gctx   = evpncontext.Context{VNI: 10001, MAC: mac, IP: "10.10.0.2", PrefixLen: 24, MTU: 1450}.Encode()
+	gctx   = gctxOf(mac)
 )
+
+// gctxOf is the grant context of an interface with mac.
+func gctxOf(mac string) []byte {
+	return evpncontext.Context{VNI: 10001, MAC: mac, IP: "10.10.0.2", PrefixLen: 24, MTU: 1450}.Encode()
+}
+
+// bindingOf is the binding the agent on node answers for an interface with
+// mac.
+func bindingOf(node, mac string) []byte {
+	return evpncontext.Binding{VTEP: netip.MustParseAddr(node), MAC: mac}.Encode()
+}
 
 func newBackend(t *testing.T) (*Backend, *countingStore, *recorder) {
 	t.Helper()
@@ -146,7 +158,7 @@ func newBackend(t *testing.T) (*Backend, *countingStore, *recorder) {
 
 func commit(b *Backend, id string, epoch int64, mode corev1alpha1.GrantMode, node string) error {
 	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: id, Subject: subj, Epoch: epoch, Mode: mode, Context: gctx, Node: node, Mac: mac,
+		AttachmentId: id, Subject: subj, Epoch: epoch, Mode: mode, Context: gctx, Binding: bindingOf(node, mac),
 	})
 	return err
 }
@@ -235,7 +247,7 @@ func TestFenceByHostAddress(t *testing.T) {
 	otherCtx := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
 	commitOther := func(id string, epoch int64, node string) error {
 		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-			AttachmentId: id, Subject: other, Epoch: epoch, Mode: active, Context: otherCtx, Node: node, Mac: "02:ec:00:00:00:02",
+			AttachmentId: id, Subject: other, Epoch: epoch, Mode: active, Context: otherCtx, Binding: bindingOf(node, "02:ec:00:00:00:02"),
 		})
 		return err
 	}
@@ -295,21 +307,31 @@ func TestRestartReoriginates(t *testing.T) {
 	}
 }
 
+// TestCommitValidates: a Commit the backend cannot take, a binding that does
+// not decode or has another MAC than the grant among them, is refused for
+// good, stores nothing and originates no route.
 func TestCommitValidates(t *testing.T) {
-	b, _, _ := newBackend(t)
+	b, st, rec := newBackend(t)
 	for name, req := range map[string]*networkruntimev1alpha1.CommitRequest{
-		"no subject":   {AttachmentId: "a", Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: mac},
-		"no id":        {Subject: subj, Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: mac},
-		"ipv6 node":    {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Node: "fd00::1", Mac: mac},
-		"bad mac":      {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Node: nodeA, Mac: "x"},
-		"bad context":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: []byte("{}"), Node: nodeA, Mac: mac},
-		"no mode":      {AttachmentId: "a", Subject: subj, Epoch: 1, Context: gctx, Node: nodeA, Mac: mac},
-		"epoch > 2^32": {AttachmentId: "a", Subject: subj, Epoch: 1 << 33, Mode: active, Context: gctx, Node: nodeA, Mac: mac},
+		"no subject":   {AttachmentId: "a", Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
+		"no id":        {Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
+		"ipv6 node":    {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf("fd00::1", mac)},
+		"bad mac":      {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, "x")},
+		"another mac":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, "02:ec:00:00:00:99")},
+		"no binding":   {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx},
+		"no evpn one":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: []byte("\x00\xff")},
+		"bad context":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: []byte("{}"), Binding: bindingOf(nodeA, mac)},
+		"no mode":      {AttachmentId: "a", Subject: subj, Epoch: 1, Context: gctx, Binding: bindingOf(nodeA, mac)},
+		"epoch > 2^32": {AttachmentId: "a", Subject: subj, Epoch: 1 << 33, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
 	} {
 		if _, err := b.Commit(context.Background(), req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("%s: %v, want InvalidArgument", name, err)
 		}
 	}
+	if st.puts != 0 {
+		t.Errorf("%d writes for refused Commits", st.puts)
+	}
+	expectRoutes(t, rec)
 }
 
 // TestARetriedVerbChecksTheSpeaker: a verb whose routes the speaker could
@@ -369,7 +391,7 @@ func TestAnAmbiguousPutIsReadBack(t *testing.T) {
 	st.Lose = errors.New("timeout")
 	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
 	otherCtx := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
-	otherReq := &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: otherCtx, Node: nodeA, Mac: "02:ec:00:00:00:02"}
+	otherReq := &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: otherCtx, Binding: bindingOf(nodeA, "02:ec:00:00:00:02")}
 	if _, err := b.Commit(context.Background(), otherReq); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Commit whose write was lost: %v, want Unavailable", err)
 	}
@@ -450,7 +472,7 @@ func TestNoVerbWhileNotLeading(t *testing.T) {
 	writer, err := New(context.Background(), Config{Store: st.MemoryStore, Originator: &recorder{}})
 	must(t, err)
 	_, err = writer.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: "o1", Subject: &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}, Epoch: 1, Mode: active, Node: nodeB, Mac: "02:ec:00:00:00:02",
+		AttachmentId: "o1", Subject: &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}, Epoch: 1, Mode: active, Binding: bindingOf(nodeB, "02:ec:00:00:00:02"),
 		Context: evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode(),
 	})
 	must(t, err)
@@ -480,7 +502,7 @@ func TestCommitRefusesAMACAnotherSubjectUses(t *testing.T) {
 	commitOther := func(machine, id string, vni uint32) error {
 		c := evpncontext.Context{VNI: vni, MAC: mac, IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
 		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"},
-			Epoch: 1, Mode: active, Context: c, Node: nodeB, Mac: mac})
+			Epoch: 1, Mode: active, Context: c, Binding: bindingOf(nodeB, mac)})
 		return err
 	}
 	if err := commitOther("m2", "o1", 10001); eristatus.Reason(err) != eristatus.ReasonConflict || !strings.HasPrefix(status.Convert(err).Message(), MACInUse+": ") {
@@ -505,7 +527,7 @@ func suppressedPair(t *testing.T, b *Backend, rec *recorder) (commitOther func()
 	otherCtx := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
 	commitOther = func() error {
 		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-			AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: otherCtx, Node: nodeA, Mac: "02:ec:00:00:00:02",
+			AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: otherCtx, Binding: bindingOf(nodeA, "02:ec:00:00:00:02"),
 		})
 		return err
 	}
@@ -526,7 +548,7 @@ func recoverOn(t *testing.T, b *Backend, s *corev1alpha1.NetworkSubject, mac str
 	t.Helper()
 	c := evpncontext.Context{VNI: 10001, MAC: mac, IP: "10.10.0.9", PrefixLen: 24, MTU: 1450}.Encode()
 	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: s.GetMachineId() + "-e2", Subject: s, Epoch: 2, Mode: active, Context: c, Node: nodeB, Mac: mac,
+		AttachmentId: s.GetMachineId() + "-e2", Subject: s, Epoch: 2, Mode: active, Context: c, Binding: bindingOf(nodeB, mac),
 	})
 	must(t, err)
 }
@@ -631,7 +653,7 @@ func TestAHostLossCostsLinearWrites(t *testing.T) {
 	for i := range n {
 		c := evpncontext.Context{VNI: 10001, MAC: fmt.Sprintf("02:ec:00:00:%02x:%02x", i>>8, i&0xff), IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}
 		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: fmt.Sprintf("a%d", i), Subject: subject(i),
-			Epoch: 1, Mode: active, Context: c.Encode(), Node: nodeA, Mac: c.MAC})
+			Epoch: 1, Mode: active, Context: c.Encode(), Binding: bindingOf(nodeA, c.MAC)})
 		must(t, err)
 	}
 	fence := func(i int) {
@@ -682,7 +704,7 @@ func TestARecoveryBackOnTheFencedHostEndsItsAddressFence(t *testing.T) {
 	must(t, err)
 	c := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:21", IP: "10.10.0.21", PrefixLen: 24, MTU: 1450}.Encode()
 	_, err = b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: "a2", Subject: subj, Epoch: 2, Mode: active, Context: c, Node: nodeA, Mac: "02:ec:00:00:00:21",
+		AttachmentId: "a2", Subject: subj, Epoch: 2, Mode: active, Context: c, Binding: bindingOf(nodeA, "02:ec:00:00:00:21"),
 	})
 	must(t, err)
 	recovered := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: nodeA, MAC: "02:ec:00:00:00:21", IP: "10.10.0.21", LocalPref: routes.PrefActive, Epoch: 2}

@@ -14,7 +14,7 @@ import (
 func commitOf(b *Backend, machine, id string, node string) error {
 	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
 		AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"},
-		Epoch: 1, Mode: active, Context: gctx, Node: node, Mac: "02:ec:00:00:00:" + id[len(id)-2:],
+		Epoch: 1, Mode: active, Context: gctxOf("02:ec:00:00:00:" + id[len(id)-2:]), Binding: bindingOf(node, "02:ec:00:00:00:"+id[len(id)-2:]),
 	})
 	return err
 }

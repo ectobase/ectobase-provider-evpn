@@ -43,13 +43,15 @@ func machineGrant(t *testing.T, m *computev1alpha1.Machine, epoch int64, network
 	t.Helper()
 	instance, err := centraltest.EnsureInstance(context.Background(), central.Client, m.Namespace, fmt.Sprintf("%s.e%d", m.Name, epoch), centraltest.CellA())
 	must(t, err)
+	plugin, err := central.PluginRef(context.Background())
+	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: m.Namespace, Name: fmt.Sprintf("%s.e%d.eth0", m.Name, epoch), Labels: map[string]string{
 			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: m.Name,
 			runtimev1alpha1.LabelMachineUID: string(m.UID), runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", m.Name, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
+			ClassName: "evpn", PluginRef: plugin, InstanceName: fmt.Sprintf("%s.e%d", m.Name, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: network},
 			CellRef:    centraltest.CellA(),
 		},

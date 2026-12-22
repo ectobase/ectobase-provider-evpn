@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"reflect"
 	"testing"
@@ -26,7 +27,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
@@ -89,13 +89,15 @@ func grant(t *testing.T, ns, machine string, epoch int64, mode runtimev1alpha1.G
 	t.Helper()
 	instance, err := centraltest.EnsureInstance(context.Background(), central.Client, ns, fmt.Sprintf("%s.e%d", machine, epoch), centraltest.CellA())
 	must(t, err)
+	plugin, err := central.PluginRef(context.Background())
+	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d.eth0", machine, epoch), Labels: map[string]string{
 			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: machine,
 			runtimev1alpha1.LabelMachineUID: "m-" + machine, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
+			ClassName: "evpn", PluginRef: plugin, InstanceName: fmt.Sprintf("%s.e%d", machine, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
 			CellRef:    centraltest.CellA(),
 		},
@@ -115,12 +117,20 @@ func readyContext(t *testing.T, na *runtimev1alpha1.NetworkAttachment) evpnconte
 	return c
 }
 
-// bind reports na's binding as the broker reflects it.
-func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, node, mac string) {
+// bind has na plumbed on the host with the VTEP vtep, as the broker
+// reflects it: the host is reported to evpn, and na bound there.
+func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, vtep, mac string) {
 	t.Helper()
-	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).
-		WithStatus(runtimeac.NetworkAttachmentStatus().WithBinding(runtimeac.NetworkBinding().WithNode(node).WithMac(mac).WithEpoch(na.Spec.Epoch)))
-	must(t, central.Client.Status().Apply(context.Background(), obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership))
+	hostReport(t, vtep)
+	must(t, central.Bind(context.Background(), na, "h-"+vtep, evpncontext.Binding{VTEP: netip.MustParseAddr(vtep), MAC: mac}.Encode()))
+}
+
+// hostReport is evpn's report on the host with the VTEP vtep.
+func hostReport(t *testing.T, vtep string) *runtimev1alpha1.HostProviderStatus {
+	t.Helper()
+	r, err := central.Report(context.Background(), "h-"+vtep, vtep)
+	must(t, err)
+	return r
 }
 
 func waitRoutes(t *testing.T, sp *speaker.Speaker, want []routes.Route) {

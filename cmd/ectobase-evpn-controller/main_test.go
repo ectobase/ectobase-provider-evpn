@@ -37,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
@@ -332,13 +331,15 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 
 	instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", centraltest.CellA())
 	must(t, err)
+	plugin, err := cen.PluginRef(ctx)
+	must(t, err)
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1.eth0", Labels: map[string]string{
 			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: "web",
 			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelEpoch: "1",
 		}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", Plugin: "evpn.ectobase.dev", InstanceName: "web.e1", InstanceUID: instance, Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
+			ClassName: "evpn", PluginRef: plugin, InstanceName: "web.e1", InstanceUID: instance, Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
 			CellRef:    centraltest.CellA(),
 		},
@@ -353,10 +354,9 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	if gctx.IP != "10.10.0.2" || gctx.VNI < 2000 || gctx.VNI > 2099 || gctx.MTU != 1450 {
 		t.Fatalf("context %+v", gctx)
 	}
-	// The broker reflects the host's binding.
-	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).
-		WithStatus(runtimeac.NetworkAttachmentStatus().WithBinding(runtimeac.NetworkBinding().WithNode("192.0.2.1").WithMac(gctx.MAC).WithEpoch(1)))
-	must(t, c.Status().Apply(ctx, obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership))
+	_, err = cen.Report(ctx, "h1", "192.0.2.1")
+	must(t, err)
+	must(t, cen.Bind(ctx, na, "h1", evpncontext.Binding{VTEP: netip.MustParseAddr("192.0.2.1"), MAC: gctx.MAC}.Encode()))
 	want := routes.Sorted(routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.1", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}}))
 	var got []routes.Route
 	eventually(t, "the grant's routes at the host", func() bool {

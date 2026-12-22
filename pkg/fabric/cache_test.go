@@ -102,7 +102,7 @@ func TestResyncReadsTheCache(t *testing.T) {
 	foreign := &Subject{MachineID: "foreign", Interface: "eth0"}
 	_, err = ow.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
 		AttachmentId: "f1", Subject: &corev1alpha1.NetworkSubject{MachineId: foreign.MachineID, Interface: "eth0"},
-		Epoch: 1, Mode: active, Context: gctx, Node: nodeB, Mac: "02:ec:00:00:00:99",
+		Epoch: 1, Mode: active, Context: gctxOf("02:ec:00:00:00:99"), Binding: bindingOf(nodeB, "02:ec:00:00:00:99"),
 	})
 	must(t, err)
 	want := route(nodeB, 1, routes.PrefActive)

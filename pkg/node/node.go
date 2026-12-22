@@ -6,8 +6,9 @@
 // attachment's lease by DHCP on it; Detach removes them, and the VNI's
 // devices with its last attachment; Promote is bookkeeping (the fabric
 // flips at the backend), except that a promoted attachment's MAC stops
-// getting fabric FDB entries here. Attach reports the host's VTEP address
-// as AttachResponse.node.
+// getting fabric FDB entries here. Attach answers the binding the backend
+// originates (evpncontext.Binding): the host's VTEP address and the
+// interface's MAC, both fixed for the attachment's life.
 package node
 
 import (
@@ -157,7 +158,7 @@ func New(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("node.json: %w", err)
 	}
 	if st.VTEP != "" && st.VTEP != cfg.VTEP.String() && len(st.Attachments) > 0 {
-		return nil, fmt.Errorf("node.json holds %d attachments plumbed with VTEP %s: VTEP %s would change their node, which stays for an attachment's life (ERI §7.6); detach them first", len(st.Attachments), st.VTEP, cfg.VTEP)
+		return nil, fmt.Errorf("node.json holds %d attachments plumbed with VTEP %s: VTEP %s would change their binding, which stays for an attachment's life (ERI §7.6); detach them first", len(st.Attachments), st.VTEP, cfg.VTEP)
 	}
 	ensured := map[uint32]bool{}
 	for _, id := range slices.Sorted(maps.Keys(st.Attachments)) {
@@ -249,7 +250,7 @@ func (n *Node) Locals() map[uint32][]dataplane.Local {
 	defer n.mu.Unlock()
 	out := map[uint32][]dataplane.Local{}
 	for _, a := range n.state.Attachments {
-		out[a.Context.VNI] = append(out[a.Context.VNI], dataplane.Local{MAC: a.MAC, Tap: a.Tap, Active: a.Active, Epoch: uint32(a.Epoch)})
+		out[a.Context.VNI] = append(out[a.Context.VNI], dataplane.Local{MAC: a.Context.MAC, Tap: a.Tap, Active: a.Active, Epoch: uint32(a.Epoch)})
 	}
 	return out
 }
@@ -263,7 +264,7 @@ func ServerMAC(vni uint32) net.HardwareAddr {
 
 // lease is a's DHCP lease.
 func lease(a Attachment) (dhcpd.Lease, error) {
-	hw, err := net.ParseMAC(a.MAC)
+	hw, err := net.ParseMAC(a.Context.MAC)
 	if err != nil {
 		return dhcpd.Lease{}, err
 	}
@@ -408,10 +409,10 @@ func (n *Node) commit(fn func(*State, *subject.Tracker) error) error {
 
 func (n *Node) response(a Attachment) *networkpluginv1alpha1.AttachResponse {
 	return &networkpluginv1alpha1.AttachResponse{
-		Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: a.Tap, Queues: uint32(a.Queues)}}},
-		Mac:    a.MAC,
-		Mtu:    a.Context.MTU,
-		Node:   n.cfg.VTEP.String(),
+		Device:  &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: a.Tap, Queues: uint32(a.Queues)}}},
+		Mac:     a.Context.MAC,
+		Mtu:     a.Context.MTU,
+		Binding: evpncontext.Binding{VTEP: n.cfg.VTEP, MAC: a.Context.MAC}.Encode(),
 	}
 }
 
@@ -437,15 +438,9 @@ func (n *Node) Attach(_ context.Context, req *networkpluginv1alpha1.AttachReques
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	mac := gctx.MAC
-	if req.GetMac() != "" {
-		if mac, err = evpncontext.ParseMAC(req.GetMac()); err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-	}
 	want := Attachment{
 		MachineID: req.GetSubject().GetMachineId(), Interface: req.GetSubject().GetInterface(), Epoch: req.GetEpoch(),
-		Active: mode == subject.Active, Context: gctx, MAC: mac, RequestContext: req.GetContext(), RequestMAC: req.GetMac(),
+		Active: mode == subject.Active, Context: gctx, RequestContext: req.GetContext(),
 		Tap: TapName(id), Queues: n.cfg.TapQueues,
 	}
 	n.mu.Lock()
@@ -463,15 +458,15 @@ func (n *Node) Attach(_ context.Context, req *networkpluginv1alpha1.AttachReques
 			return err
 		}
 		if old, ok := st.Attachments[id]; ok {
-			if old.Epoch != want.Epoch || string(old.RequestContext) != string(want.RequestContext) || old.RequestMAC != want.RequestMAC {
-				return eristatus.Conflict("attachment %s already exists with a different context or mac", id)
+			if old.Epoch != want.Epoch || string(old.RequestContext) != string(want.RequestContext) {
+				return eristatus.Conflict("attachment %s already exists with a different epoch or context", id)
 			}
 			a = old
 			return nil
 		}
 		for other, o := range st.Attachments {
-			if o.Context.VNI == want.Context.VNI && (o.MachineID != want.MachineID || o.Interface != want.Interface) && sameMAC(o.MAC, want.MAC) {
-				return eristatus.Conflict("mac %s is in use on VNI %d by attachment %s of subject %s/%s", want.MAC, want.Context.VNI, other, o.MachineID, o.Interface)
+			if o.Context.VNI == want.Context.VNI && (o.MachineID != want.MachineID || o.Interface != want.Interface) && o.Context.MAC == want.Context.MAC {
+				return eristatus.Conflict("mac %s is in use on VNI %d by attachment %s of subject %s/%s", want.Context.MAC, want.Context.VNI, other, o.MachineID, o.Interface)
 			}
 		}
 		a = want
@@ -576,12 +571,4 @@ func (n *Node) unplumb(id string, a Attachment) error {
 		}
 	}
 	return n.cfg.Dataplane.DeleteVNI(a.Context.VNI)
-}
-
-// sameMAC reports whether a and b are one Ethernet address, whatever
-// their spelling.
-func sameMAC(a, b string) bool {
-	x, errX := net.ParseMAC(a)
-	y, errY := net.ParseMAC(b)
-	return errX == nil && errY == nil && slices.Equal(x, y)
 }

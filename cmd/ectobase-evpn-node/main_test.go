@@ -159,7 +159,7 @@ func TestRunServesAndProgramsTheFabric(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.GetNode() != vtep || resp.GetDevice().GetTap().GetName() != node.TapName("att-1") {
+	if b, err := evpncontext.DecodeBinding(resp.GetBinding()); err != nil || b.VTEP.String() != vtep || resp.GetDevice().GetTap().GetName() != node.TapName("att-1") {
 		t.Fatalf("Attach = %v", resp)
 	}
 

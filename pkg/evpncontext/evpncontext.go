@@ -1,10 +1,11 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package evpncontext is the opaque grant context of an evpn network
-// attachment (NetworkAttachment status.context): what the controller's
-// Prepare returns, the agent's Attach plumbs and the backend's Commit
-// originates.
+// Package evpncontext holds what an evpn network attachment carries through
+// core, opaque to it: its grant's context (NetworkAttachment
+// status.context), which the controller's Prepare returns, the agent's
+// Attach plumbs and the backend's Commit originates, and its binding
+// (Binding), which Attach answers and Commit takes.
 package evpncontext
 
 import (
@@ -37,13 +38,17 @@ func (c Context) Encode() []byte {
 	return b
 }
 
-// Decode parses and validates a context.
+// Decode parses and validates a context. Its MAC is in the canonical form.
 func Decode(b []byte) (Context, error) {
 	var c Context
 	if err := json.Unmarshal(b, &c); err != nil {
 		return Context{}, fmt.Errorf("evpn context: %w", err)
 	}
-	return c, c.Validate()
+	if err := c.Validate(); err != nil {
+		return Context{}, err
+	}
+	c.MAC, _ = ParseMAC(c.MAC)
+	return c, nil
 }
 
 // Validate checks c.

@@ -131,7 +131,7 @@ func TestAttachPlumbsATapWithItsLease(t *testing.T) {
 	must(t, err)
 	want := &networkpluginv1alpha1.AttachResponse{
 		Device: &corev1alpha1.NetworkDevice{Kind: &corev1alpha1.NetworkDevice_Tap{Tap: &corev1alpha1.TapDevice{Name: TapName("att-1"), Queues: 2}}},
-		Mac:    gctx.MAC, Mtu: 1450, Node: "192.0.2.1",
+		Mac:    gctx.MAC, Mtu: 1450, Binding: []byte(`{"vtep":"192.0.2.1","mac":"02:ec:00:00:00:01"}`),
 	}
 	if !proto.Equal(resp, want) {
 		t.Fatalf("Attach = %v, want %v", resp, want)
@@ -153,9 +153,9 @@ func TestAttachPlumbsATapWithItsLease(t *testing.T) {
 		t.Fatalf("a repeated Attach: %v, %v", again, err)
 	}
 	other := attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE)
-	other.Mac = "02:ec:00:00:00:99"
+	withMAC(other, "02:ec:00:00:00:99")
 	if _, err := n.Attach(context.Background(), other); eristatus.Reason(err) != eristatus.ReasonConflict {
-		t.Fatalf("Attach with another mac: %v, want CONFLICT", err)
+		t.Fatalf("Attach with another context: %v, want CONFLICT", err)
 	}
 	vu := attachReq("att-2", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE)
 	vu.AcceptedDeviceKinds = []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER}
@@ -228,7 +228,7 @@ func TestRestartReadoptsAndSweeps(t *testing.T) {
 	}
 }
 
-// TestAnotherVTEPIsRefusedWhileAttached: an attachment's node is its
+// TestAnotherVTEPIsRefusedWhileAttached: an attachment's binding has its
 // host's VTEP for its whole life (ERI §7.6): a restart with another
 // --vtep-address is refused while attachments exist, and allowed once
 // they are gone.
@@ -258,6 +258,16 @@ func attachVNI(id string, vni uint32, machine string) *networkpluginv1alpha1.Att
 	c.MAC = fmt.Sprintf("02:ec:00:00:%02x:01", vni)
 	return &networkpluginv1alpha1.AttachRequest{AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"}, Epoch: 1,
 		Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Context: c.Encode(), AcceptedDeviceKinds: tapOK}
+}
+
+// withMAC gives req's context another MAC.
+func withMAC(req *networkpluginv1alpha1.AttachRequest, mac string) {
+	c, err := evpncontext.Decode(req.GetContext())
+	if err != nil {
+		panic(err)
+	}
+	c.MAC = mac
+	req.Context = c.Encode()
 }
 
 // failOn makes the Fake fail the calls named, until cleared.
@@ -376,7 +386,7 @@ func TestTapNameCollisionIsAConflict(t *testing.T) {
 	must(t, st.save(dir))
 	n, _ = newNode(t, dir, dataplane.NewFake())
 	req := attachVNI("a8", 7, "m8")
-	req.Mac = "02:ec:00:00:08:01" // not a7's: the tap name alone conflicts
+	withMAC(req, "02:ec:00:00:08:01") // not a7's: the tap name alone conflicts
 	if _, err := n.Attach(context.Background(), req); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("an attachment whose tap name another holds: %v, want CONFLICT", err)
 	}
@@ -397,7 +407,7 @@ func TestAttachRefusesAMACAnotherSubjectUsesHere(t *testing.T) {
 		t.Fatalf("Attach of a MAC another subject uses on the VNI: %v, want CONFLICT", err)
 	}
 	upper := attachVNI("u7", 7, "m9")
-	upper.Mac = "02:EC:00:00:07:01"
+	withMAC(upper, "02:EC:00:00:07:01")
 	if _, err := n.Attach(context.Background(), upper); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("Attach of the MAC in uppercase: %v, want CONFLICT", err)
 	}
@@ -405,7 +415,7 @@ func TestAttachRefusesAMACAnotherSubjectUsesHere(t *testing.T) {
 		t.Fatalf("the refused attachments were plumbed: %v", n.Locals())
 	}
 	elsewhere := attachVNI("o8", 8, "m10")
-	elsewhere.Mac = "02:ec:00:00:07:01"
+	withMAC(elsewhere, "02:ec:00:00:07:01")
 	_, err = n.Attach(context.Background(), elsewhere)
 	must(t, err)
 	same := attachVNI("a7-target", 7, "m7")

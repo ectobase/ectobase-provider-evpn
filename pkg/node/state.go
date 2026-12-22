@@ -27,16 +27,12 @@ type Attachment struct {
 	Epoch     int64  `json:"epoch"`
 	// Active: attached ACTIVE, or promoted since.
 	Active bool `json:"active"`
-	// Context is the grant's; MAC the interface's (the request's, or the
-	// context's).
-	Context evpncontext.Context `json:"context"`
-	MAC     string              `json:"mac"`
-	// Request is the Attach request's identity, for telling a repeated
-	// Attach from a changed one: its context and requested mac.
-	RequestContext []byte `json:"requestContext"`
-	RequestMAC     string `json:"requestMac,omitempty"`
-	Tap            string `json:"tap"`
-	Queues         int    `json:"queues"`
+	// Context is the grant's, and RequestContext its bytes, which tell a
+	// repeated Attach from a changed one.
+	Context        evpncontext.Context `json:"context"`
+	RequestContext []byte              `json:"requestContext"`
+	Tap            string              `json:"tap"`
+	Queues         int                 `json:"queues"`
 }
 
 // Released is a detached attachment, kept so that a Promote of it stays a
@@ -50,8 +46,8 @@ type Released struct {
 // State is node.json: what the agent restores after a restart.
 type State struct {
 	Version int `json:"version"`
-	// VTEP is the address the attachments were plumbed with: their node,
-	// which must not change for their life (ERI §7.6).
+	// VTEP is the address the attachments were plumbed with: it is in their
+	// bindings, which must not change for their life (ERI §7.6).
 	VTEP        string                          `json:"vtep,omitempty"`
 	Attachments map[string]Attachment           `json:"attachments,omitempty"`
 	Released    map[string]Released             `json:"released,omitempty"`
