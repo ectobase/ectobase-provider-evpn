@@ -195,3 +195,19 @@ func TestCommitOnlyOnTheHostsOwnVTEP(t *testing.T) {
 		t.Fatalf("routes %+v", rec.routes())
 	}
 }
+
+// TestAFenceNeedsAReflector: a Fence with no reflector connected is
+// recorded, but Unavailable, which core retries: the hosts still have the
+// routes it withdrew. With a reflector back, it is OK.
+func TestAFenceNeedsAReflector(t *testing.T) {
+	b, _, rec := newBackend(t)
+	must(t, commit(b, "a1", 1, active, nodeA))
+	rec.down = true
+	if err := lost(b, subj, 1, nodeA); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Fence without a reflector: %v, want Unavailable", err)
+	}
+	expectRoutes(t, rec)
+	expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], runtimev1alpha1.ReasonOutstandingHostFence)
+	rec.down = false
+	must(t, lost(b, subj, 1, nodeA))
+}

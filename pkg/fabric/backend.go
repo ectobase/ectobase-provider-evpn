@@ -617,7 +617,8 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 // An OK with host_addresses says that the lost host is cut off. So when the
 // subject was committed on nodes and none of them is among the addresses,
 // the Fence does all of the above and fails (missed): core shows the
-// message, retries, and does not recover the Machine meanwhile.
+// message, retries, and does not recover the Machine meanwhile. Nor is it OK
+// while no route reflector is connected: the withdrawals reach no host.
 func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRequest) (*networkruntimev1alpha1.FenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -662,6 +663,12 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 	}
 	if err != nil {
 		return nil, err
+	}
+	switch connected, err := b.cfg.Originator.Connected(ctx); {
+	case err != nil:
+		return nil, status.Errorf(codes.Unavailable, "the fence is recorded; reading the speaker's sessions: %v", err)
+	case !connected:
+		return nil, status.Error(codes.Unavailable, "the fence is recorded, but no route reflector is connected to take the withdrawals")
 	}
 	return &networkruntimev1alpha1.FenceResponse{}, nil
 }

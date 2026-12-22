@@ -36,9 +36,18 @@ func realBackend(t *testing.T) (*Backend, *CRDStore, *speaker.Speaker) {
 	start := func(local string) *speaker.Speaker {
 		return bgptest.Speaker(t, speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
 	}
-	b, err := New(context.Background(), Config{Store: store, Originator: start(backendAddr)})
+	sp := start(backendAddr)
+	b, err := New(context.Background(), Config{Store: store, Originator: sp})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// A Fence is enforced only with a reflector connected.
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if up, err := sp.Connected(context.Background()); err != nil || time.Now().After(deadline) {
+			t.Fatalf("no session to the reflector: %v", err)
+		} else if up {
+			break
+		}
 	}
 	return b, store, start(bgptest.Loopback(t))
 }
