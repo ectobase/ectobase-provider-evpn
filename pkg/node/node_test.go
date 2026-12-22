@@ -228,6 +228,65 @@ func TestRestartReadoptsAndSweeps(t *testing.T) {
 	}
 }
 
+// TestTheBindingStaysTheSame: every Attach of an attachment answers the
+// binding of the first, byte by byte: a retry, one after a restart, and one
+// after it was promoted and another attachment came and went.
+func TestTheBindingStaysTheSame(t *testing.T) {
+	dir, dp := t.TempDir(), dataplane.NewFake()
+	n, _ := newNode(t, dir, dp)
+	req := attachReq("att-2", 2, corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET)
+	first, err := n.Attach(context.Background(), req)
+	must(t, err)
+	if b, err := evpncontext.DecodeBinding(first.GetBinding()); err != nil || b != (evpncontext.Binding{VTEP: vtep, MAC: gctx.MAC}) {
+		t.Fatalf("binding %+v, %v", b, err)
+	}
+	same := func(when string) {
+		t.Helper()
+		again, err := n.Attach(context.Background(), req)
+		if err != nil || !bytes.Equal(again.GetBinding(), first.GetBinding()) {
+			t.Fatalf("Attach %s: binding %q, %v, want %q", when, again.GetBinding(), err, first.GetBinding())
+		}
+	}
+	same("repeated")
+	n.Close()
+	n, _ = newNode(t, dir, dp)
+	same("after a restart")
+	other := attachReq("other", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE)
+	other.Subject = &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
+	withMAC(other, "02:ec:00:00:00:99")
+	_, err = n.Attach(context.Background(), other)
+	must(t, err)
+	_, err = n.Promote(context.Background(), &networkpluginv1alpha1.PromoteRequest{AttachmentId: "att-2", Subject: subj, Epoch: 2})
+	must(t, err)
+	_, err = n.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: "other", Subject: other.Subject, Epoch: 1})
+	must(t, err)
+	n.Close()
+	n, _ = newNode(t, dir, dp)
+	same("after its promotion and a restart")
+}
+
+// TestADelayedAttachStaysRefused: a Detach that overtook its Attach wins,
+// also for a subject the agent never saw, and after a restart (the
+// safe-retry capability).
+func TestADelayedAttachStaysRefused(t *testing.T) {
+	dir, dp := t.TempDir(), dataplane.NewFake()
+	n, _ := newNode(t, dir, dp)
+	_, err := n.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: "att-1", Subject: subj, Epoch: 1})
+	must(t, err)
+	for _, when := range []string{"at once", "after a restart"} {
+		if _, err := n.Attach(context.Background(), attachReq("att-1", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE)); err == nil {
+			t.Fatalf("an Attach its Detach overtook was accepted %s", when)
+		}
+		n.Close()
+		n, _ = newNode(t, dir, dp)
+	}
+	if taps, _ := dp.Taps(); len(taps) != 0 {
+		t.Fatalf("taps %v", taps)
+	}
+	_, err = n.Attach(context.Background(), attachReq("att-1b", 1, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
+	must(t, err)
+}
+
 // TestAnotherVTEPIsRefusedWhileAttached: an attachment's binding has its
 // host's VTEP for its whole life (ERI §7.6): a restart with another
 // --vtep-address is refused while attachments exist, and allowed once
@@ -481,6 +540,9 @@ func TestIdentityNamesThePluginItsFabricAndTAP(t *testing.T) {
 	}
 	if p.Name != "evpn.ectobase.dev" || !slices.Equal(p.DeviceKinds, []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP}) {
 		t.Fatalf("plugin %+v", p)
+	}
+	if !capability.SafeRetries(info.GetCapabilities(), capability.SafeRetryAttach) {
+		t.Fatalf("capabilities %v: Attach is safe to retry", info.GetCapabilities())
 	}
 	if v := p.Attributes[evpnv1alpha1.LabelFabric]; v.String == nil || *v.String != "default" {
 		t.Fatalf("fabric attribute %+v, want the configured fabric (default)", v)

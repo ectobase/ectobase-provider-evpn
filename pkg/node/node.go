@@ -147,9 +147,12 @@ func New(cfg Config) (*Node, error) {
 		identity: identity.Server{
 			Services: []string{networkpluginv1alpha1.NetworkPlugin_ServiceDesc.ServiceName},
 			// The plugin's device kinds and typed attributes: it plumbs tap
-			// devices on its fabric.
+			// devices on its fabric. An Attach may be repeated: an attachment
+			// and a detached id's tombstone are in node.json before either is
+			// answered.
 			Capabilities: map[string]string{
 				capability.DeviceKinds: corev1alpha1.DeviceKind_DEVICE_KIND_TAP.String(),
+				capability.SafeRetry:   capability.SafeRetryAttach,
 				AttributeFabric:        cfg.Fabric,
 			},
 		},
@@ -525,9 +528,10 @@ func (n *Node) Promote(_ context.Context, req *networkpluginv1alpha1.PromoteRequ
 
 // Detach removes the attachment's tap and DHCP server, and its VNI's
 // devices with the VNI's last attachment, and then forgets it: a Detach
-// that fails keeps the attachment, and its retry deletes again. Like every
-// cleanup verb it never fails, but for the kernel refusing or the state not
-// being saved.
+// that fails keeps the attachment, and its retry deletes again. An id it
+// never saw it tombstones: an Attach the Detach overtook is refused, after
+// a restart too. Like every cleanup verb it never fails, but for the kernel
+// refusing or the state not being saved.
 func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachRequest) (*networkpluginv1alpha1.DetachResponse, error) {
 	id := req.GetAttachmentId()
 	n.mu.Lock()
@@ -543,7 +547,7 @@ func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachReques
 			delete(st.Attachments, id)
 			st.Released[id] = Released{MachineID: a.MachineID, Interface: a.Interface, Epoch: a.Epoch}
 		} else if key, err := subjectKey(req.GetSubject()); err == nil {
-			t.Release(key, id)
+			t.Tombstone(key, id)
 		}
 		return nil
 	})

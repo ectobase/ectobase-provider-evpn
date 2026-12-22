@@ -7,6 +7,7 @@ package identity
 
 import (
 	"context"
+	"crypto/rand"
 	"maps"
 	"slices"
 
@@ -17,6 +18,10 @@ import (
 
 // ContractVersion is the ERI contract version the provider implements.
 const ContractVersion = "v1alpha1"
+
+// instanceID names this process: random at every start, and the same on
+// every endpoint it serves, so core tells a restart from a reconnect.
+var instanceID = rand.Text()
 
 // Server is an Identity server.
 type Server struct {
@@ -37,12 +42,10 @@ func (s *Server) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*id
 		Services:        slices.Clone(s.Services),
 		Capabilities:    maps.Clone(s.Capabilities),
 		ContractVersion: ContractVersion,
+		InstanceId:      instanceID,
 	}, nil
 }
 
 func (s *Server) Probe(ctx context.Context, _ *identityv1alpha1.ProbeRequest) (*identityv1alpha1.ProbeResponse, error) {
-	if s.Ready != nil && s.Ready(ctx) != nil {
-		return &identityv1alpha1.ProbeResponse{Ready: false}, nil
-	}
-	return &identityv1alpha1.ProbeResponse{Ready: true}, nil
+	return &identityv1alpha1.ProbeResponse{Ready: s.Ready == nil || s.Ready(ctx) == nil, InstanceId: instanceID}, nil
 }
