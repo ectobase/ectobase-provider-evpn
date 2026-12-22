@@ -486,14 +486,15 @@ func TestFabric(t *testing.T) {
 		ref2 := &machinev1alpha1.MachineRef{Id: unique("m1"), MachineId: m1.uid, Epoch: 2}
 		create(t, b, ref2, target, spec(att2, guestDisk(t)))
 		b.wait(t, ref2.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
-		prep, err := b.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: ref2})
+		attempt := unique("attempt")
+		prep, err := b.mr.PrepareMigration(ctx, &machinev1alpha1.PrepareMigrationRequest{Ref: ref2, AttemptId: attempt})
 		if err != nil {
 			t.Fatal(err)
 		}
 		bind(t, e2, att2)
 		wait := m2.con.pingInBackground(t, m1.ip, 150)
 		begin := time.Now()
-		if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1.ref, TargetEndpoint: prep.GetEndpoint(), AttemptId: unique("attempt")}); err != nil {
+		if _, err := a.mr.Migrate(ctx, &machinev1alpha1.MigrateRequest{Ref: m1.ref, TargetEndpoint: prep.GetEndpoint(), AttemptId: attempt}); err != nil {
 			t.Fatal(err)
 		}
 		moved := a.wait(t, m1.ref.Id, "a terminal migration phase", func(m *machinev1alpha1.Machine) bool {
@@ -503,14 +504,21 @@ func TestFabric(t *testing.T) {
 		if moved.GetMigration().GetPhase() != machinev1alpha1.MigrationPhase_MIGRATION_PHASE_SUCCEEDED {
 			t.Fatalf("the live migration: %v", moved.GetMigration())
 		}
-		t.Logf("the live migration succeeded after %s", time.Since(begin).Round(time.Millisecond))
-		// The switch-over, as the computelet and the lifecycle controller do it.
-		if _, err := b.nn.Promote(ctx, &networkpluginv1alpha1.PromoteRequest{AttachmentId: string(e2.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 2}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: ref2}); err != nil {
-			t.Fatal(err)
-		}
+		succeeded := time.Now()
+		t.Logf("the live migration succeeded after %s", succeeded.Sub(begin).Round(time.Millisecond))
+		// Received paused (the runtime's paused receive), and not announced
+		// (design §4.22.2, spec #57): the target's route stays at the
+		// target's preference, so hostB still sends m1's MAC to hostA
+		// until the promotion.
+		b.wait(t, ref2.Id, "PAUSED", isState(machinev1alpha1.MachineState_MACHINE_STATE_PAUSED))
+		b.waitFDB(t, "m1's MAC towards hostA before the promotion", func(l []string) bool {
+			return containsAny(l, m1.mac+" dev vx-") && containsAny(l, "dst "+a.vtep)
+		})
+		// The switch-over in core's order (design §4.22.2, §4.24): the
+		// lifecycle controller turns the target's grant Active and the
+		// networkprovider promotes it (NetworkRuntime.Promote: the route
+		// at the active preference), then the computelet promotes the
+		// interface on the host, then the runtime resumes the guest.
 		eventually(t, "the switch-over", func() bool {
 			if c.Get(ctx, client.ObjectKeyFromObject(e2), e2) != nil {
 				return false
@@ -521,6 +529,19 @@ func TestFabric(t *testing.T) {
 		eventually(t, "the target promoted", func() bool {
 			return c.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.PromotedEpoch == 2
 		})
+		announced := time.Now()
+		a.waitFDB(t, "m1's MAC towards hostB once the target's route is promoted", func(l []string) bool {
+			return containsAny(l, m1.mac+" dev vx-") && containsAny(l, "dst "+b.vtep)
+		})
+		if _, err := b.nn.Promote(ctx, &networkpluginv1alpha1.PromoteRequest{AttachmentId: string(e2.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: ref2, AttemptId: attempt}); err != nil {
+			t.Fatal(err)
+		}
+		b.wait(t, ref2.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
+		t.Logf("the switch-over: route promoted %s after SUCCEEDED, the guest running %s after it",
+			announced.Sub(succeeded).Round(time.Millisecond), time.Since(succeeded).Round(time.Millisecond))
 		if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1.ref}); err != nil {
 			t.Fatal(err)
 		}
