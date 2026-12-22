@@ -7,6 +7,10 @@
 // It runs against central's kube-apiserver, where the operator applied
 // config/crd/bases and the permissions of
 // deploy/rbac/ectobase-evpn-controller.yaml.
+//
+// ectobase-evpn-controller --register=SERVICEACCOUNT instead registers that
+// ServiceAccount as the provider's identity and exits. An installer (the
+// chart's install hook) runs it: central lets no provider register itself.
 package main
 
 import (
@@ -26,6 +30,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 
@@ -42,6 +47,9 @@ type config struct {
 	kubeconfig string
 	options    controller.Options
 	level      slog.Level
+	// register, when set, is the ServiceAccount to register instead of
+	// running the controller.
+	register string
 }
 
 // parseVNIRange parses FIRST-LAST.
@@ -72,6 +80,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	v := &flagValues{c: &config{}}
 	c, o := v.c, &v.c.options
 	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Central's kubeconfig; empty uses the in-cluster config or $KUBECONFIG.")
+	fs.StringVar(&c.register, "register", "", "Register this ServiceAccount of central's namespace "+runtimev1alpha1.ProviderNamespace+" as the provider's identity, on the NetworkPlugin "+controller.DefaultPlugin+", and exit. Needs no other flag but --kubeconfig.")
 	fs.StringVar(&v.vnis, "vni-range", "10000-19999", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
 	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the ComputeCells whose hosts run the agent.")
 	fs.IntVar(&v.fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
@@ -88,7 +97,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.UintVar(&v.ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&o.RuntimeEndpoint, "runtime-endpoint", controller.DefaultRuntimeEndpoint, "Unix socket of the in-process NetworkRuntime backend.")
 	fs.DurationVar(&o.ResyncInterval, "resync-interval", 10*time.Second, "How often grants are committed again and the routes synced.")
-	fs.DurationVar(&o.AddressFenceDuration, "address-fence-duration", controller.DefaultAddressFenceDuration, "How long a Fence with host addresses cuts off the attachments of other Machines on those hosts, at most: they come back once every Machine whose Fence carried the address is unfenced, or this long after the last such Fence.")
+	fs.DurationVar(&o.AddressFenceDuration, "address-fence-duration", controller.DefaultAddressFenceDuration, "How long a Fence with host addresses cuts off every attachment on those hosts, at most: until each Machine whose Fence carried the address recovered and is unfenced, a fenced Machine's next epoch shows the host alive, or this long after the Fence. No Machine is placed on the host meanwhile.")
 	fs.DurationVar(&o.CollectInterval, "collect-interval", controller.DefaultCollectInterval, "How often leases without grants and the backend's subjects are checked against the Machines, and those of gone Machines deleted.")
 	fs.BoolVar(&v.leaderElect, "leader-elect", true, "Elect a leader: only it runs the speaker, the backend and the networkprovider.")
 	fs.StringVar(&o.MetricsBindAddress, "metrics-bind-address", "0", "Metrics address; 0 disables them.")
@@ -103,6 +112,9 @@ func parseFlags(args []string) (*config, error) {
 		return nil, err
 	}
 	c, o := v.c, &v.c.options
+	if c.register != "" {
+		return c, nil
+	}
 	vnis, passwordFile, rrs := v.vnis, v.passwordFile, v.rrs
 	asn, grt, hold, keepalive, ttlHops := v.asn, v.grt, v.hold, v.keepalive, v.ttlHops
 	fabricMTU, leaderElect := v.fabricMTU, v.leaderElect
@@ -161,7 +173,7 @@ func main() { os.Exit(runMain(os.Args[1:])) }
 func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-19999] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-19999] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …\n       ectobase-evpn-controller --register=SERVICEACCOUNT [--kubeconfig=PATH]")
 		return 0
 	}
 	if err != nil {
@@ -174,11 +186,40 @@ func runMain(args []string) int {
 		log.Error("loading central's kubeconfig", "error", err)
 		return 1
 	}
+	if c.register != "" {
+		if err := register(c, log); err != nil {
+			log.Error("registering the provider", "error", err)
+			return 1
+		}
+		return 0
+	}
 	if err := run(ctrl.SetupSignalHandler(), c, log); err != nil {
 		log.Error("running the controller", "error", err)
 		return 1
 	}
 	return 0
+}
+
+// registerTimeout bounds register; the Job that runs it tries again.
+const registerTimeout = time.Minute
+
+// register registers the ServiceAccount c.register as the provider.
+func register(c *config, log *slog.Logger) error {
+	cfg, err := restConfig(c.kubeconfig)
+	if err != nil {
+		return fmt.Errorf("loading central's kubeconfig: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), registerTimeout)
+	defer cancel()
+	cl, err := client.New(cfg, client.Options{Scheme: controller.Scheme()})
+	if err != nil {
+		return err
+	}
+	if err := controller.RegisterPlugin(ctx, cl, c.register); err != nil {
+		return err
+	}
+	log.Info("registered the provider", "plugin", controller.DefaultPlugin, "serviceAccount", c.register)
+	return nil
 }
 
 // run runs the controller against central until ctx ends or it loses its

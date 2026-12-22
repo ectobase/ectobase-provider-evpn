@@ -6,7 +6,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -29,18 +28,19 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	networkingv1alpha1 "github.com/ectobase/ectobase/api/networking/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
 	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/charttest"
 	"github.com/ectobase/ectobase-provider-evpn/internal/shorttmp"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
@@ -168,56 +168,20 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// applyRBAC creates deploy/rbac/ectobase-evpn-controller.yaml's objects
-// with ns in place of its namespace and leaseNS in place of the provider
-// Lease's, and returns its ServiceAccount's user and name.
-func applyRBAC(t *testing.T, c client.Client, ns, leaseNS string) (user, name string) {
-	t.Helper()
-	// The ServiceAccount's namespace, central's providers' namespace.
-	if err := c.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.ProviderNamespace}}); err != nil && !apierrors.IsAlreadyExists(err) {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile("../../deploy/rbac/ectobase-evpn-controller.yaml")
-	must(t, err)
-	b = bytes.ReplaceAll(b, []byte(controller.DefaultNamespace), []byte(ns))
-	b = bytes.ReplaceAll(b, []byte(runtimev1alpha1.DefaultProviderLeaseNamespace), []byte(leaseNS))
-	d := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(b), 4096)
-	var sa, saName string
-	for {
-		u := &unstructured.Unstructured{}
-		if err := d.Decode(&u.Object); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		if len(u.Object) == 0 {
-			continue
-		}
-		if u.GetKind() == "ClusterRole" || u.GetKind() == "ClusterRoleBinding" {
-			u.SetName(u.GetName() + "-" + ns) // cluster-scoped: one per test
-			if ref, ok := u.Object["roleRef"].(map[string]any); ok && ref["kind"] == "ClusterRole" {
-				ref["name"] = fmt.Sprint(ref["name"]) + "-" + ns
-			}
-		}
-		if u.GetKind() == "ServiceAccount" {
-			sa = "system:serviceaccount:" + u.GetNamespace() + ":" + u.GetName()
-			saName = u.GetName()
-		}
-		must(t, c.Create(context.Background(), u))
-	}
-	if sa == "" {
-		t.Fatal("the RBAC manifest has no ServiceAccount")
-	}
-	return sa, saName
-}
-
 // kubeconfig writes a kubeconfig of central that acts as user with uid.
 func kubeconfig(t *testing.T, cen *centraltest.Central, user string, uid types.UID) string {
 	t.Helper()
 	cfg := cen.Config
+	return kubeconfigOf(t, cfg, clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user, ImpersonateUID: string(uid)})
+}
+
+// kubeconfigOf writes a kubeconfig of cfg's cluster that authenticates as
+// auth.
+func kubeconfigOf(t *testing.T, cfg *rest.Config, auth clientcmdapi.AuthInfo) string {
+	t.Helper()
 	kc := clientcmdapi.NewConfig()
 	kc.Clusters["central"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
-	kc.AuthInfos["controller"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user, ImpersonateUID: string(uid)}
+	kc.AuthInfos["controller"] = &auth
 	kc.Contexts["central"] = &clientcmdapi.Context{Cluster: "central", AuthInfo: "controller"}
 	kc.CurrentContext = "central"
 	p := filepath.Join(t.TempDir(), "kubeconfig")
@@ -225,29 +189,82 @@ func kubeconfig(t *testing.T, cen *centraltest.Central, user string, uid types.U
 	return p
 }
 
+// TestRegisterKeepsThePlugin runs --register as the chart's Job does, with
+// the permissions the chart gives it: at the install it creates the
+// NetworkPlugin; at an upgrade, and when the controller's ServiceAccount was
+// made anew, the NetworkPlugin keeps its UID, which every grant names, and
+// names the ServiceAccount there is.
+func TestRegisterKeepsThePlugin(t *testing.T) {
+	cen := startCentral(t)
+	c, ctx := cen.Client, context.Background()
+	must(t, cen.ApplyCoreProviders(ctx))
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: charttest.Namespace}}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
+	const registrar, identity = charttest.Release + "-register", charttest.Release + "-controller"
+	for _, o := range charttest.Render(t, charttest.Chart, charttest.Required...) {
+		if k := o.GetKind(); o.GetName() == registrar && k != "Job" || o.GetName() == identity && k == "ServiceAccount" {
+			must(t, c.Create(ctx, o))
+		}
+	}
+	cfg, err := cen.As(ctx, charttest.Namespace, registrar)
+	must(t, err)
+	kc := kubeconfigOf(t, cfg, clientcmdapi.AuthInfo{Token: cfg.BearerToken})
+
+	if err := c.Delete(ctx, &networkingv1alpha1.NetworkPlugin{ObjectMeta: metav1.ObjectMeta{Name: controller.DefaultPlugin}}); client.IgnoreNotFound(err) != nil {
+		t.Fatal(err) // another test's
+	}
+	var first types.UID
+	for _, when := range []string{"install", "upgrade", "reinstall"} {
+		sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: runtimev1alpha1.ProviderNamespace, Name: identity}}
+		if when == "reinstall" {
+			must(t, c.Delete(ctx, sa))
+			sa.ResourceVersion, sa.UID = "", ""
+			must(t, c.Create(ctx, sa))
+		}
+		must(t, c.Get(ctx, client.ObjectKeyFromObject(sa), sa))
+		if code := runMain([]string{"--register=" + identity, "--kubeconfig=" + kc}); code != 0 {
+			t.Fatalf("%s: --register exits %d", when, code)
+		}
+		p := &networkingv1alpha1.NetworkPlugin{}
+		must(t, c.Get(ctx, client.ObjectKey{Name: controller.DefaultPlugin}, p))
+		if first == "" {
+			first = p.UID
+		}
+		if p.UID != first || p.Spec.IdentityRef.Name != identity || p.Spec.IdentityRef.UID != sa.UID {
+			t.Fatalf("%s: NetworkPlugin %s names %+v, want UID %s and ServiceAccount %s", when, p.UID, p.Spec.IdentityRef, first, sa.UID)
+		}
+	}
+	if code := runMain([]string{"--register=no-such-serviceaccount", "--kubeconfig=" + kc}); code != 1 {
+		t.Fatalf("a ServiceAccount the Job may not read: --register exits %d, want 1", code)
+	}
+	reg, err := client.New(cfg, client.Options{Scheme: controller.Scheme()})
+	must(t, err)
+	if err := reg.Delete(ctx, &networkingv1alpha1.NetworkPlugin{ObjectMeta: metav1.ObjectMeta{Name: controller.DefaultPlugin}}); !apierrors.IsForbidden(err) {
+		t.Fatalf("the registrar deletes the NetworkPlugin: %v, want Forbidden", err)
+	}
+}
+
 // TestRunDrivesTheFabricWithItsRBAC runs the controller as the binary
 // does, with --kubeconfig acting as the ServiceAccount of the example RBAC
-// manifest (and only its permissions), leader election in --namespace,
+// manifest (with only its permissions and those of core's ClusterRole for
+// providers, under core's admission of provider Leases), leader election in --namespace,
 // and a reflector that wants passwords (the originators' for the
 // controller, the clients' for the host) and GTSM: a Network gets its VNI,
-// a grant is prepared and, once bound, its route reaches a host through
-// the reflector; a Fence with the host's address is enforced and leaves
-// no route; the deleted grant releases its lease.
+// the NetworkPlugin's status shows address-fencing; a grant is prepared and,
+// once bound, its route reaches a host through the reflector; the host is
+// reported ready; a Fence with the host's address is enforced and leaves no
+// route, and the report says so until the fence ends; the deleted grant
+// releases its lease.
 func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	cen := startCentral(t)
 	c, ctx := cen.Client, context.Background()
 	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "evpn-"}}
 	must(t, c.Create(ctx, nsObj))
 	ns := nsObj.Name
-	// The provider Lease's namespace, the core controller manager's
-	// --provider-lease-namespace.
-	leaseNSObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "ectobase-"}}
-	must(t, c.Create(ctx, leaseNSObj))
-	leaseNS := leaseNSObj.Name
-	user, name := applyRBAC(t, c, ns, leaseNS)
 	// The ServiceAccount is the plugin's registered provider identity, and
 	// the controller acts as it, by name and UID.
-	uid, err := cen.RegisterPlugin(ctx, name)
+	sa, err := cen.InstallProvider(ctx, "../../deploy/rbac/ectobase-evpn-controller.yaml", ns)
 	must(t, err)
 
 	const password, clientPassword = "originator-secret", "client-secret"
@@ -271,10 +288,10 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	must(t, probeLis.Close())
 
 	dir := shorttmp.Dir(t, "ctl") // unix socket paths are short
-	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, user, uid), "--namespace=" + ns, "--vni-range=2000-2099",
+	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s", "--address-fence-duration=3s",
-		"--health-probe-bind-address=" + probeAddr, "--provider-lease-namespace=" + leaseNS})
+		"--health-probe-bind-address=" + probeAddr})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -354,8 +371,17 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	if gctx.IP != "10.10.0.2" || gctx.VNI < 2000 || gctx.VNI > 2099 || gctx.MTU != 1450 {
 		t.Fatalf("context %+v", gctx)
 	}
-	_, err = cen.Report(ctx, "h1", "192.0.2.1")
+	eventually(t, "the NetworkPlugin's status to show address-fencing", func() bool {
+		running()
+		p := &networkingv1alpha1.NetworkPlugin{}
+		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilityAddressFencing)
+	})
+	report, err := cen.Report(ctx, "h1", "192.0.2.1")
 	must(t, err)
+	eventually(t, "host h1 ready", func() bool { running(); return cen.Readiness(ctx, report) == "True" })
+	if p := report.Status.ExclusionGuarantee; p != runtimev1alpha1.ExclusionProvided {
+		t.Fatalf("exclusion guarantee %q", p)
+	}
 	must(t, cen.Bind(ctx, na, "h1", evpncontext.Binding{VTEP: netip.MustParseAddr("192.0.2.1"), MAC: gctx.MAC}.Encode()))
 	want := routes.Sorted(routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.1", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}}))
 	var got []routes.Route
@@ -389,6 +415,10 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		got, err := host.Routes(ctx)
 		return err == nil && len(got) == 0
 	})
+	eventually(t, "host h1 not ready while its address fence stands", func() bool {
+		running()
+		return cen.Readiness(ctx, report) == "False/"+runtimev1alpha1.ReasonOutstandingHostFence
+	})
 
 	must(t, c.Delete(ctx, na))
 	eventually(t, "the lease released", func() bool {
@@ -404,6 +434,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		var subjects evpnv1alpha1.FabricSubjectList
 		return c.List(ctx, &subjects, client.InNamespace(ns)) == nil && len(subjects.Items) == 0
 	})
+	eventually(t, "host h1 ready again", func() bool { running(); return cen.Readiness(ctx, report) == "True" })
 	// The leader held the Lease in --namespace.
 	lease := &coordinationv1.Lease{}
 	must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: controller.LeaderElectionID}, lease))
@@ -413,7 +444,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	// The networkprovider renewed its provider Lease in
 	// --provider-lease-namespace, as this replica.
 	provider := &coordinationv1.Lease{}
-	must(t, c.Get(ctx, client.ObjectKey{Namespace: leaseNS, Name: runtimev1alpha1.ProviderLeaseName("evpn.ectobase.dev")}, provider))
+	must(t, c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.DefaultProviderLeaseNamespace, Name: runtimev1alpha1.ProviderLeaseName("evpn.ectobase.dev")}, provider))
 	hostname, err := os.Hostname()
 	must(t, err)
 	if h := provider.Spec.HolderIdentity; h == nil || (*h != hostname && *h != os.Getenv("POD_NAME")) || provider.Spec.RenewTime == nil {

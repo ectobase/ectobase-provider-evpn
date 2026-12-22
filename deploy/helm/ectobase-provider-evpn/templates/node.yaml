@@ -108,8 +108,10 @@ spec:
               mountPath: /host/proc/sys/net
             - name: state
               mountPath: {{ $state }}
-            - name: run
-              mountPath: /run/ectobase
+            # The directory computelet finds its plugins' sockets in, and
+            # nothing else of /run/ectobase.
+            - name: plugins
+              mountPath: /run/ectobase/plugins
             {{- if $clients }}
             - name: clients
               mountPath: /etc/ectobase/evpn/clients
@@ -140,9 +142,9 @@ spec:
           hostPath:
             path: {{ $state }}
             type: DirectoryOrCreate
-        - name: run
+        - name: plugins
           hostPath:
-            path: /run/ectobase
+            path: /run/ectobase/plugins
             type: DirectoryOrCreate
         {{- if $clients }}
         - name: clients

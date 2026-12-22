@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	defaultEndpoint = "unix:///run/ectobase/evpn-node.sock"
+	defaultEndpoint = "unix:///run/ectobase/plugins/evpn-node.sock"
 	defaultStateDir = "/var/lib/ectobase-evpn"
 	// maxRestartTime is the largest graceful-restart time BGP can carry
 	// (12 bits, RFC 4724).
@@ -64,8 +64,8 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.SetOutput(io.Discard)
 	v := &flagValues{c: &config{}}
 	c := v.c
-	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the NetworkPlugin listens on; the computelet's --network-plugin-endpoint.")
-	fs.StringVar(&v.vtep, "vtep-address", "", "The host's VTEP address (IPv4): VXLAN source, BGP identifier and session source, and AttachResponse.node. Required.")
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the NetworkPlugin listens on, in the directory where the computelet finds its plugins.")
+	fs.StringVar(&v.vtep, "vtep-address", "", "The host's VTEP address (IPv4): VXLAN source, BGP identifier and session source, and the host's part of every binding. The computelet's --storage-address must list it. Required.")
 	fs.Var(&v.rrs, "rr", "Route reflector, IP or IP:port; repeatable. Required.")
 	fs.UintVar(&v.asn, "asn", rr.DefaultASN, "The fabric's AS.")
 	fs.UintVar(&v.grt, "graceful-restart-time", rr.DefaultGracefulRestartTime, "Graceful-restart time in seconds (1..4095).")

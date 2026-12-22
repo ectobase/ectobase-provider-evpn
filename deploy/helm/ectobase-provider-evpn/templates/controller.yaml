@@ -13,7 +13,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-controller
-  namespace: {{ .Values.controller.namespace }}
+  namespace: ectobase-providers
   labels:
     {{- include "ectobase.labels" (list . "controller") | nindent 4 }}
 spec:

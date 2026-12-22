@@ -6,8 +6,10 @@ package centraltest
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,8 +31,12 @@ func (c *Central) PluginRef(ctx context.Context) (*runtimev1alpha1.NetworkPlugin
 	return &runtimev1alpha1.NetworkPluginReference{Name: p.Name, UID: p.UID}, nil
 }
 
-// HostUID is the UID of the host named host.
-func HostUID(host string) types.UID { return types.UID(host + "-uid") }
+// hostRef is core's reference to a test's host, which may be named after its
+// VM or its address: core admits only lower case and no dots.
+func hostRef(host string) runtimev1alpha1.HostReference {
+	name := strings.ReplaceAll(strings.ToLower(host), ".", "-")
+	return runtimev1alpha1.HostReference{Name: name, UID: types.UID(name + "-uid")}
+}
 
 // Report returns evpn's report on host (HostProviderStatus), whose
 // computelet gives addresses, creating it as the cell's broker does if there
@@ -40,13 +46,14 @@ func (c *Central) Report(ctx context.Context, host string, addresses ...string) 
 	if err != nil {
 		return nil, err
 	}
+	at := hostRef(host)
 	r := &runtimev1alpha1.HostProviderStatus{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   runtimev1alpha1.HostProviderStatusName(HostUID(host), runtimev1alpha1.ProviderNetworkPlugin, ref.UID),
+			Name:   runtimev1alpha1.HostProviderStatusName(at.UID, runtimev1alpha1.ProviderNetworkPlugin, ref.UID),
 			Labels: map[string]string{runtimev1alpha1.LabelProvider: ref.Name, runtimev1alpha1.LabelCell: CellA().Name},
 		},
 		Spec: runtimev1alpha1.HostProviderStatusSpec{
-			HostRef:     runtimev1alpha1.HostReference{Name: host, UID: HostUID(host)},
+			HostRef:     at,
 			ProviderRef: runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderNetworkPlugin, Name: ref.Name, UID: ref.UID},
 			Addresses:   addresses,
 		},
@@ -62,9 +69,26 @@ func (c *Central) Report(ctx context.Context, host string, addresses ...string) 
 // Bind reports, as the cell's broker does, that na was committed to host
 // and plumbed there with binding.
 func (c *Central) Bind(ctx context.Context, na *runtimev1alpha1.NetworkAttachment, host string, binding []byte) error {
+	at := hostRef(host)
 	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).WithStatus(runtimeac.NetworkAttachmentStatus().
 		WithBinding(runtimeac.NetworkBinding().WithData(binding...).WithEpoch(na.Spec.Epoch)).
 		WithHostBinding(runtimeac.HostBinding().WithRevision(1).WithInstanceUID(na.Spec.InstanceUID).WithMachineEpoch(na.Spec.Epoch).
-			WithHostRef(runtimeac.HostReference().WithName(host).WithUID(HostUID(host)))))
+			WithHostRef(runtimeac.HostReference().WithName(at.Name).WithUID(at.UID))))
 	return c.Client.Status().Apply(ctx, obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership)
+}
+
+// Readiness returns r's Ready condition as "True", or its status and reason
+// ("False/OutstandingHostFence"), "" while the controller assessed nothing.
+func (c *Central) Readiness(ctx context.Context, r *runtimev1alpha1.HostProviderStatus) string {
+	if err := c.Client.Get(ctx, client.ObjectKeyFromObject(r), r); err != nil {
+		return err.Error()
+	}
+	ready := meta.FindStatusCondition(r.Status.Conditions, runtimev1alpha1.ConditionProviderReady)
+	switch {
+	case ready == nil:
+		return ""
+	case ready.Status == metav1.ConditionTrue:
+		return string(ready.Status)
+	}
+	return string(ready.Status) + "/" + ready.Reason
 }

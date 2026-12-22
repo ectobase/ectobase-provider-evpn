@@ -40,6 +40,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
+	networkingv1alpha1 "github.com/ectobase/ectobase/api/networking/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/networkprovider"
@@ -181,11 +182,13 @@ func (o *Options) complete() error {
 	return nil
 }
 
-// Scheme has client-go's, compute.ectobase.dev's (Machines) and evpn.ectobase.dev's types.
+// Scheme has client-go's, compute.ectobase.dev's (Machines),
+// networking.ectobase.dev's (the NetworkPlugin) and evpn.ectobase.dev's types.
 func Scheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(computev1alpha1.AddToScheme(s))
+	utilruntime.Must(networkingv1alpha1.AddToScheme(s))
 	utilruntime.Must(evpnv1alpha1.AddToScheme(s))
 	return s
 }

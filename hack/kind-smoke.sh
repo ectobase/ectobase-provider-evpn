@@ -54,7 +54,7 @@ before="$(secret clients) $(secret originators)"
 
 CGO_ENABLED=0 go test -c -tags kindsmoke -o "$tmp/kindsmoke.test" ./test/kindsmoke
 docker cp "$tmp/kindsmoke.test" "$nodeName:/kindsmoke.test"
-docker exec -e ECTOBASE_SMOKE_ENDPOINT=unix:///run/ectobase/evpn-node.sock -e ECTOBASE_SMOKE_VTEP="$ip" \
+docker exec -e ECTOBASE_SMOKE_ENDPOINT=unix:///run/ectobase/plugins/evpn-node.sock -e ECTOBASE_SMOKE_VTEP="$ip" \
   "$nodeName" /kindsmoke.test -test.v || fail "attach through the agent"
 echo "ok an Attach through the agent made its devices and sysctls"
 

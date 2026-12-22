@@ -14,7 +14,8 @@
 # (the clients' for the agents, the originators' for the controller) and
 # GTSM, and the reflector the short timers. The test reaches the hosts'
 # sockets through forwarded ones. make test-vm puts the binaries, the
-# units, the RBAC manifest and the envtest assets in $ECTOBASE_VMTEST_BIN.
+# units, the RBAC manifest, core's rendered central chart (its part of the
+# RBAC) and the envtest assets in $ECTOBASE_VMTEST_BIN.
 import os
 import secrets
 
@@ -141,14 +142,14 @@ for h in hosts:
     # Restarts the agent (the AgentRestart stage); never probed here.
     h.succeed(f"{run} --unit=agent-restart-probe socat TCP-LISTEN:7107,fork,reuseaddr EXEC:/usr/local/bin/ectobase-agent-restart")
     h.wait_for_file("/run/ectobase/eri/machine.sock")
-    h.wait_for_file("/run/ectobase/evpn-node.sock")
+    h.wait_for_file("/run/ectobase/plugins/evpn-node.sock")
     h.wait_for_open_port(7104)
     h.wait_for_open_port(7105)
     h.wait_for_open_port(7106)
     # Not wait_for_open_port: its connection would restart the agent.
     h.wait_until_succeeds("ss -ltn | grep -q ':7107 '")
     h.succeed(f"{run} --unit=fwd-machine socat TCP-LISTEN:7100,fork,reuseaddr UNIX-CONNECT:/run/ectobase/eri/machine.sock")
-    h.succeed(f"{run} --unit=fwd-network socat TCP-LISTEN:7103,fork,reuseaddr UNIX-CONNECT:/run/ectobase/evpn-node.sock")
+    h.succeed(f"{run} --unit=fwd-network socat TCP-LISTEN:7103,fork,reuseaddr UNIX-CONNECT:/run/ectobase/plugins/evpn-node.sock")
     h.wait_for_open_port(7100)
     h.wait_for_open_port(7103)
     # The hosts' ports answer rr (a host's firewall would drop them).
@@ -165,9 +166,9 @@ for h in hosts:
 rr.succeed("mkdir -p /root/k8s")
 for b in ["kube-apiserver", "etcd"]:
     rr.copy_from_host(f"{bindir}/k8s/{b}", f"/root/k8s/{b}")
-for b in ["ectobase-apiserver", "ectobase-evpn-controller", "ectobase-evpn-controller.yaml", "endtoend.test"]:
+for b in ["ectobase-apiserver", "ectobase-central.golden.yaml", "ectobase-evpn-controller", "ectobase-evpn-controller.yaml", "endtoend.test"]:
     rr.copy_from_host(f"{bindir}/{b}", f"/root/{b}")
-env = (f"KUBEBUILDER_ASSETS=/root/k8s ECTOBASE_APISERVER_BINARY=/root/ectobase-apiserver "
+env = (f"KUBEBUILDER_ASSETS=/root/k8s ECTOBASE_APISERVER_BINARY=/root/ectobase-apiserver ECTOBASE_CORE_CHART=/root/ectobase-central.golden.yaml "
        "ECTOBASE_E2E_CONTROLLER=/root/ectobase-evpn-controller ECTOBASE_E2E_RBAC=/root/ectobase-evpn-controller.yaml "
        f"ECTOBASE_E2E_ORIGINATOR_PASSWORD_FILE={ORIGINATOR_PW} "
        f"ECTOBASE_E2E_HOSTA={ip['hostA']} ECTOBASE_E2E_HOSTB={ip['hostB']} "

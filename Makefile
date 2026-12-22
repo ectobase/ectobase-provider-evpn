@@ -79,6 +79,7 @@ test-vm: ## Run the end-to-end test with cloud-hypervisor in NixOS VMs (needs /d
 	$(GO) -C $(CORE_DIR) build -o $(VMTEST_BIN)/ ./cmd/ectobase-apiserver
 	$(GO) -C $(CH_DIR) build -o $(VMTEST_BIN)/ ./cmd/ectobase-ch-machineruntime ./cmd/ectobase-ch-relay
 	cp deploy/systemd/ectobase-evpn-node.service deploy/systemd/ectobase-evpn-rr.service deploy/rbac/ectobase-evpn-controller.yaml $(VMTEST_BIN)/
+	cp $(CORE_DIR)/deploy/helm/testdata/ectobase-central.golden.yaml $(VMTEST_BIN)/
 	assets="$$($(MAKE) -s envtest-assets)" && cp "$$assets/kube-apiserver" "$$assets/etcd" $(VMTEST_BIN)/k8s/
 	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
 		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)" && \

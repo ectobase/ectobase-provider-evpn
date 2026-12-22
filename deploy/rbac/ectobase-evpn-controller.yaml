@@ -8,27 +8,20 @@
 # TestRunDrivesTheFabricWithItsRBAC runs the controller with exactly
 # these permissions.
 #
-# Cluster-wide (ClusterRole):
-# - evpn: Networks (in every tenant namespace) and their status, the
-#   NetworkLeases and NetworkAddressClaims of the IPAM, and the
-#   cluster-scoped NetworkVNIClaims;
-# - core's networkprovider (pkg/networkprovider's doc): NetworkAttachments,
-#   patched by server-side apply with their status; Fences read and their
-#   status patched (its own enforcer entry); Machines read (get, past the
-#   cache), by the networkprovider and by the IPAM, which keeps a lease
-#   while its Machine wants it; and listed (live, by pages), by the
-#   backend, which deletes the FabricSubjects of gone Machines; the
-#   NetworkPlugin read (get, past the cache: its UID) and the plugin's
-#   HostProviderStatus reports read and their status patched, by the host
-#   reporter (which writes nothing while the backend has no AssessHosts);
-# - events, for the manager's leader-election events.
+# Cluster-wide:
+# - core's ClusterRole ectobase-network-provider (its central chart's), bound
+#   here: what core's networkprovider in the controller does, and events;
+# - a ClusterRole of its own: Networks (in every tenant namespace) and their
+#   status, the NetworkLeases and NetworkAddressClaims of the IPAM, the
+#   cluster-scoped NetworkVNIClaims, and Machines, got by the IPAM, which
+#   keeps a lease while its Machine wants it, and listed (live, by pages)
+#   by the backend, which deletes the FabricSubjects of gone Machines.
 #
 # The ServiceAccount is the plugin's provider identity: it lives in
-# controller.namespace, central's providers' namespace
-# (ectobase-providers), and an operator registers it, by name and UID, on
-# the NetworkPlugin named after the plugin (spec.identityRef). Central
-# admits the controller's Fence entries, the plugin's status and its
-# reports only from that registered identity.
+# central's providers' namespace, ectobase-providers, and register.yaml's Job
+# names it, by name and UID, on the NetworkPlugin evpn.ectobase.dev
+# (spec.identityRef). Central admits the controller's Fence entries, the
+# plugin's status and its reports only from that registered identity.
 # In --namespace only (Role): the FabricSubjects (the backend's state, read
 # through an informer, so list and watch; deleted once their Machine is
 # gone), the FabricEpoch (the leader-token counter; deleted, the next
@@ -36,9 +29,9 @@
 # leader-election Lease.
 # In --provider-lease-namespace, which equals the core controller
 # manager's (Role): the networkprovider's provider Lease,
-# network-plugin.evpn.ectobase.dev, which it renews by server-side apply
-# while it leads; central reports the plugin's Pending grants NoProvider
-# while it is not renewed.
+# network-plugin.evpn.ectobase.dev and no other, which it renews by
+# server-side apply while it leads; central reports the plugin's Pending
+# grants NoProvider while it is not renewed.
 #
 # Tenants must get none of networks/status, networkleases,
 # networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
@@ -72,33 +65,25 @@ rules:
   - apiGroups: ["evpn.ectobase.dev"]
     resources: ["networkvniclaims"]
     verbs: ["get", "list", "create", "delete"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["networkattachments"]
-    verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["networkattachments/status"]
-    verbs: ["get", "patch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["fences"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["fences/status"]
-    verbs: ["get", "patch"]
   - apiGroups: ["compute.ectobase.dev"]
     resources: ["machines"]
     verbs: ["get", "list"]
-  - apiGroups: ["networking.ectobase.dev"]
-    resources: ["networkplugins"]
-    verbs: ["get"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["hostproviderstatuses"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["hostproviderstatuses/status"]
-    verbs: ["get", "patch"]
-  - apiGroups: ["", "events.k8s.io"]
-    resources: ["events"]
-    verbs: ["create", "patch"]
+
+
+---
+# Source: ectobase-provider-evpn/templates/controller-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ectobase-evpn-network-provider
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ectobase-network-provider
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-evpn-controller
+    namespace: ectobase-providers
 
 
 ---
@@ -146,7 +131,13 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "create", "update", "patch"]
+    resourceNames: ["network-plugin.evpn.ectobase.dev"]
+    verbs: ["get", "update", "patch"]
+  # By any name, as RBAC cannot tell: core's admission policy for provider
+  # Leases lets only who may update that name create it.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
 
 
 ---

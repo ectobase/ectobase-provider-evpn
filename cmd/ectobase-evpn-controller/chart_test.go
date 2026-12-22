@@ -19,5 +19,6 @@ func TestChartFlags(t *testing.T) {
 	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, d, "controller"), parseFlags,
 		"rr", "router-id", "bgp-local-address", "health-probe-bind-address")
 	fs, _ := newFlagSet()
-	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "controller"))
+	// --register is the chart's Job's (register.yaml).
+	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "controller"), "register")
 }

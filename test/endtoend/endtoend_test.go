@@ -129,6 +129,17 @@ func (h *host) wait(t *testing.T, id, what string, cond func(*machinev1alpha1.Ma
 	return last
 }
 
+// hostIs waits until evpn's report on h (created, with h's VTEP as its
+// address, as h's broker does) has the readiness want.
+func hostIs(t *testing.T, h *host, want string) {
+	t.Helper()
+	r, err := central.Report(context.Background(), h.name, h.vtep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, h.name+"'s report "+want, func() bool { return central.Readiness(context.Background(), r) == want })
+}
+
 func isState(st machinev1alpha1.MachineState) func(*machinev1alpha1.Machine) bool {
 	return func(m *machinev1alpha1.Machine) bool { return m.GetState() == st }
 }
@@ -246,15 +257,14 @@ func TestFabric(t *testing.T) {
 
 	vnis := map[string]uint32{}
 	stage("ControllerLeadsWithItsRBAC", func(t *testing.T) {
-		for _, ns := range []string{"tenant", controller.DefaultNamespace, runtimev1alpha1.ProviderNamespace} {
+		for _, ns := range []string{"tenant", controller.DefaultNamespace} {
 			if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		user, name := applyRBAC(t, os.Getenv("ECTOBASE_E2E_RBAC"))
 		// The ServiceAccount is the plugin's registered provider identity,
 		// and the controller acts as it, by name and UID.
-		uid, err := central.RegisterPlugin(ctx, name)
+		sa, err := central.InstallProvider(ctx, os.Getenv("ECTOBASE_E2E_RBAC"), controller.DefaultNamespace)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +277,7 @@ func TestFabric(t *testing.T) {
 		// with the originators' password, GTSM and its default timers
 		// (graceful restart 30 s, hold 9 s, keepalive 3 s).
 		startController(t, os.Getenv("ECTOBASE_E2E_CONTROLLER"),
-			"--kubeconfig="+kubeconfig(t, dir, user, uid), "--vni-range=10000-10099",
+			"--kubeconfig="+kubeconfig(t, dir, "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID), "--vni-range=10000-10099",
 			"--router-id=10.255.255.1", "--bgp-local-address=127.0.0.2", "--rr=127.0.0.1",
 			"--bgp-password-file="+os.Getenv("ECTOBASE_E2E_ORIGINATOR_PASSWORD_FILE"), "--ttl-security-hops=1",
 			"--runtime-endpoint=unix://"+dir+"/rt.sock", "--resync-interval=2s")
@@ -295,6 +305,9 @@ func TestFabric(t *testing.T) {
 			t.Fatalf("blue and red have one VNI, %d", vnis["blue"])
 		}
 		t.Logf("blue has VNI %d, red %d", vnis["blue"], vnis["red"])
+		for _, h := range []*host{a, b} {
+			hostIs(t, h, "True")
+		}
 	})
 
 	var m1, m2, m3, m4 *vm
@@ -615,6 +628,8 @@ func TestFabric(t *testing.T) {
 		})
 		b.waitFDB(t, "no entry towards hostA", func(l []string) bool { return !containsAny(l, "dst "+a.vtep) })
 		t.Logf("the Fence was enforced and hostB had no entry towards hostA %s after it was created", time.Since(begin).Round(time.Millisecond))
+		hostIs(t, a, "False/"+runtimev1alpha1.ReasonOutstandingHostFence)
+		hostIs(t, b, "True")
 		if m4.con.ping(t, m3.ip) {
 			t.Fatal("m4 still reaches m3 on the fenced host")
 		}
@@ -622,7 +637,7 @@ func TestFabric(t *testing.T) {
 			t.Fatal("m2 still reaches m5 on the fenced host: the address fence did not cut it off")
 		}
 		// The networkprovider committed m5's grant again meanwhile (every 2 s):
-		// refused as Unavailable, retried, never held as Superseded.
+		// accepted and held unrouted, never held as Superseded.
 		if err := c.Get(ctx, client.ObjectKeyFromObject(m5.grant), m5.grant); err != nil {
 			t.Fatal(err)
 		}
@@ -657,6 +672,7 @@ func TestFabric(t *testing.T) {
 			return containsAny(l, m5.mac+" dev vx-") && containsAny(l, m3.mac+" dev vx-") && containsAny(l, "dst "+a.vtep)
 		})
 		eventually(t, "m2 reaches m5 again", func() bool { return m2.con.ping(t, m5.ip) })
+		hostIs(t, a, "True")
 		t.Logf("m5 was back %s after m3's epoch 2 was bound on hostA, its Fence still standing", time.Since(begin).Round(time.Millisecond))
 		eventually(t, "m5's grant Ready and committed", func() bool {
 			if c.Get(ctx, client.ObjectKeyFromObject(m5.grant), m5.grant) != nil {

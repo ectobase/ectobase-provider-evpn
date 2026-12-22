@@ -200,12 +200,11 @@ func TestNotesWarnWhenInsecure(t *testing.T) {
 	}
 }
 
-// The controller runs as its ServiceAccount in controller.namespace
-// (central's providers' namespace, ectobase-providers, by default): its
-// Deployment, its ServiceAccount and the generated originators' password
-// are there, the latter the same as the reflectors' in the release's
-// namespace; the bindings name that ServiceAccount. In the release's
-// namespace itself there is one Secret only.
+// The controller runs as its ServiceAccount in central's providers'
+// namespace, ectobase-providers: its Deployment, its ServiceAccount and the
+// generated originators' password are there, the latter the same as the
+// reflectors' in the release's namespace; its bindings name that
+// ServiceAccount.
 func TestControllerInTheProvidersNamespace(t *testing.T) {
 	const providers = "ectobase-providers"
 	objs := charttest.Render(t, chart, charttest.Required...)
@@ -216,7 +215,7 @@ func TestControllerInTheProvidersNamespace(t *testing.T) {
 		}
 	}
 	for _, o := range objs {
-		if k := o.GetKind(); k != "ClusterRoleBinding" && k != "RoleBinding" {
+		if k := o.GetKind(); k != "ClusterRoleBinding" && k != "RoleBinding" || o.GetName() == charttest.Release+"-register" {
 			continue
 		}
 		subjects, _, _ := unstructured.NestedSlice(o.Object, "subjects")
@@ -235,16 +234,5 @@ func TestControllerInTheProvidersNamespace(t *testing.T) {
 	}
 	if len(byNS) != 2 || byNS[providers] == "" || byNS[providers] != byNS[charttest.Namespace] {
 		t.Errorf("Secret %s by namespace %v: want the same password in %s and %s", originators, byNS, providers, charttest.Namespace)
-	}
-
-	same := charttest.Render(t, chart, append(charttest.Required, "--set", "controller.namespace="+charttest.Namespace)...)
-	n := 0
-	for _, o := range same {
-		if o.GetKind() == "Secret" && o.GetName() == originators {
-			n++
-		}
-	}
-	if n != 1 {
-		t.Errorf("controller.namespace = the release's: %d Secrets %s, want 1", n, originators)
 	}
 }

@@ -1,9 +1,9 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Example unit of the evpn host agent, one per host next to core's computelet
-# (one of its --network-plugin-endpoint flags is this --endpoint, the default
-# unix:///run/ectobase/evpn-node.sock).
+# Example unit of the evpn host agent, one per host next to core's
+# computelet, which finds its socket (--endpoint, by default
+# /run/ectobase/plugins/evpn-node.sock) in its plugin directory.
 #
 # It runs as root: it creates taps, bridges and VXLAN devices
 # (CAP_NET_ADMIN) and serves DHCP on packet sockets (CAP_NET_RAW). These
@@ -14,8 +14,8 @@
 # identity), --rr to each route reflector and --fabric to the controller's
 # (the evpn.ectobase.dev/fabric attribute network classes select by;
 # default "default"). The computelet's --storage-address (core's Host
-# addresses) must include the --vtep-address, or a Fence's host addresses
-# never match this host.
+# addresses) must include the --vtep-address: the backend refuses this
+# host's attachments otherwise, and a Fence that does not name it.
 #
 # Its speaker is receive-only: it originates nothing. When the reflectors
 # authenticate their sessions, give it the same TCP-MD5 password file

@@ -16,7 +16,7 @@ bgpPasswords:
   # or neither. Use them with helm template or GitOps tools such as Argo
   # CD: without a cluster to look the Secrets up, every render draws new
   # passwords. The controller reads the originators' Secret in
-  # controller.namespace: supply it there too.
+  # ectobase-providers: supply it there too.
   existingSecrets:
     clients: ""
     originators: ""
@@ -29,15 +29,14 @@ bgpPasswords:
 # The controller, against central (in-cluster). With hostNetwork its BGP
 # source address and router id default to its node's IP: list every
 # replica's node IP as an rr.flags.originator.
+#
+# Its Deployment and ServiceAccount (<release>-controller) go into
+# ectobase-providers, central's namespace of provider identities, which
+# core's central chart makes. A Job registers the ServiceAccount on the
+# NetworkPlugin evpn.ectobase.dev after every install and upgrade; it runs
+# in the release's namespace, which must be another one.
 controller:
   enabled: true
-  # The controller's Deployment and its ServiceAccount
-  # (<release>-controller) go into central's providers' namespace, which
-  # must exist: the ServiceAccount is the plugin's provider identity, which
-  # an operator registers on the NetworkPlugin evpn.ectobase.dev
-  # (spec.identityRef: its name and UID) before the controller starts
-  # (docs/operations.md).
-  namespace: ectobase-providers
   image: ectobase-evpn-controller
   replicas: 1
   hostNetwork: true
@@ -138,7 +137,9 @@ node:
   flags:
     asn: 65000
     bgp-password-file: ""
-    endpoint: unix:///run/ectobase/evpn-node.sock
+    # In the directory core's computelet finds its network plugins in, on
+    # the host (a hostPath): keep it there.
+    endpoint: unix:///run/ectobase/plugins/evpn-node.sock
     # The evpn.ectobase.dev/fabric attribute the agent advertises (network
     # classes select by it): controller.flags.fabric.
     fabric: default

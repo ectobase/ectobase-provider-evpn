@@ -6,27 +6,20 @@
 # TestRunDrivesTheFabricWithItsRBAC runs the controller with exactly
 # these permissions.
 #
-# Cluster-wide (ClusterRole):
-# - evpn: Networks (in every tenant namespace) and their status, the
-#   NetworkLeases and NetworkAddressClaims of the IPAM, and the
-#   cluster-scoped NetworkVNIClaims;
-# - core's networkprovider (pkg/networkprovider's doc): NetworkAttachments,
-#   patched by server-side apply with their status; Fences read and their
-#   status patched (its own enforcer entry); Machines read (get, past the
-#   cache), by the networkprovider and by the IPAM, which keeps a lease
-#   while its Machine wants it; and listed (live, by pages), by the
-#   backend, which deletes the FabricSubjects of gone Machines; the
-#   NetworkPlugin read (get, past the cache: its UID) and the plugin's
-#   HostProviderStatus reports read and their status patched, by the host
-#   reporter (which writes nothing while the backend has no AssessHosts);
-# - events, for the manager's leader-election events.
+# Cluster-wide:
+# - core's ClusterRole ectobase-network-provider (its central chart's), bound
+#   here: what core's networkprovider in the controller does, and events;
+# - a ClusterRole of its own: Networks (in every tenant namespace) and their
+#   status, the NetworkLeases and NetworkAddressClaims of the IPAM, the
+#   cluster-scoped NetworkVNIClaims, and Machines, got by the IPAM, which
+#   keeps a lease while its Machine wants it, and listed (live, by pages)
+#   by the backend, which deletes the FabricSubjects of gone Machines.
 #
 # The ServiceAccount is the plugin's provider identity: it lives in
-# controller.namespace, central's providers' namespace
-# (ectobase-providers), and an operator registers it, by name and UID, on
-# the NetworkPlugin named after the plugin (spec.identityRef). Central
-# admits the controller's Fence entries, the plugin's status and its
-# reports only from that registered identity.
+# central's providers' namespace, ectobase-providers, and register.yaml's Job
+# names it, by name and UID, on the NetworkPlugin evpn.ectobase.dev
+# (spec.identityRef). Central admits the controller's Fence entries, the
+# plugin's status and its reports only from that registered identity.
 # In --namespace only (Role): the FabricSubjects (the backend's state, read
 # through an informer, so list and watch; deleted once their Machine is
 # gone), the FabricEpoch (the leader-token counter; deleted, the next
@@ -34,9 +27,9 @@
 # leader-election Lease.
 # In --provider-lease-namespace, which equals the core controller
 # manager's (Role): the networkprovider's provider Lease,
-# network-plugin.evpn.ectobase.dev, which it renews by server-side apply
-# while it leads; central reports the plugin's Pending grants NoProvider
-# while it is not renewed.
+# network-plugin.evpn.ectobase.dev and no other, which it renews by
+# server-side apply while it leads; central reports the plugin's Pending
+# grants NoProvider while it is not renewed.
 #
 # Tenants must get none of networks/status, networkleases,
 # networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
@@ -46,6 +39,18 @@ kind: ServiceAccount
 metadata:
   name: ectobase-provider-evpn-controller
   namespace: ectobase-providers
+
+---
+# Source: ectobase-provider-evpn/templates/register.yaml
+# After each install and upgrade, this Job registers the controller's
+# ServiceAccount, by name and UID, on the NetworkPlugin evpn.ectobase.dev.
+# The NetworkPlugin is not a resource of the release: every grant names its
+# UID, so it stays through upgrades and an uninstall.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ectobase-provider-evpn-register
+  namespace: ectobase-evpn-system
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -69,33 +74,39 @@ rules:
   - apiGroups: ["evpn.ectobase.dev"]
     resources: ["networkvniclaims"]
     verbs: ["get", "list", "create", "delete"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["networkattachments"]
-    verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["networkattachments/status"]
-    verbs: ["get", "patch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["fences"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["fences/status"]
-    verbs: ["get", "patch"]
   - apiGroups: ["compute.ectobase.dev"]
     resources: ["machines"]
     verbs: ["get", "list"]
+
+---
+# Source: ectobase-provider-evpn/templates/register.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ectobase-provider-evpn-register
+rules:
   - apiGroups: ["networking.ectobase.dev"]
     resources: ["networkplugins"]
-    verbs: ["get"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["hostproviderstatuses"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["hostproviderstatuses/status"]
-    verbs: ["get", "patch"]
-  - apiGroups: ["", "events.k8s.io"]
-    resources: ["events"]
-    verbs: ["create", "patch"]
+    resourceNames: ["evpn.ectobase.dev"]
+    verbs: ["get", "update"]
+  - apiGroups: ["networking.ectobase.dev"]
+    resources: ["networkplugins"]
+    verbs: ["create"]
+
+---
+# Source: ectobase-provider-evpn/templates/controller-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ectobase-provider-evpn-network-provider
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ectobase-network-provider
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-provider-evpn-controller
+    namespace: ectobase-providers
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -111,6 +122,21 @@ subjects:
   - kind: ServiceAccount
     name: ectobase-provider-evpn-controller
     namespace: ectobase-providers
+
+---
+# Source: ectobase-provider-evpn/templates/register.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ectobase-provider-evpn-register
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ectobase-provider-evpn-register
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-provider-evpn-register
+    namespace: ectobase-evpn-system
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -140,7 +166,26 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "create", "update", "patch"]
+    resourceNames: ["network-plugin.evpn.ectobase.dev"]
+    verbs: ["get", "update", "patch"]
+  # By any name, as RBAC cannot tell: core's admission policy for provider
+  # Leases lets only who may update that name create it.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+
+---
+# Source: ectobase-provider-evpn/templates/register.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ectobase-provider-evpn-register
+  namespace: ectobase-providers
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    resourceNames: ["ectobase-provider-evpn-controller"]
+    verbs: ["get"]
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -173,6 +218,22 @@ subjects:
   - kind: ServiceAccount
     name: ectobase-provider-evpn-controller
     namespace: ectobase-providers
+
+---
+# Source: ectobase-provider-evpn/templates/register.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ectobase-provider-evpn-register
+  namespace: ectobase-providers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ectobase-provider-evpn-register
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-provider-evpn-register
+    namespace: ectobase-evpn-system
 
 ---
 # Source: ectobase-provider-evpn/templates/node.yaml
@@ -253,7 +314,7 @@ spec:
           args:
             - "--asn=65000"
             - "--bgp-password-file=/etc/ectobase/evpn/clients/password"
-            - "--endpoint=unix:///run/ectobase/evpn-node.sock"
+            - "--endpoint=unix:///run/ectobase/plugins/evpn-node.sock"
             - "--fabric=default"
             - "--graceful-restart-time=120"
             - "--log-level=info"
@@ -292,8 +353,10 @@ spec:
               mountPath: /host/proc/sys/net
             - name: state
               mountPath: /var/lib/ectobase-evpn
-            - name: run
-              mountPath: /run/ectobase
+            # The directory computelet finds its plugins' sockets in, and
+            # nothing else of /run/ectobase.
+            - name: plugins
+              mountPath: /run/ectobase/plugins
             - name: clients
               mountPath: /etc/ectobase/evpn/clients
               readOnly: true
@@ -314,9 +377,9 @@ spec:
           hostPath:
             path: /var/lib/ectobase-evpn
             type: DirectoryOrCreate
-        - name: run
+        - name: plugins
           hostPath:
-            path: /run/ectobase
+            path: /run/ectobase/plugins
             type: DirectoryOrCreate
         - name: clients
           secret:
@@ -535,3 +598,56 @@ spec:
           secret:
             secretName: e2e-bgp-originators
             defaultMode: 0400
+---
+# Source: ectobase-provider-evpn/templates/register.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ectobase-provider-evpn-register
+  namespace: ectobase-evpn-system
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-evpn
+    app.kubernetes.io/component: register
+    app.kubernetes.io/name: ectobase-provider-evpn
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: ectobase-provider-evpn
+        app.kubernetes.io/component: register
+        app.kubernetes.io/name: ectobase-provider-evpn
+        app.kubernetes.io/version: "e2e"
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      serviceAccountName: ectobase-provider-evpn-register
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: register
+          image: ghcr.io/ectobase/ectobase-evpn-controller:e2e
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--register=ectobase-provider-evpn-controller"
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+
