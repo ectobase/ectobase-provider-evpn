@@ -38,6 +38,7 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +47,7 @@ import (
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/ectobase/ectobase/eri/capability"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
@@ -155,7 +157,12 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		x:        newIndex(),
 		stale:    map[string]bool{},
 		deposed:  make(chan struct{}),
-		identity: identity.Server{Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName}},
+		identity: identity.Server{
+			Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName},
+			// A Fence's host addresses cut the lost host off (Fence): core
+			// recovers no Machine of a class that needs it without this.
+			Capabilities: map[string]string{capability.AddressFencing: "true"},
+		},
 	}
 	if err := b.leading(); err != nil {
 		return nil, fmt.Errorf("fabric: %w", err)
@@ -594,6 +601,11 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 // after it began. Every address fence of a node ends once a fenced
 // subject commits a later epoch on that node: the host lives. An ended
 // fence is kept: the same Fence repeated does not cut the node off again.
+//
+// An OK with host_addresses says that the lost host is cut off. So when the
+// subject was committed on nodes and none of them is among the addresses,
+// the Fence does all of the above and fails (missed): core shows the
+// message, retries, and does not recover the Machine meanwhile.
 func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRequest) (*networkruntimev1alpha1.FenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -606,6 +618,7 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 		}
 	}
 	upTo := req.GetUpToEpoch()
+	var missed error
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
 		if err := t.Fence(s.Key(), upTo); err != nil {
 			return err
@@ -619,7 +632,7 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 			}
 		}
 		if len(req.GetHostAddresses()) > 0 {
-			b.missed(s, upTo, nodes, req.GetHostAddresses())
+			missed = missedBy(s, upTo, nodes, req.GetHostAddresses())
 		}
 		for n := range nodes {
 			f, ok := s.AddressFences[n]
@@ -637,24 +650,42 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 		}
 		return nil
 	})
+	if err == nil {
+		err = missed
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &networkruntimev1alpha1.FenceResponse{}, nil
 }
 
-// missed warns of every attachment of the fenced subject, at or below
-// upTo and not withdrawn, whose node (its VTEP) is none of the Fence's host
-// addresses: the address fence does not cut that host off. The computelet's
-// --storage-address must include the host's VTEP address. FenceResponse
-// has no field to carry it, so it is only logged.
-func (b *Backend) missed(s *Subject, upTo int64, nodes map[string]bool, addrs []string) {
-	for _, id := range slices.Sorted(maps.Keys(s.Attachments)) {
-		if a := s.Attachments[id]; a.Epoch <= upTo && !a.Released && !nodes[a.Node] {
-			b.cfg.Log.Warn("an address fence does not include the VTEP of a fenced attachment: that host is not cut off by address (does the computelet's --storage-address list the VTEP address?)",
-				"subject", s.Key(), "attachment", id, "epoch", a.Epoch, "vtep", a.Node, "hostAddresses", addrs)
-		}
+// missedBy is the error of a Fence whose host addresses (nodes, as given
+// addrs) cut off none of the nodes the fenced subject may still run on: its
+// attachments at or below upTo that are neither withdrawn nor on a node an
+// earlier Fence of the subject cut off. The lost host then has a VTEP the
+// Fence does not name. One node among them is enough: a Fence also covers
+// the targets of failed migrations, on hosts that live. Nil too when there
+// is no such attachment: no route of the subject says where it ran.
+func missedBy(s *Subject, upTo int64, nodes map[string]bool, addrs []string) error {
+	if len(nodes) == 0 {
+		return status.Errorf(codes.InvalidArgument, "the lost host is not cut off: none of its addresses (%s) is an IP address", strings.Join(addrs, ", "))
 	}
+	var vteps []string
+	for _, a := range s.Attachments {
+		if f, ok := s.AddressFences[a.Node]; a.Epoch > upTo || a.Released || ok && !nodes[a.Node] && a.Epoch <= f.UpTo {
+			continue
+		}
+		if nodes[a.Node] {
+			return nil
+		}
+		vteps = append(vteps, a.Node)
+	}
+	if len(vteps) == 0 {
+		return nil
+	}
+	slices.Sort(vteps)
+	return eristatus.Conflict("the lost host is not cut off: its addresses (%s) do not include the VTEP address its interface was committed on (%s): the computelet's --storage-address must list the VTEP address",
+		strings.Join(addrs, ", "), strings.Join(slices.Compact(vteps), ", "))
 }
 
 // liftRecovered ends the subject's unfenced address fences once it has a

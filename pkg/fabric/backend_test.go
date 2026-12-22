@@ -4,11 +4,9 @@
 package fabric
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"net/netip"
 	"slices"
@@ -21,8 +19,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ectobase/ectobase/eri/capability"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
@@ -608,33 +608,70 @@ func TestAnAddressFenceExpires(t *testing.T) {
 	must(t, commitOther())
 }
 
-// TestAnAddressFenceMissingTheVTEPWarns (final review I5): a Fence whose
-// host_addresses do not include the VTEP of a fenced attachment (the
-// computelet's --storage-address without the VTEP) suppresses nothing of that
-// node: the backend says so, naming the VTEP and the addresses.
-func TestAnAddressFenceMissingTheVTEPWarns(t *testing.T) {
-	var logs bytes.Buffer
-	st := &countingStore{MemoryStore: NewMemoryStore()}
-	b, err := New(context.Background(), Config{Store: st, Originator: &recorder{}, Log: slog.New(slog.NewTextHandler(&logs, nil))})
+// lost fences s up to upTo as the subject of a host lost at addrs.
+func lost(b *Backend, s *corev1alpha1.NetworkSubject, upTo int64, addrs ...string) error {
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: s, UpToEpoch: upTo, Reason: "HostLost", HostAddresses: addrs})
+	return err
+}
+
+// TestAFenceThatMissesTheHostFails: the backend declares address-fencing,
+// so an OK to a Fence with host addresses says that the lost host is cut
+// off. One whose addresses do not name the VTEP its interface was committed
+// on (a --storage-address without it) is a CONFLICT naming both, however
+// often it is repeated; the interface itself is fenced all the same. With
+// the VTEP among the addresses it is OK, and the host's other attachments
+// go too.
+func TestAFenceThatMissesTheHostFails(t *testing.T) {
+	b, st, rec := newBackend(t)
+	info, err := b.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})
 	must(t, err)
+	if got := info.GetCapabilities()[capability.AddressFencing]; got != "true" {
+		t.Fatalf("%s = %q, want true", capability.AddressFencing, got)
+	}
+	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
 	must(t, commit(b, "a1", 1, active, nodeA))
-	_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"198.51.100.7"}})
+	_, err = b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active,
+		Context: gctxOf("02:ec:00:00:00:02"), Binding: bindingOf(nodeA, "02:ec:00:00:00:02")})
 	must(t, err)
-	line := ""
-	for l := range strings.Lines(logs.String()) {
-		if strings.Contains(l, "level=WARN") && strings.Contains(l, nodeA) {
-			line = l
+	for range 2 {
+		err := lost(b, subj, 1, "198.51.100.7", "2001:db8::7")
+		if eristatus.Reason(err) != eristatus.ReasonConflict || !strings.Contains(err.Error(), nodeA) || !strings.Contains(err.Error(), "198.51.100.7") {
+			t.Fatalf("a Fence that misses the host: %v, want CONFLICT naming its VTEP and the addresses", err)
 		}
 	}
-	if !strings.Contains(line, "198.51.100.7") {
-		t.Fatalf("no warning naming the VTEP %s and the addresses; logs:\n%s", nodeA, logs.String())
+	otherRoute := route(nodeA, 1, routes.PrefActive)
+	otherRoute.MAC = "02:ec:00:00:00:02"
+	expectRoutes(t, rec, otherRoute)
+	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
+		t.Fatalf("the fenced interface's Commit: %v, want FENCED", err)
 	}
-	logs.Reset()
-	_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"198.51.100.7", nodeA}})
+	if err := lost(b, subj, 1, "not-an-ip"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("a Fence with no usable address: %v, want InvalidArgument", err)
+	}
+	must(t, lost(b, subj, 1, "198.51.100.7", nodeA))
+	expectRoutes(t, rec)
+	puts := st.puts
+	must(t, lost(b, subj, 1, "198.51.100.7", nodeA))
+	if st.puts != puts {
+		t.Fatal("a repeated Fence wrote")
+	}
+}
+
+// TestAFenceNeedsOnlyTheLostHost: what else a Fence covers does not fail
+// it: a failed migration's target on a live host, an epoch an earlier
+// Fence cut off with its host, a withdrawn attachment, or no attachment.
+func TestAFenceNeedsOnlyTheLostHost(t *testing.T) {
+	b, _, _ := newBackend(t)
+	must(t, lost(b, &corev1alpha1.NetworkSubject{MachineId: "never-committed", Interface: "eth0"}, 1, "198.51.100.7"))
+
+	must(t, commit(b, "a1", 1, active, nodeA))
+	must(t, commit(b, "a2", 2, target, nodeB))
+	must(t, lost(b, subj, 2, nodeA))
+	// Epoch 3 was lost with its host before its Commit; a1 is still held on
+	// nodeA, which the earlier Fence cut off, and a2 was withdrawn.
+	_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
 	must(t, err)
-	if strings.Contains(logs.String(), "level=WARN") {
-		t.Fatalf("a warning though the addresses include the VTEP:\n%s", logs.String())
-	}
+	must(t, lost(b, subj, 3, "192.0.2.3"))
 }
 
 // TestAHostLossCostsLinearWrites (re-review N1): every one of 100
