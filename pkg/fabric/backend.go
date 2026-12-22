@@ -36,7 +36,6 @@ import (
 	"log/slog"
 	"maps"
 	"math"
-	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -76,6 +75,8 @@ type Originator interface {
 	Update(ctx context.Context, desired []routes.Route, withdraw []string) error
 	// Holds returns the route of key it originates.
 	Holds(key string) (routes.Route, bool)
+	// Connected reports whether a route reflector takes what it originates.
+	Connected(ctx context.Context) (bool, error)
 }
 
 // Config configures a Backend.
@@ -112,14 +113,20 @@ type Backend struct {
 	identity identity.Server
 	cfg      Config
 
-	// mu serializes every call: it guards x, stale, the store and the
-	// originator.
+	// mu serializes every call: it guards x, stale, unreadable, hosts, the
+	// store and the originator.
 	mu sync.Mutex
 	// x holds the subjects and what they originate.
 	x *index
 	// stale are the keys of subjects to read again before their next use: a
 	// write of theirs failed.
 	stale map[string]bool
+	// unreadable are the FabricSubjects the last read of them could not
+	// decode, by object name: the address fences they hold are unknown.
+	unreadable []string
+	// hosts are the hosts of the last AssessHosts, by UID, with their
+	// addresses in canonical form (checkHost).
+	hosts map[string][]string
 
 	// deposed is closed when the store refused a write for a newer
 	// leader's token (ErrDeposed).
@@ -153,10 +160,10 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
 	b := &Backend{
-		cfg:      cfg,
-		x:        newIndex(),
-		stale:    map[string]bool{},
-		deposed:  make(chan struct{}),
+		cfg:     cfg,
+		x:       newIndex(),
+		stale:   map[string]bool{},
+		deposed: make(chan struct{}),
 		identity: identity.Server{
 			Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName},
 			// A Fence's host addresses cut the lost host off (Fence): core
@@ -227,7 +234,7 @@ func (b *Backend) load(ctx context.Context) error {
 			x.set(d.Key, old)
 		}
 	}
-	b.x, b.stale = x, stale
+	b.x, b.stale, b.unreadable = x, stale, objectNames(err)
 	if err := b.sync(ctx); err != nil {
 		b.cfg.Log.Error("originating the stored routes", "error", err)
 	}
@@ -285,6 +292,7 @@ func (b *Backend) resync(ctx context.Context) {
 		b.failed(err)
 		b.cfg.Log.Error("reading the subjects again", "error", err)
 	} else {
+		b.unreadable = objectNames(err)
 		for _, s := range changed {
 			b.x.set(s.Key(), s)
 			delete(b.stale, s.Key())
@@ -495,6 +503,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 	}
 	want := evpnv1alpha1.FabricAttachment{ID: id, Epoch: req.GetEpoch(), Node: binding.VTEP.String(), MAC: binding.MAC, IP: gctx.IP, VNI: int32(gctx.VNI), Context: req.GetContext()}
 	alive := false
+	host := req.GetHost()
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
 		if a, ok := s.Attachments[id]; ok && a.Fenced {
 			return eristatus.Fenced("attachment %s at epoch %d was fenced", id, a.Epoch)
@@ -517,6 +526,9 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 			}
 			liftRecovered(s)
 			return nil
+		}
+		if err := b.checkHost(host, want.Node); err != nil {
+			return err
 		}
 		if other := b.macUser(s.Key(), want); other != "" {
 			return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface (subject %s): give this interface another mac", MACInUse, want.MAC, want.VNI, other)
@@ -611,12 +623,7 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 	if err != nil {
 		return nil, err
 	}
-	nodes := map[string]bool{}
-	for _, a := range req.GetHostAddresses() {
-		if ip, err := netip.ParseAddr(a); err == nil {
-			nodes[ip.Unmap().String()] = true
-		}
-	}
+	nodes := canonical(req.GetHostAddresses())
 	upTo := req.GetUpToEpoch()
 	var missed error
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {

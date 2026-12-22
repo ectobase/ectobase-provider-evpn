@@ -319,6 +319,16 @@ func (sp *Speaker) Synced(ctx context.Context) (bool, error) {
 	return synced, err
 }
 
+// Connected reports whether a session to some route reflector is
+// established: what the speaker originates reaches the fabric.
+func (sp *Speaker) Connected(ctx context.Context) (bool, error) {
+	connected := false
+	err := sp.s.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+		connected = connected || p.GetState().GetSessionState() == api.PeerState_SESSION_STATE_ESTABLISHED
+	})
+	return connected, err
+}
+
 // Watch calls fn after every change of the best paths and of a session's
 // state, until ctx is done. fn must not block.
 func (sp *Speaker) Watch(ctx context.Context, fn func()) error {

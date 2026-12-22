@@ -33,8 +33,10 @@ import (
 // does, but for the keys in stuck: a route of such a key stays as it was
 // (a refused add or withdrawal), and Sync reports it.
 type recorder struct {
-	mu    sync.Mutex
-	held  map[string]routes.Route
+	mu   sync.Mutex
+	held map[string]routes.Route
+	// down: no route reflector is connected.
+	down  bool
 	stuck map[string]bool
 }
 
@@ -55,6 +57,12 @@ func (r *recorder) Update(_ context.Context, desired []routes.Route, withdraw []
 		delete(next, k)
 	}
 	return r.apply(next, desired)
+}
+
+func (r *recorder) Connected(context.Context) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.down, nil
 }
 
 func (r *recorder) Holds(key string) (routes.Route, bool) {

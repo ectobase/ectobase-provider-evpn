@@ -343,3 +343,31 @@ func TestUpdateTouchesOnlyItsKeys(t *testing.T) {
 		t.Fatalf("Holds(%s) after its withdrawal", src.Key())
 	}
 }
+
+// TestConnectedFollowsTheReflector: a speaker is connected while a session
+// to a reflector is up, and keeps what it originates when it goes.
+func TestConnectedFollowsTheReflector(t *testing.T) {
+	local := bgptest.Loopback(t)
+	reflector, addr := bgptest.RR(t, local)
+	sp := start(t, addr, local)
+	wait := func(want bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			got, err := sp.Connected(context.Background())
+			must(t, err)
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Connected = %v, want %v", got, want)
+			}
+		}
+	}
+	wait(true)
+	must(t, sp.Sync(context.Background(), routes.Fabric([]routes.Route{macip("192.0.2.1", 1, routes.PrefActive)})))
+	reflector.Stop()
+	wait(false)
+	if got := sp.Announced(); len(got) != 2 {
+		t.Fatalf("announced %+v after the reflector went, want both routes kept", got)
+	}
+}

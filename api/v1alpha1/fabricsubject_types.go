@@ -80,8 +80,8 @@ type FabricSubjectSpec struct {
 	Attachments []FabricAttachment `json:"attachments,omitempty"`
 	// AddressFences are the address fences this subject's Fences carried
 	// (host_addresses), one per node address: while one stands, every
-	// attachment on that node, of every subject, is cut off (not
-	// originated, its Commit Unavailable).
+	// attachment on that node, of every subject, is cut off: not
+	// originated, and a Commit there held.
 	// +optional
 	// +listType=map
 	// +listMapKey=node
