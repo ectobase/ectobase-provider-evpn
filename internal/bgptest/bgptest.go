@@ -60,13 +60,20 @@ func RR(t testing.TB, originators ...string) (*rr.RR, string) {
 // RRWithAS is RR in the fabric AS asn (0: rr.DefaultASN).
 func RRWithAS(t testing.TB, asn uint32, originators ...string) (*rr.RR, string) {
 	t.Helper()
-	port := FreePort(t)
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(FreePort(t))))
+	return RRAt(t, asn, addr, originators...), addr
+}
+
+// RRAt is RRWithAS at addr, host:port: a stopped one's, to start it again.
+func RRAt(t testing.TB, asn uint32, addr string, originators ...string) *rr.RR {
+	t.Helper()
+	at := netip.MustParseAddrPort(addr)
 	var orig []netip.Addr
 	for _, o := range originators {
 		orig = append(orig, netip.MustParseAddr(o))
 	}
 	r, err := rr.Start(context.Background(), rr.Config{
-		ASN: asn, RouterID: "10.255.255.254", ListenAddresses: []string{"127.0.0.1"}, Port: port,
+		ASN: asn, RouterID: "10.255.255.254", ListenAddresses: []string{at.Addr().String()}, Port: int32(at.Port()),
 		Clients:     []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
 		Originators: orig,
 		HoldTime:    9, KeepaliveInterval: 3, DeferralTime: 10,
@@ -75,7 +82,7 @@ func RRWithAS(t testing.TB, asn uint32, originators ...string) (*rr.RR, string) 
 		t.Fatal(err)
 	}
 	t.Cleanup(r.Stop)
-	return r, net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
+	return r
 }
 
 // Speaker starts a speaker of cfg, syncs routes (if any) and connects it;

@@ -137,7 +137,12 @@ func waitRoutes(t *testing.T, sp *speaker.Speaker, want []routes.Route) {
 	t.Helper()
 	want = routes.Sorted(want)
 	var got []routes.Route
-	eventually(t, fmt.Sprintf("the fabric's routes %+v (last %+v)", want, got), func() bool {
+	defer func() {
+		if t.Failed() {
+			t.Logf("the fabric's last routes: %+v", got)
+		}
+	}()
+	eventually(t, fmt.Sprintf("the fabric's routes %+v", want), func() bool {
 		got, _ = sp.Routes(context.Background())
 		return reflect.DeepEqual(got, want)
 	})
@@ -146,9 +151,11 @@ func waitRoutes(t *testing.T, sp *speaker.Speaker, want []routes.Route) {
 // controllerRun is a controller.Run in a test, on its own reflector, with
 // a receiving host's speaker.
 type controllerRun struct {
-	ns   string
-	rr   *rr.RR
-	host *speaker.Speaker
+	ns string
+	rr *rr.RR
+	// rrAddr is the reflector's address, local the controller's.
+	rrAddr, local string
+	host          *speaker.Speaker
 	// stopped is closed when Run returned; err is what it returned.
 	stopped chan struct{}
 	err     error
@@ -159,16 +166,27 @@ type controllerRun struct {
 // runController runs the controller in namespace ns until the test ends.
 func runController(t *testing.T, ns string, leaderElection bool) *controllerRun {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
 	local := bgptest.Loopback(t)
 	r, rrAddr := bgptest.RR(t, local)
-	run := &controllerRun{ns: ns, rr: r, stopped: make(chan struct{})}
+	run := &controllerRun{ns: ns, rr: r, rrAddr: rrAddr, local: local}
+	run.start(t, leaderElection)
+	recvAddr := bgptest.Loopback(t)
+	run.host = bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
+	return run
+}
+
+// start runs the controller until the test ends or run.stop, on run's
+// reflector: again, after run.stop.
+func (run *controllerRun) start(t *testing.T, leaderElection bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	run.stopped = make(chan struct{})
 	go func() {
 		defer close(run.stopped)
 		run.err = controller.Run(ctx, controller.Options{
 			Config: provider, VNIs: controller.VNIRange{First: 1000, Last: 1099},
-			Namespace: ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
-			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}},
+			Namespace: run.ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
+			Speaker:        speaker.Config{RouterID: run.local, LocalAddress: run.local, RRs: []string{run.rrAddr}},
 			ResyncInterval: time.Second, CollectInterval: time.Second, DisableLeaderElection: !leaderElection,
 		})
 	}()
@@ -177,9 +195,6 @@ func runController(t *testing.T, ns string, leaderElection bool) *controllerRun 
 		<-run.stopped
 	}
 	t.Cleanup(run.stop)
-	recvAddr := bgptest.Loopback(t)
-	run.host = bgptest.Speaker(t, speaker.Config{RouterID: recvAddr, LocalAddress: recvAddr, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
-	return run
 }
 
 // TestControllerDrivesTheFabric: the flow of driveTheFabric, without
@@ -330,8 +345,37 @@ func driveTheFabric(t *testing.T, run *controllerRun) {
 // its speaker holds no route of it.
 func fenceHost(t *testing.T, ns, machine string, epoch int64, addr string, host *speaker.Speaker) {
 	t.Helper()
-	c := central.Client
 	ctx := context.Background()
+	waitFence(t, createFence(t, ns, machine, epoch, addr), runtimev1alpha1.FenceEnforcerEnforced)
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if got, err := host.Routes(ctx); err == nil && len(got) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			got, _ := host.Routes(ctx)
+			t.Fatalf("2 s after the Fence was enforced the fabric still has %+v", got)
+		}
+	}
+}
+
+// waitFence waits until evpn's entry of f has phase, and returns it.
+func waitFence(t *testing.T, f *runtimev1alpha1.Fence, phase runtimev1alpha1.FenceEnforcerPhase) *runtimev1alpha1.FenceEnforcerStatus {
+	t.Helper()
+	var e *runtimev1alpha1.FenceEnforcerStatus
+	eventually(t, "the Fence "+string(phase)+" by evpn", func() bool {
+		if central.Client.Get(context.Background(), client.ObjectKeyFromObject(f), f) != nil {
+			return false
+		}
+		e = runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
+		return e != nil && e.Phase == phase
+	})
+	return e
+}
+
+// createFence creates the Fence of machine's epoch, whose host was lost at
+// addr.
+func createFence(t *testing.T, ns, machine string, epoch int64, addr string) *runtimev1alpha1.Fence {
+	t.Helper()
 	f := &runtimev1alpha1.Fence{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d", machine, epoch), Labels: map[string]string{
 			runtimev1alpha1.LabelMachineUID: "m-" + machine, runtimev1alpha1.LabelMachine: machine, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch)}},
@@ -342,23 +386,8 @@ func fenceHost(t *testing.T, ns, machine string, epoch int64, addr string, host 
 			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{addr},
 		},
 	}
-	must(t, c.Create(ctx, f))
-	eventually(t, "the Fence Enforced by evpn", func() bool {
-		if c.Get(ctx, client.ObjectKeyFromObject(f), f) != nil {
-			return false
-		}
-		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
-		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
-	})
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if got, err := host.Routes(ctx); err == nil && len(got) == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			got, _ := host.Routes(ctx)
-			t.Fatalf("2 s after the Fence was enforced the fabric still has %+v", got)
-		}
-	}
+	must(t, central.Client.Create(context.Background(), f))
+	return f
 }
 
 // previousLeader creates the leader-election Lease of ns as a previous
