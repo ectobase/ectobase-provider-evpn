@@ -30,7 +30,7 @@ Two deployment models are supported. Either one is valid for each part:
   images`) installs the CRDs (`crds/`, copied from `config/crd/bases` by
   `make generate`; Helm installs them but never upgrades them: apply
   `crds/` before an upgrade), the controller (Deployment with its RBAC,
-  in `controller.namespace`, default `ectobase-providers`: see
+  in `ectobase-providers`) and the Job that registers it (see
   [Steps](#steps), step 2),
   the reflectors (Deployment, host network, one per node) and the agent
   (DaemonSet). Every flag is a `flags` value at the binary's default; the
@@ -50,7 +50,7 @@ Two deployment models are supported. Either one is valid for each part:
   replaces them. With those tools, use
   `bgpPasswords.existingSecrets.{clients,originators}`: Secrets of your
   own (both or neither), made outside the chart; the originators' one
-  also in `controller.namespace`, where the chart puts its own copy of
+  also in `ectobase-providers`, where the chart puts its own copy of
   the generated one. Unauthenticated
   sessions need `bgpPasswords.insecure: true` (tests only; the release
   notes warn). It must be a bool: the render fails on anything else,
@@ -101,11 +101,10 @@ Two deployment models are supported. Either one is valid for each part:
     (`/var/lib/ectobase-evpn`). The kernel devices outlive the pod, and
     the agent re-adopts them from `node.json`. Without that file, the
     agent would sweep them on start as devices of no attachment.
-  - The socket directory shared with core's computelet: a `hostPath` for
-    `/run/ectobase`, where `--endpoint` is. In core's chart set
-    `computelet.flags.network-plugin-endpoint` to
-    `unix:///run/ectobase/evpn-node.sock` (the agent's `--endpoint`); its
-    computelet mounts the same `/run/ectobase`.
+  - The plugin directory of core's computelet: a `hostPath` for
+    `/run/ectobase/plugins`, where `--endpoint` is. The computelet finds
+    every plugin's socket there (its `--plugin-dir`); nothing names the
+    agent to it.
   - One pod per host (a DaemonSet), with no rolling-update surge.
 
   `make test-chart` lints and renders the chart (kubeconform) and
@@ -142,30 +141,33 @@ Two deployment models are supported. Either one is valid for each part:
    - `networkvniclaims`
    - `fabricsubjects`
    - `fabricepochs`
-2. **RBAC and the provider identity.** Apply
-   `deploy/rbac/ectobase-evpn-controller.yaml` (rendered from the chart by
-   `make rbac`), adjusted to the controller's namespace (see
-   [RBAC](#rbac)). Its ServiceAccount, `ectobase-evpn-controller` in
-   central's providers' namespace `ectobase-providers` (create the
-   namespace first), is the plugin's provider identity. Register it on
-   the NetworkPlugin named after the plugin before the controller starts:
+2. **RBAC and the provider identity.** Install core's central chart first:
+   it makes the namespace `ectobase-providers` and the ClusterRole
+   `ectobase-network-provider`, which this provider's identity is bound to.
+   The identity is the controller's ServiceAccount, `<release>-controller`
+   in `ectobase-providers`, named by name and UID on the NetworkPlugin
+   `evpn.ectobase.dev` (`spec.identityRef`). Central admits the
+   controller's Fence entries, the plugin's status and its reports on hosts
+   only from that identity (core's `docs/deployment.md`, *Provider
+   identities*), and kube-apiserver must forward the user's UID to central.
 
-   ```yaml
-   apiVersion: networking.ectobase.dev/v1alpha1
-   kind: NetworkPlugin
-   metadata: {name: evpn.ectobase.dev}
-   spec:
-     identityRef: {name: ectobase-evpn-controller, uid: <the ServiceAccount's UID>}
-   ```
+   - **With the chart** there is nothing to do: after every install and
+     upgrade its Job `<release>-register` runs the controller's image with
+     `--register`, which creates the NetworkPlugin, or updates its
+     `identityRef` when the ServiceAccount was made anew. Install the
+     release in any namespace but `ectobase-providers`: central lets no
+     identity of that one register a provider.
+   - **Without it**, apply `deploy/rbac/ectobase-evpn-controller.yaml`
+     (rendered from the chart by `make rbac`), adjusted to the
+     controller's namespace (see [RBAC](#rbac)), then register as an
+     operator: `ectobase-evpn-controller
+     --register=ectobase-evpn-controller --kubeconfig=<central>`. Repeat
+     it whenever the ServiceAccount was recreated.
 
-   Central admits the controller's Fence entries, the plugin's status and
-   its HostProviderStatus reports only from that identity, by name and
-   UID (core's `docs/deployment.md`, *Provider identities*): every replica
-   runs as it, recreating the ServiceAccount needs a new registration, and
-   the controller creates no NetworkPlugin. kube-apiserver must forward
-   the user's UID to central. The controller does not implement
-   `AssessHosts`: it writes no reports, so leave the NetworkPlugin's
-   `spec.hostReadiness` unset.
+   The NetworkPlugin is no resource of the release, and nothing here
+   deletes it: every grant names its UID, so it must stay the same object
+   through upgrades and reinstalls. After an uninstall for good, delete it
+   by hand once no NetworkAttachment names it.
 3. **Reflectors.** Run two.
    - `--router-id`: an IPv4 address; it is also the cluster id.
    - `--clients`: the prefixes the hosts connect from.
@@ -190,12 +192,15 @@ Two deployment models are supported. Either one is valid for each part:
    their Machines show `NetworkReady=False/NoProvider`.
 5. **Hosts.** Run `ectobase-evpn-node` on each host:
    - with `--vtep-address`, `--rr` and `--fabric` (the controller's);
-   - give core's computelet
-     `--network-plugin-endpoint=unix:///run/ectobase/evpn-node.sock`
-     (core's chart: an entry of the list
-     `computelet.flags.network-plugin-endpoint`);
+   - keep `--endpoint` in the computelet's plugin directory,
+     `/run/ectobase/plugins`: core's computelet finds it there. No other
+     socket belongs in that directory (the controller's
+     `--runtime-endpoint` is elsewhere);
    - make the computelet's `--storage-address` include the
-     `--vtep-address` (see [Address fencing](#address-fencing));
+     `--vtep-address` (see [Address fencing](#address-fencing)): the
+     backend refuses the host's interfaces otherwise. By default the
+     computelet reports every global unicast address of the host, which
+     includes it;
    - keep the host's DHCP client and network manager away from `ecto*`,
      `br-*` and `vx-*` (for dhcpcd, use `denyinterfaces`).
 6. **Cells.** Label the ComputeCells whose hosts run the agent
@@ -221,12 +226,18 @@ Two deployment models are supported. Either one is valid for each part:
      deviceKinds: [TAP]
    ```
 
+   The class needs nothing said about fencing: central requires of a
+   class's plugin, by default, that it cuts off a lost host by its
+   addresses, and evpn declares that it does. The backend's Identity has
+   the capability `eri.ectobase.dev/address-fencing`, and the
+   NetworkPlugin's `status.capabilities` shows `address-fencing` (see
+   [Address fencing](#address-fencing) for what it covers).
+
    Every agent advertises the plugin `evpn.ectobase.dev` through its
    Identity, with the attribute `evpn.ectobase.dev/fabric=<its --fabric>`
-   and the device kind `DEVICE_KIND_TAP`. Core's computelet takes one
-   `--network-plugin-endpoint` per plugin, so a host may serve evpn beside
-   other network plugins, and a Machine may have interfaces of several
-   classes.
+   and the device kind `DEVICE_KIND_TAP`. A host may serve evpn beside
+   other network plugins, each on its own socket, and a Machine may have
+   interfaces of several classes.
 
 ### Upgrades
 
@@ -236,8 +247,7 @@ Upgrade in this order:
    older CRDs would prune (a lease's `spec.machine`, a FabricSubject's
    `addressFences`).
 2. **RBAC** (`deploy/rbac`), with the CRDs: a newer controller may need
-   more (this release: `machines` list, `fabricsubjects` watch and
-   delete).
+   more.
 3. **Controllers.** Replace the replicas one at a time. Every new leader
    draws a higher token and stamps every FabricSubject before it serves,
    so an old leader still running cannot write after it; the reflectors
@@ -481,7 +491,7 @@ The binaries default to none; the Helm chart sets both by default
 | `--hold-time` / `--keepalive` | reflector | GoBGP's 90 s; the example unit uses 9 s / 3 s | Set 9/3, so that a dead agent or controller is noticed in 9 s. |
 | `--graceful-restart-time` | reflector, agent | 120 s | How long peers keep a dead reflector's routes. The agents and reflectors must agree. |
 | `--deferral-time` | reflector | 30 s | The longest the reflector waits for its originators after a start. |
-| `--resync-interval` | controller | 10 s | How often grants are committed again, the subjects looked at again (through the informer) and the routes synced. |
+| `--resync-interval` | controller | 10 s | How often grants are committed again, the subjects looked at again (through the informer) and the routes synced. The hosts are assessed at least every 10 s too. |
 | `--collect-interval` | controller | 1 min | How often leases without grants are checked against their Machines, and the FabricSubjects of gone Machines deleted. |
 | `--address-fence-duration` | controller | 3 h | The longest an address fence cuts off other Machines' attachments (see [Address fencing](#address-fencing)). |
 
@@ -515,10 +525,10 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   - the VXLAN source;
   - the BGP identifier and session source;
   - the next hop of the host's routes;
-  - the `node` of each attachment.
+  - the VTEP of every binding (below).
 
-  It also has to match the address core reports for the host, for
-  address fencing (below).
+  It also has to be among the addresses the host's computelet reports,
+  for address fencing (below).
 
   An attachment keeps its node for its whole life, so the agent refuses
   to start with another `--vtep-address` while `node.json` has
@@ -527,8 +537,9 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   the taps are multi-queue. The ERI's Attach carries no queue count, so
   this one flag applies to every tap. It must match what
   cloud-hypervisor opens.
-- **`--endpoint`** (default `unix:///run/ectobase/evpn-node.sock`) is the
-  socket the computelet connects to.
+- **`--endpoint`** (default `unix:///run/ectobase/plugins/evpn-node.sock`)
+  is the agent's socket, in the directory where the computelet finds its
+  plugins.
 - **`--fabric`** (default `default`) is the fabric the host is on: the
   attribute `evpn.ectobase.dev/fabric` the agent advertises, which network
   classes select by. Set it to the controller's `--fabric` (the cells'
@@ -538,6 +549,43 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--sysctl-dir`** (default `/proc/sys/net`) is where the agent sets
   its devices' sysctls. In a container, mount the host's `/proc/sys/net`
   elsewhere and point this there (the chart: `/host/proc/sys/net`).
+
+### Bindings and repeated Attaches
+
+What an Attach answers to core is the attachment's **binding**, opaque to
+core: `{"vtep":"192.0.2.11","mac":"0a:…"}`, the host's `--vtep-address` and
+the MAC of the grant's context. Core hands it to the backend's Commit,
+which decodes it strictly (exactly those fields, in that form) and refuses
+the grant as a conflict when it does not decode, when the MAC is not the
+lease's, or, for a new attachment, when the VTEP is none of the addresses
+the host reports. A refused Commit originates no route.
+
+The binding depends on nothing but the grant and the host, so the same
+attachment gets the same bytes at every Attach, after an agent restart too.
+The agent declares its Attach safe to repeat: a repeated one answers as
+the first did, and one that arrives after its Detach is refused
+(`node.json` keeps a tombstone).
+
+### What the hosts' reports say
+
+The controller assesses every host for central at least every 10 s, and
+central places no Machine with an evpn interface on a host that is not
+ready (the HostProviderStatus objects, condition `Ready`):
+
+| Reason | Meaning |
+|---|---|
+| `OutstandingHostFence` | An address fence cuts off one of the host's addresses (below). The message names it, and when it ends at the latest. |
+| `ProviderUnavailable` | No route reflector is connected to the controller: no host is ready. Running attachments go on (see [Failure behaviour](#failure-behaviour)). |
+| `NoHostAddress` | The host reports no IPv4 address, so nothing says which VTEP is its. |
+
+A report does not say whether the host's own agent runs or has its
+sessions: core learns from the host whether the agent answers, and the
+agent logs the rest.
+
+Every report declares the exclusion guarantee, whose extent is the next
+section's. Its fence integrity is unhealthy, with an incident
+`undecodable-<name>`, while a stored FabricSubject cannot be decoded: the
+address fences in it are not enforced.
 
 ### Address fencing
 
@@ -574,18 +622,34 @@ A host loss costs one write per Fence, whatever the number of attachments
 on the host, and a repeated Fence writes nothing and keeps the fence's
 start time.
 
-**The computelet's `--storage-address` must therefore list the host's
-`--vtep-address`.** Give it once per address, the storage network's and
+**How far the cut-off goes.** The lost host's routes are withdrawn, so the
+other hosts drop their entries towards it: no guest elsewhere sends to it
+any more, and its MACs and addresses are free for the recovered Machines.
+It acts on the fabric, not on the host. A lost host that still runs can
+send VXLAN frames to the VTEPs and MACs it knows, and the other hosts
+deliver them, until underlay ACLs exist (see
+[Known gaps](#known-gaps)); its own guests keep reaching each other on it.
+
+**The computelet's `--storage-address` must list the host's
+`--vtep-address`.** The default does (every global unicast address of the
+host). When it is set, give it once per address, the storage network's and
 the VTEP, for example
 `--storage-address=10.0.1.11 --storage-address=192.0.2.11`, or use one
-address for both. Otherwise a Fence's addresses match no node, and only
-the fenced epochs' own routes go: the lost host's other machines stay
-announced until their own Fences arrive. The backend notices this on
-every Fence with host addresses: when a fenced attachment's VTEP is none
-of them, it logs a warning naming the VTEP and the addresses (`an address
-fence does not include the VTEP of a fenced attachment`). The ERI's
-FenceResponse has no field to carry it, so it shows only in the
-controller's log.
+address for both. A host that does not list it gets no evpn interface: the
+Commit is refused with a message that names the VTEP and the addresses.
+
+**A Fence that does not name the host fails.** When none of a Fence's
+addresses is a VTEP the fenced interface may still run on, the backend
+withdraws the fenced epochs' own routes but does not call the host cut
+off: it answers a conflict, `the lost host is not cut off: its addresses
+(…) do not include the VTEP address its interface was committed on (…)`,
+which central shows as the `Failed` entry of `evpn.ectobase.dev` in the
+Fence's status, and the Machine's recovery waits. A Fence's addresses
+cannot be changed, so correcting `--storage-address` helps the next loss,
+not this one: the backend enforces this one once the interface's old grants
+are withdrawn (deleted).
+The one thing the backend cannot check is an interface it never committed:
+it knows no VTEP of it, and enforces the Fence as it is.
 
 **An address fence is bounded.** It ends:
 
@@ -610,8 +674,17 @@ epoch starts a new one. It goes with its FabricSubject.
 
 **Trust.** The host-alive rule trusts the binding's node: a compromised
 computelet that writes a forged node into a fenced Machine's new-epoch
-binding can end the address fence of another host (see
+binding, and claims that address as its own, can end the address fence of
+another host (see
 [What a compromised host can and cannot do](#what-a-compromised-host-can-and-cannot-do)).
+
+**While the fence stands the host is not ready** (`OutstandingHostFence`),
+so central places nothing with an evpn interface on it. The host-alive
+rule therefore acts only on what was placed there before the report, and
+a fence normally ends by recovery elsewhere or by its duration. In a cell
+with no other host that can take the fenced Machines, the lost host stays
+unusable for evpn, once it is back, until `--address-fence-duration` ends:
+choose it with that in mind.
 
 The node is cut off while any Machine's address fence of it stands. An
 Unfence without a recovery ends nothing: core also unfences when a Fence
@@ -630,9 +703,8 @@ the host too, up to `--address-fence-duration`. When the host was not
 really lost (a partition that healed), an operator brings such a Machine
 back by:
 
-- recovering a fenced Machine of the host back onto it (its next epoch
-  there ends the host's address fences), or recovering such a Machine
-  elsewhere: its next epoch is a new attachment on another host; or
+- recovering such a Machine elsewhere: its next epoch is a new attachment
+  on another host; or
 - recovering the fenced Machines elsewhere and letting their Fences go;
   or
 - waiting for `--address-fence-duration`.
@@ -648,30 +720,33 @@ rbac`; `make test-chart` fails when it is stale): edit the template.
 `cmd/ectobase-evpn-controller`'s run test and the end-to-end test run the
 controller with exactly these permissions, through impersonation.
 
-- **ServiceAccount:** `ectobase-evpn-controller` in `ectobase-providers`
-  (the chart's `controller.namespace`), the plugin's registered provider
-  identity (see [Steps](#steps)). Rename it throughout if your identity
-  differs, and `ectobase-evpn-system` if your `--namespace` does.
-- **ClusterRole:**
+- **ServiceAccount:** `ectobase-evpn-controller` in `ectobase-providers`,
+  the plugin's registered provider identity (see [Steps](#steps)). Rename
+  it throughout if your identity differs, and `ectobase-evpn-system` if
+  your `--namespace` does.
+- **Core's ClusterRole `ectobase-network-provider`** (made by core's
+  central chart, bound here): what core's networkprovider does in the
+  controller, and events.
+- **ClusterRole of its own:**
   - `networks` and `networks/status`;
   - `networkleases`, `networkaddressclaims` and `networkvniclaims`;
-  - core's networkprovider set: `networkattachments` and their status,
-    `fences` and their status, `machines` (get, and list: the backend
-    deletes the FabricSubjects of gone Machines, and a lease stays while
-    its Machine wants it), `networkplugins` (get: the plugin's UID), and
-    `hostproviderstatuses` (read) with their status (patch), for core's
-    host reporter, which writes nothing while the backend has no
-    `AssessHosts`;
-  - events.
+  - `machines` (get, and list: the backend deletes the FabricSubjects of
+    gone Machines, and a lease stays while its Machine wants it).
 - **Role in `--namespace`:**
   - `fabricsubjects` (read through an informer: list and watch; deleted
     once their Machine is gone);
   - `fabricepochs`;
   - `coordination.k8s.io` `leases`.
-- **Role in `--provider-lease-namespace`** (`ectobase-system`): `leases`
-  (get, create, update, patch), for the provider Lease. Rename the
-  namespace if the core controller manager's `--provider-lease-namespace`
-  differs.
+- **Role in `--provider-lease-namespace`** (`ectobase-system`): the
+  provider Lease `network-plugin.evpn.ectobase.dev` (get, update, patch),
+  and creating `leases`: core's admission policy lets this identity create
+  only that one. Rename the namespace if the core controller manager's
+  `--provider-lease-namespace` differs.
+
+The chart's registration Job has an identity of its own,
+`<release>-register` in the release's namespace. It may get and update the
+NetworkPlugin `evpn.ectobase.dev`, create NetworkPlugins, and get the
+controller's ServiceAccount, and nothing else.
 
 **Tenants.** Tenants may create, read and delete `Network`s. They may be
 allowed to read `NetworkLease`s, which show their interfaces' addresses.
@@ -722,14 +797,16 @@ tenant roles.
   underlay ACLs yet);
 - answer for, or drop, the traffic of the attachments it hosts;
 - read every route;
-- report bindings (node, mac) for its own grants, which the backend
-  originates. One limit applies: two subjects never share a MAC on one
-  VNI (that Commit is CONFLICT).
-- through a compromised computelet, which reports the bindings: write a
-  forged node into a fenced Machine's new-epoch binding, and so end the
-  address fence of another (lost) host (see
-  [Address fencing](#address-fencing)). The binding's node is not checked
-  against the host that reported it.
+- have the backend originate routes for its own grants, with their leased
+  MACs, towards one of the addresses it reports: a new attachment's
+  binding that names another VTEP, or any binding with another MAC, is
+  refused (see [Bindings and repeated Attaches](#bindings-and-repeated-attaches));
+- through a compromised computelet, which reports both the bindings and
+  the host's addresses: claim another host's VTEP as its own. Its grants'
+  routes then lead to that host, and a fenced Machine's new epoch bound
+  there ends the address fence of that (lost) host (see
+  [Address fencing](#address-fencing)). Nothing but the host's own word
+  says which addresses it has.
 
 **It cannot:**
 
@@ -841,9 +918,12 @@ most that long.
   interface on that Network (or with the next collection). A lease of an
   earlier Network of the same name (deleted and created again) goes once
   no grant holds it; until then the new grant is retried.
+- **MACs come from the lease only.** A Machine cannot ask for one: the
+  grant's context carries the lease's, and the agent and the backend take
+  no other.
 - **MAC conflicts.** A Commit whose MAC another interface's live
-  attachment already has on the VNI (a Machine that requested its own
-  MAC) is refused as `CONFLICT` with a message starting `MACInUse:`. Core
+  attachment already has on the VNI (a lease deleted by hand and its MAC
+  taken again) is refused as `CONFLICT` with a message starting `MACInUse:`. Core
   shows it on the grant as `Ready=False/BindingConflict` with that
   message, and retries it every resync interval.
 - **The backend's subjects.** The backend keeps one `FabricSubject` per
@@ -954,6 +1034,12 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
 
 - **A reflector outage.** The hosts' kernel FDB stays as programmed, and
   forwarding continues.
+  - With no reflector connected to the controller, every host is reported
+    not ready (`ProviderUnavailable`): central places no new evpn
+    interface. Nothing that runs is disturbed: no grant changes and no
+    route is dropped from the stored state. Withdrawals wait too: a Fence
+    is recorded at once, but answered `Unavailable`, and so not
+    `Enforced`, until a reflector is connected and takes them.
   - An agent programs only while synced: a session is established and its
     End-of-RIB has arrived. Changes therefore wait until a reflector is
     back.
@@ -1081,9 +1167,12 @@ The CRD also enforces these rules:
   (see [Leader election](#leader-election)).
 - **One queue count.** A tap's queue count is the agent's
   `--tap-queues`, not per interface.
-- **Requested MACs are not checked.** A host can bind any MAC for its own
-  grants (a requested MAC wins over the lease's), provided no other
-  subject has it on that VNI.
+- **A host's addresses are its own word.** A compromised computelet can
+  claim another host's VTEP (see
+  [What a compromised host can and cannot do](#what-a-compromised-host-can-and-cannot-do)).
+- **An address fence ends by its duration at the latest**, evidence or
+  not. A host still partitioned and running after it is announced again,
+  if its Machines' grants still stand.
 - **An address fence also cuts off Machines core did not fence** on the
   lost host, for as long as it lasts (see
   [Address fencing](#address-fencing)).
@@ -1094,5 +1183,3 @@ The CRD also enforces these rules:
 - **Slow updates after a reflector restart.** With follower replicas, a
   restarted reflector withholds updates for up to `--deferral-time`
   (forwarding is unaffected).
-- **No DaemonSet or Deployment manifests yet.** See
-  [Deployment](#deployment).

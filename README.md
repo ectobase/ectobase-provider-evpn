@@ -26,6 +26,8 @@ by a Fence without the lost host's help.
     `vx-<vni>`), and the tap has its own DHCP server.
   - Its own nftables table keeps the bridges' frames out of the host's
     conntrack and NAT (kube-proxy, CNIs) under br_netfilter.
+  - Core's computelet finds it by its socket,
+    `/run/ectobase/plugins/evpn-node.sock`.
   - Its receive-only speaker takes the fabric's routes, which the agent
     programs into the kernel's FDB, bridge and neighbour tables.
 
@@ -105,7 +107,13 @@ stored state, and only the leader originates:
 
 A Fence therefore takes effect centrally. It withdraws the fenced epochs'
 routes, and with the host's address it withdraws every route of that host.
-The agents then drop their entries for those routes.
+The agents then drop their entries for those routes. A Fence whose
+addresses do not name the host it is about fails rather than pretend, and
+a host that runs on in spite of its Fence can still send to MACs it knows.
+
+The provider registers itself (the chart's Job names its ServiceAccount on
+the NetworkPlugin `evpn.ectobase.dev`), and tells central which hosts it
+can serve: none without a route reflector, nor one under an address fence.
 
 [`docs/operations.md`](docs/operations.md) covers deployment, host
 requirements, configuration, RBAC, the trust model, leader election,
