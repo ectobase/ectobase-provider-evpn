@@ -2,11 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package controller is the evpn provider's central component
-// (ectobase-evpn-controller): the Network controller, and, on the leader
-// only, the fabric speaker, the NetworkRuntime backend served in-process
-// over a unix socket, and core's networkprovider with this provider's hooks.
+// (ectobase-evpn-controller): on the leader only, the fabric speaker, the
+// NetworkRuntime backend served in-process over a unix socket, core's
+// networkprovider with this provider's hooks, and the Network controller.
 // One leader election covers all of them, so the networkprovider always
 // talks to a backend whose speaker runs.
+//
+// It reaches three kinds of API servers:
+//   - the state API (Options.StateConfig) holds what the backend is without:
+//     the FabricSubjects, the FabricEpoch and the leader-election Lease.
+//     Without it nobody leads;
+//   - central (Options.Config) has the grants, Fences, Networks and claims.
+//     While it is away the Network controller and the networkprovider's side
+//     of central wait and start again, and the rest goes on;
+//   - each cell's (Options.Cells) has the grants and Fences of its own
+//     executions. One being away changes nothing for another.
 package controller
 
 import (
@@ -17,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +55,7 @@ import (
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/networkprovider"
+	"github.com/ectobase/ectobase/pkg/providercell"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/ctlsock"
@@ -79,6 +91,17 @@ const (
 type Options struct {
 	// Config reaches central. Required.
 	Config *rest.Config
+	// StateConfig reaches the API server that holds, in Namespace, the
+	// FabricSubjects, the FabricEpoch and the leader-election Lease. Default:
+	// Config. A cell's recovery needs it, the cell's own API and a route
+	// reflector, and nothing else.
+	StateConfig *rest.Config
+	// Cells are the cells served directly, also while central is away
+	// (networkprovider.Options.Cells). They need EnableDelegation.
+	Cells []providercell.Cell
+	// EnableDelegation lets central delegate subjects to cells
+	// (fabric.Config.Delegation).
+	EnableDelegation bool
 	// Plugin is the network plugin served: the plugin of the network
 	// classes whose interfaces evpn realizes (the grants'
 	// runtime.ectobase.dev/provider label and Fence enforcer name). Default
@@ -97,7 +120,8 @@ type Options struct {
 	VNIs VNIRange
 	// FabricMTU is the underlay's MTU. Default DefaultFabricMTU.
 	FabricMTU int32
-	// Namespace holds the FabricSubjects and the leader-election Lease.
+	// Namespace holds the FabricSubjects, the FabricEpoch and the
+	// leader-election Lease, in the state API.
 	// Default DefaultNamespace.
 	Namespace string
 	// Speaker configures the backend's speaker; Restarting and OriginateOnly
@@ -166,6 +190,9 @@ func (o *Options) complete() error {
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
 	}
+	if err := providercell.Validate(o.Cells); err != nil {
+		return fmt.Errorf("controller: Cells: %w", err)
+	}
 	o.Speaker.Restarting, o.Speaker.OriginateOnly = true, true
 	if o.Speaker.GracefulRestartTime == 0 {
 		o.Speaker.GracefulRestartTime = DefaultGracefulRestartTime
@@ -206,7 +233,13 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	ctrl.SetLogger(logr.FromSlogHandler(o.Log.Handler()))
-	l := &leader{o: o, done: make(chan struct{})}
+	l := &leader{o: o, done: make(chan struct{}), ownState: o.StateConfig != nil}
+	if !l.ownState {
+		if o.StateConfig = o.Config; len(o.Cells) > 0 {
+			o.Log.Warn("the fabric's state is in central's API server: the cells recover without central's controllers and its ectobase API, but not without that API server (--state-kubeconfig)")
+		}
+		l.o = o
+	}
 	mo := ctrl.Options{
 		Scheme:                 Scheme(),
 		Metrics:                metricsserver.Options{BindAddress: o.MetricsBindAddress},
@@ -224,7 +257,7 @@ func Run(ctx context.Context, o Options) error {
 		mo.LeaderElection, mo.LeaderElectionResourceLockInterface = true, l.lock
 		mo.LeaseDuration, mo.RenewDeadline, mo.RetryPeriod = ptr.To(LeaseDuration), ptr.To(RenewDeadline), ptr.To(RetryPeriod)
 	}
-	mgr, err := ctrl.NewManager(o.Config, mo)
+	mgr, err := ctrl.NewManager(o.StateConfig, mo)
 	if err != nil {
 		return fmt.Errorf("controller: the manager: %w", err)
 	}
@@ -234,19 +267,19 @@ func Run(ctx context.Context, o Options) error {
 	if err := mgr.AddReadyzCheck("ping", healthz.Ping); err != nil {
 		return err
 	}
-	direct, err := client.New(o.Config, client.Options{Scheme: Scheme()})
-	if err != nil {
+	if l.central, err = client.New(o.Config, client.Options{Scheme: Scheme()}); err != nil {
 		return err
 	}
-	l.direct = direct
+	if l.state, err = client.New(o.StateConfig, client.Options{Scheme: Scheme()}); err != nil {
+		return err
+	}
 	// One Hooks for the networkprovider and the Network controller: its mutex
 	// serializes a collection with the Prepares and Releases of this replica.
-	l.hooks = &Hooks{Client: direct, Reader: direct, Fabric: o.Fabric, Machines: MachineReader{Reader: direct}}
-	if err := (&NetworkReconciler{Client: mgr.GetClient(), Reader: direct, VNIs: o.VNIs, FabricMTU: o.FabricMTU,
-		Hooks: l.hooks, CollectInterval: o.CollectInterval}).SetupWithManager(mgr); err != nil {
+	l.hooks = &Hooks{Client: l.central, Reader: l.central, Fabric: o.Fabric, Machines: MachineReader{Reader: l.central}}
+	if err := mgr.Add(l); err != nil {
 		return err
 	}
-	if err := mgr.Add(l); err != nil {
+	if err := mgr.Add(standby{l}); err != nil {
 		return err
 	}
 	err = mgr.Start(ctx)
@@ -265,7 +298,7 @@ func leaseLock(o Options) (resourcelock.Interface, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := rest.AddUserAgent(rest.CopyConfig(o.Config), "leader-election")
+	cfg := rest.AddUserAgent(rest.CopyConfig(o.StateConfig), "leader-election")
 	core, err := corev1client.NewForConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -278,11 +311,15 @@ func leaseLock(o Options) (resourcelock.Interface, error) {
 		resourcelock.ResourceLockConfig{Identity: host + "_" + string(uuid.NewUUID())})
 }
 
-// leader runs the fabric on the leader: speaker, backend, networkprovider.
+// leader runs the fabric on the leader: speaker, backend, networkprovider,
+// and the Network controller.
 type leader struct {
-	o      Options
-	direct client.Client
-	hooks  *Hooks
+	o Options
+	// central and state read and write the two API servers, uncached.
+	central, state client.Client
+	// ownState: the state API was configured apart from central.
+	ownState bool
+	hooks    *Hooks
 	// lock is the leader-election Lease; nil without leader election.
 	lock *renewLock
 	// started is set when Start begins; done is closed when it returned.
@@ -312,15 +349,23 @@ func (l *leader) Start(ctx context.Context) error {
 	if err := l.leading(); err != nil {
 		return err
 	}
+	if l.ownState {
+		if err := l.checkState(ctx); err != nil {
+			return err
+		}
+	}
 	// The fencing token: one more than the last leader's (FabricEpoch),
 	// not the Lease's leaseTransitions, which restart at 0 when the Lease
 	// is deleted.
-	token, err := fabric.NextLeaderToken(ctx, l.direct, o.Namespace)
+	token, err := fabric.NextLeaderToken(ctx, l.state, o.Namespace, cellsID(o.Cells))
 	if err != nil {
 		return fmt.Errorf("controller: drawing the leader token: %w", err)
 	}
 	o.Log.Info("leading", "leaderToken", token)
 	ctx, cancel := context.WithCancelCause(ctx)
+	// The last to wait for: the speaker goes before it.
+	var networks sync.WaitGroup
+	defer networks.Wait()
 	defer cancel(nil)
 	sp, err := speaker.Start(ctx, o.Speaker)
 	if err != nil {
@@ -339,11 +384,12 @@ func (l *leader) Start(ctx context.Context) error {
 	// connects and the backend serves: from then on the previous leader's
 	// writes of them are refused.
 	b, err := fabric.New(ctx, fabric.Config{
-		Store:      &fabric.CRDStore{Client: l.direct, Cache: subjects, Namespace: o.Namespace, LeaderToken: token},
+		Store:      &fabric.CRDStore{Client: l.state, Cache: subjects, Namespace: o.Namespace, LeaderToken: token},
 		Originator: sp, ResyncInterval: o.ResyncInterval, Log: o.Log.With("component", "backend"),
 		Leading:  l.leading,
 		Machines: l.machineUIDs, GCInterval: o.CollectInterval,
 		AddressFenceDuration: o.AddressFenceDuration,
+		Delegation:           o.EnableDelegation,
 	})
 	if err != nil {
 		return err
@@ -380,6 +426,8 @@ func (l *leader) Start(ctx context.Context) error {
 		return err
 	}
 	defer stop()
+	networks.Go(func() { l.keepNetworks(ctx) })
+	// Its cells need no election of their own: this one covers the process.
 	err = networkprovider.Run(ctx, networkprovider.Options{
 		Plugin:                 o.Plugin,
 		ProviderLeaseNamespace: o.ProviderLeaseNamespace,
@@ -389,6 +437,7 @@ func (l *leader) Start(ctx context.Context) error {
 		ResyncInterval:         o.ResyncInterval,
 		DisableLeaderElection:  true,
 		MetricsBindAddress:     "0",
+		Cells:                  o.Cells,
 	})
 	if cause := context.Cause(ctx); errors.Is(cause, errDeposed) {
 		o.Log.Error("stopping the leader's part", "reason", "Deposed", "error", cause)
@@ -421,7 +470,7 @@ func serve(b *fabric.Backend, endpoint string) (*grpc.ClientConn, func(), error)
 // subjectCache starts an informer of the FabricSubjects in o.Namespace,
 // stopped with ctx, and waits until it synced.
 func subjectCache(ctx context.Context, o Options) (cache.Cache, error) {
-	c, err := cache.New(o.Config, cache.Options{Scheme: Scheme(), DefaultNamespaces: map[string]cache.Config{o.Namespace: {}},
+	c, err := cache.New(o.StateConfig, cache.Options{Scheme: Scheme(), DefaultNamespaces: map[string]cache.Config{o.Namespace: {}},
 		// A lost watch leaves the cache behind: the resync then reads more
 		// from the apiserver, and misses another writer's create until it
 		// comes back. Say so loudly.
@@ -450,10 +499,12 @@ func subjectCache(ctx context.Context, o Options) (cache.Cache, error) {
 // machineUIDs lists every Machine of central, live and by pages, and
 // returns their UIDs.
 func (l *leader) machineUIDs(ctx context.Context) (map[string]bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	uids := map[string]bool{}
 	var list computev1alpha1.MachineList
 	for {
-		if err := l.direct.List(ctx, &list, client.Limit(500), client.Continue(list.Continue)); err != nil {
+		if err := l.central.List(ctx, &list, client.Limit(500), client.Continue(list.Continue)); err != nil {
 			return nil, err
 		}
 		for _, m := range list.Items {

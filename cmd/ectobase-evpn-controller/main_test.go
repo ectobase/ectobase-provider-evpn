@@ -88,6 +88,18 @@ func TestFlags(t *testing.T) {
 		c.options.Speaker.GracefulRestartTime != 60 || c.options.Speaker.HoldTime != 30 || c.options.Speaker.KeepaliveInterval != 10 {
 		t.Fatalf("timers: %+v, %v", c, err)
 	}
+	// Delegation is a switch, off by default; the state is central's.
+	if c, err := parseFlags(ok); err != nil || c.options.EnableDelegation || c.options.Cells != nil || c.stateKubeconfig != "" {
+		t.Fatalf("delegation without its flags: %+v, %v", c, err)
+	}
+	cells := filepath.Join(t.TempDir(), "cells.yaml")
+	if err := os.WriteFile(cells, []byte("cells:\n- {name: cell-a, uid: uid-a, kubeconfig: /a, hostRanges: [192.0.2.0/24]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := parseFlags(with("--cells-config="+cells, "--enable-delegation", "--state-kubeconfig=/state")); err != nil || !c.options.EnableDelegation ||
+		len(c.options.Cells) != 1 || c.options.Cells[0].UID != "uid-a" || c.stateKubeconfig != "/state" {
+		t.Fatalf("delegation: %+v, %v", c, err)
+	}
 	pw := filepath.Join(t.TempDir(), "pw")
 	if err := os.WriteFile(pw, []byte("s3cret\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -113,6 +125,7 @@ func TestFlags(t *testing.T) {
 		with("--bgp-password-file=/nonexistent"),
 		with("--ttl-security-hops=255"),
 		with("--provider-lease-namespace="),
+		with("--cells-config=/nonexistent"),
 		with("--graceful-restart-time=30"), // renamed --bgp-graceful-restart-time
 		{"--what"},
 	} {

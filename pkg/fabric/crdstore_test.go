@@ -184,7 +184,7 @@ func TestNextLeaderTokenSurvivesADeletedCounter(t *testing.T) {
 	ns := kubetest.Namespace(t, c)
 	ctx := context.Background()
 	for want := int64(1); want <= 2; want++ {
-		if got, err := NextLeaderToken(ctx, c, ns); err != nil || got != want {
+		if got, err := NextLeaderToken(ctx, c, ns, ""); err != nil || got != want {
 			t.Fatalf("token %d (%v), want %d", got, err, want)
 		}
 	}
@@ -193,7 +193,7 @@ func TestNextLeaderTokenSurvivesADeletedCounter(t *testing.T) {
 	must(t, commit(old, "a1", 1, active, nodeA))
 
 	must(t, c.Delete(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: evpnv1alpha1.FabricEpochName}}))
-	token, err := NextLeaderToken(ctx, c, ns)
+	token, err := NextLeaderToken(ctx, c, ns, "")
 	if err != nil || token != 6 {
 		t.Fatalf("token after the counter was deleted: %d (%v), want 6", token, err)
 	}
@@ -203,7 +203,7 @@ func TestNextLeaderTokenSurvivesADeletedCounter(t *testing.T) {
 	_, err = next.Fence(ctx, &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
 	must(t, err)
 	expectRoutes(t, rec)
-	if got, err := NextLeaderToken(ctx, c, ns); err != nil || got != 7 {
+	if got, err := NextLeaderToken(ctx, c, ns, ""); err != nil || got != 7 {
 		t.Fatalf("the token after that: %d (%v), want 7", got, err)
 	}
 }
@@ -217,7 +217,7 @@ func TestNextLeaderTokenSurvivesARestoredCounter(t *testing.T) {
 	ns := kubetest.Namespace(t, c)
 	ctx := context.Background()
 	for want := int64(1); want <= 2; want++ {
-		if got, err := NextLeaderToken(ctx, c, ns); err != nil || got != want {
+		if got, err := NextLeaderToken(ctx, c, ns, ""); err != nil || got != want {
 			t.Fatalf("token %d (%v), want %d", got, err, want)
 		}
 	}
@@ -230,7 +230,7 @@ func TestNextLeaderTokenSurvivesARestoredCounter(t *testing.T) {
 	key := metav1.ObjectMeta{Namespace: ns, Name: evpnv1alpha1.FabricEpochName}
 	must(t, c.Delete(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: key}))
 	must(t, c.Create(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: key, Spec: evpnv1alpha1.FabricEpochSpec{Epoch: 1}}))
-	token, err := NextLeaderToken(ctx, c, ns)
+	token, err := NextLeaderToken(ctx, c, ns, "")
 	if err != nil || token != 6 {
 		t.Fatalf("token after the counter was restored to 1: %d (%v), want 6", token, err)
 	}
