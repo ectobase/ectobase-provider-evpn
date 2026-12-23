@@ -759,7 +759,8 @@ it knows no VTEP of it, and answers as if the host was cut off.
 **An address fence is bounded.** It ends:
 
 - **when the host proves alive:** a fenced Machine's next epoch (above its
-  fenced epoch) is committed on the fenced node. Its binding came from
+  fenced epoch) is committed on the fenced node for the first time (the
+  same Commit repeated, as every resync does, tells nothing). Its binding came from
   that host's computelet after the Fence, so the host runs (a Commit that
   names no host tells nothing of one, and ends no fence), and **every**
   address fence of that node ends at once (log: `a host cut off by an
@@ -772,7 +773,8 @@ it knows no VTEP of it, and answers as if the host was cut off.
   Fence go. Whichever comes last, the Unfence or the next epoch's Commit,
   ends that Machine's fence; or
 - `--address-fence-duration` (default 3 h, as long as provider-ceph's
-  blocklist entries) after its first Fence.
+  blocklist entries) after the Fence; a Fence of a later epoch starts the
+  time anew, the same one repeated does not.
 
 An ended fence is kept (marked `ended`), so the same Fence repeated, by a
 retry or by core's re-fencing, cuts nothing off again; a Fence of a later

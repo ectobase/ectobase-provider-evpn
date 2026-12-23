@@ -50,9 +50,9 @@ type FabricAddressFence struct {
 	BaseEpoch int64 `json:"baseEpoch"`
 	// UpTo is the epoch the Fence fenced the subject up to.
 	UpTo int64 `json:"upTo"`
-	// Since is when the subject's first Fence with the address came; a
-	// repeated Fence leaves it. The fence ends the backend's address-fence
-	// duration after it.
+	// Since is when the subject's Fence up to UpTo with the address came
+	// first; the same Fence repeated leaves it, and one of a later epoch sets
+	// it anew. The fence ends the backend's address-fence duration after it.
 	Since metav1.Time `json:"since"`
 	// Unfenced: the subject was unfenced since. The fence then ends as soon
 	// as the subject has a live attachment above UpTo (it recovered); an

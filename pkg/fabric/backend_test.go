@@ -771,15 +771,25 @@ func TestARecoveryBackOnTheFencedHostEndsItsAddressFence(t *testing.T) {
 	_, err = b.Commit(context.Background(), recovery)
 	must(t, err)
 	expectRoutes(t, rec)
-	// Nor does one whose host was not assessed: repeated, it is done already.
+	// Nor does it repeated with its host, assessed or not: it is done already.
 	recovery.Host = hostA
 	_, err = b.Commit(context.Background(), recovery)
 	must(t, err)
-	expectRoutes(t, rec)
 	assess(t, b, targetOf(hostA, nodeA))
 	_, err = b.Commit(context.Background(), recovery)
 	must(t, err)
-	recovered := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: nodeA, MAC: "02:ec:00:00:00:21", IP: "10.10.0.21", LocalPref: routes.PrefActive, Epoch: 2}
+	expectRoutes(t, rec)
+	// The next epoch there does, and its host has to be the node's.
+	_, err = b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
+	must(t, err)
+	recovery.AttachmentId, recovery.Epoch, recovery.Host = "a3", 3, hostB
+	_, err = b.Commit(context.Background(), recovery)
+	refused(t, "a Commit whose host was not assessed", err, "", codes.Unavailable)
+	expectRoutes(t, rec)
+	recovery.Host = hostA
+	_, err = b.Commit(context.Background(), recovery)
+	must(t, err)
+	recovered := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: nodeA, MAC: "02:ec:00:00:00:21", IP: "10.10.0.21", LocalPref: routes.PrefActive, Epoch: 3}
 	expectRoutes(t, rec, recovered, otherRoute)
 	must(t, commitOther())
 	puts := st.puts
