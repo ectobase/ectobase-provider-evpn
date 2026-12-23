@@ -46,8 +46,11 @@ The provider keeps the rest for itself:
 | `NetworkLease` | namespaced | controller | One per machine interface and Network (machine UID + interface + Network): its MAC and IP, its Machine's name, and the grants holding it. It stays while its Machine has the interface on the Network, grants or not, so a recovery keeps the address. |
 | `NetworkAddressClaim` | namespaced | controller | One per leased IP and MAC, named by the address. The apiserver then admits only one holder per address. |
 | `NetworkVNIClaim` | cluster | controller | One per VNI in use, named by the VNI. |
-| `FabricSubject` | controller's namespace | controller (leader) | The backend's durable state for one subject, stamped with the leader's token. Deleted once its Machine is gone and its attachments are withdrawn. |
-| `FabricEpoch` | controller's namespace | controller (leader) | The `leader` counter that tokens are drawn from. |
+| `FabricSubject` | controller's namespace, in the state API | controller (leader) | The backend's durable state for one subject, stamped with the leader's token. Deleted once its Machine is gone and its attachments are withdrawn, but never once it was delegated to a cell. |
+| `FabricEpoch` | controller's namespace, in the state API | controller (leader) | The `leader` counter that tokens are drawn from. |
+
+The state API is central's kube-apiserver, unless `--state-kubeconfig` names
+another ([Cells](docs/operations.md#cells)).
 
 ## Using a Network
 
@@ -115,8 +118,12 @@ The provider registers itself (the chart's Job names its ServiceAccount on
 the NetworkPlugin `evpn.ectobase.dev`), and tells central which hosts it
 can serve: none without a route reflector, nor one under an address fence.
 
+With `--enable-delegation` and `--cells-config` the controller also serves
+cells directly: a cell recovers its Machines on another of its hosts while
+central is away. Both are off by default.
+
 [`docs/operations.md`](docs/operations.md) covers deployment, host
-requirements, configuration, RBAC, the trust model, leader election,
+requirements, configuration, cells, RBAC, the trust model, leader election,
 failure behaviour and the known gaps.
 
 ## Development

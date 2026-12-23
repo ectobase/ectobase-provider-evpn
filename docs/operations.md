@@ -1,7 +1,7 @@
 # Operating the evpn provider
 
-This document covers deployment, host requirements, configuration, RBAC,
-the trust model, leader election, failure behaviour and the known gaps.
+This document covers deployment, host requirements, configuration, cells,
+RBAC, the trust model, leader election, failure behaviour and the known gaps.
 The design is in the provider's spec; the README has an overview.
 
 ## Deployment
@@ -245,13 +245,16 @@ Upgrade in this order:
 
 1. **CRDs** (`config/crd/bases`), first: newer controllers write fields
    older CRDs would prune (a lease's `spec.machine`, a FabricSubject's
-   `addressFences`).
+   `addressFences` and their `baseEpoch`, a `FabricEpoch`'s `cells`). With
+   `--state-kubeconfig`, in both API servers.
 2. **RBAC** (`deploy/rbac`), with the CRDs: a newer controller may need
    more.
 3. **Controllers.** Replace the replicas one at a time. Every new leader
    draws a higher token and stamps every FabricSubject before it serves,
    so an old leader still running cannot write after it; the reflectors
    keep the old leader's routes for its graceful-restart time meanwhile.
+   Once a Machine is delegated to a cell, never go back to a version
+   without delegation: it would take calls that the record refuses.
 4. **Reflectors, one at a time.** Wait until the restarted one has its
    sessions back (its clients are synced through the other meanwhile;
    with followers it may withhold updates for `--deferral-time`).
@@ -508,6 +511,10 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--fabric`** (default `default`) is the ComputeCell label value.
 - **`--namespace`** (default `ectobase-evpn-system`) holds the
   FabricSubjects, the `FabricEpoch` and the Lease.
+- **`--state-kubeconfig`** (default: central) is the API server these three
+  are in, **`--cells-config`** (default: none) the file of the cells served
+  directly, and **`--enable-delegation`** (default false) lets central
+  delegate to them. See [Cells](#cells).
 - **`--provider-lease-namespace`** (default `ectobase-system`) holds the
   networkprovider's provider Lease, `network-plugin.evpn.ectobase.dev`. It
   must equal the core controller manager's `--provider-lease-namespace`,
@@ -587,6 +594,94 @@ section's. Its fence integrity is unhealthy, with an incident
 `undecodable-<name>`, while a stored FabricSubject cannot be decoded: the
 address fences in it are not enforced.
 
+A cell that is served directly gets reports of its own hosts only, and its
+incident is `undecodable-subject`: which one is central's to know.
+
+### Cells
+
+Central may delegate a Machine's interface to the cell it runs in, for a
+range of epochs. The cell then commits, withdraws and fences those epochs
+itself, and central no longer does, until it ends the delegation by fencing
+or releasing the whole range. The backend judges every call by what it
+stored with the subject. This is about **network authority**: whose word
+decides which host an address is announced from. It says nothing about who
+may write a disk.
+
+Two switches, both off by default:
+
+- `--enable-delegation` offers this to central (the capability
+  `eri.ectobase.dev/delegation`). Without it central delegates nothing.
+  Do not turn it off while delegations exist: they stay on record and in
+  force, but the cells are not served any more, and recover nothing.
+- `--cells-config=PATH` lists the cells the controller serves over their own
+  API, read once at the start:
+
+  ```yaml
+  cells:
+  - name: cell-a
+    uid: 0b5e...                 # of its ComputeCell in central
+    kubeconfig: /etc/cells/a     # as system:provider:evpn.ectobase.dev
+    hostRanges: ["10.10.0.0/24"] # as in the ComputeCell; no two cells overlap
+  ```
+
+  A host address outside the cell's ranges is refused before it reaches the
+  backend.
+
+In the chart these are `controller.enableDelegation` and `controller.cells`,
+and `--state-kubeconfig` below is `controller.state.kubeconfigSecret`: what
+that API server needs is then in the ConfigMap `<release>-controller-state`.
+
+**Where the state is.** A cell's recovery needs the cell's own API, a route
+reflector, and the *state API*: the one with the FabricSubjects, the
+`FabricEpoch` and the leader-election Lease. By default that is central's
+kube-apiserver, so the cells do without central's controllers, but not
+without its API server; the controller warns of it at its start. To go on
+without that too, give `--state-kubeconfig` another API server, with the
+CRDs `fabricsubjects` and `fabricepochs`, the namespace `--namespace`, and
+the Role of that namespace ([RBAC](#rbac)). In central the Role then needs
+only `get` on `fabricepochs`.
+
+- **Choose it before the first start.** The state is not moved. A state API
+  without a `FabricEpoch` is taken for a new fabric only when central has
+  none either, so the first start needs central:
+  - central has one: the controller refuses to run and names it. Move
+    every FabricSubject and the `FabricEpoch` with every replica stopped,
+    or, if the fabric starts anew, delete the one in central;
+  - central does not answer, or forbids the question: the controller waits
+    and logs `not serving yet`.
+- **Back it up, and never restore an old copy while Machines are
+  delegated**, nor delete a FabricSubject: the record is what keeps a
+  fenced epoch out. A subject whose record is gone refuses its cell
+  (`NOT_DELEGATED`). For the same reason a FabricSubject that was ever
+  delegated is never collected: it stays, small, after its Machine is gone.
+- **One state API per fabric.** Two installations with different ones on the
+  same fabric do not know each other's fences.
+
+**One installation serves every cell.** Library, speaker and backend run
+under one leader election. Replicas must have the same `--cells-config`; a
+standby with other cells than the leader logs `the leader serves other
+cells`, and nobody serves those that only it has. One controller per cell
+is therefore not supported. All cells share the leader: while it restarts,
+no cell's Fence completes (about the lease duration, 15 s, plus its start),
+and running guests are not affected. A cell whose API is away delays no
+other.
+
+**While central is away** the leader goes on, and one can start and take
+over. The Network controller waits and starts again, and nothing is
+collected. No new Network, lease or delegation is made.
+
+**What a cell cannot do.** Its Commit must name a host, by name and UID, that
+was assessed for that cell, and one of that host's addresses as the VTEP.
+Its Unfence ends only address fences its own Fences set. Errors to a cell
+name no other subject. A subject is one object of the state API, so a cell's
+calls stop growing it early, and central's Fence always fits: a Commit is
+refused (`RESOURCE_EXHAUSTED`) once the subject has 256 KiB, a Fence with
+host addresses and the Withdraw of an attachment that was never committed at
+512 KiB. A Fence without addresses, or the Withdraw of a committed
+attachment, is never refused for its size. One Fence takes at most 64 host
+addresses; of central's with more, 64 are cut off, the subject's own VTEPs
+first.
+
 ### Address fencing
 
 A Fence for a lost host carries core's Host addresses (`host_addresses`).
@@ -665,7 +760,8 @@ it knows no VTEP of it, and answers as if the host was cut off.
 
 - **when the host proves alive:** a fenced Machine's next epoch (above its
   fenced epoch) is committed on the fenced node. Its binding came from
-  that host's computelet after the Fence, so the host runs, and **every**
+  that host's computelet after the Fence, so the host runs (a Commit that
+  names no host tells nothing of one, and ends no fence), and **every**
   address fence of that node ends at once (log: `a host cut off by an
   address fence is alive`). This is what happens after a `CellLost`,
   whose hosts are not quarantined and whose Machines recover back onto
@@ -680,7 +776,10 @@ it knows no VTEP of it, and answers as if the host was cut off.
 
 An ended fence is kept (marked `ended`), so the same Fence repeated, by a
 retry or by core's re-fencing, cuts nothing off again; a Fence of a later
-epoch starts a new one. It goes with its FabricSubject.
+epoch starts a new one. It goes with its FabricSubject. A cell's address
+fences are kept apart from central's of the same node (`baseEpoch`, the
+delegation they were set under; 0 is central's): the node is cut off while
+either stands.
 
 **Trust.** The host-alive rule trusts the binding's node: a compromised
 computelet that writes a forged node into a fenced Machine's new-epoch
@@ -747,6 +846,9 @@ controller with exactly these permissions, through impersonation.
     once their Machine is gone);
   - `fabricepochs`;
   - `coordination.k8s.io` `leases`.
+
+  With `--state-kubeconfig` this Role belongs in that API server, for the
+  identity in the kubeconfig, and central keeps `get` on `fabricepochs`.
 - **Role in `--provider-lease-namespace`** (`ectobase-system`): the
   provider Lease `network-plugin.evpn.ectobase.dev` (get, update, patch),
   and creating `leases`: core's admission policy lets this identity create
@@ -938,7 +1040,8 @@ most that long.
   message, and retries it every resync interval.
 - **The backend's subjects.** The backend keeps one `FabricSubject` per
   interface. It deletes the subjects whose Machine is gone (listed live,
-  every `--collect-interval`) and whose attachments are all withdrawn; a
+  every `--collect-interval`), whose attachments are all withdrawn, and
+  that were never delegated to a cell; a
   Machine UID is never used again. Its verbs cost the same whatever the
   number of interfaces: it keeps its routes indexed per key, and checks
   and updates only a verb's own routes at its speaker. With 4,000
@@ -955,11 +1058,13 @@ leader runs, in this order:
 1. the speaker;
 2. the backend;
 3. core's networkprovider (with its own leader election disabled, so it
-   never talks to a backend whose speaker is down).
+   never talks to a backend whose speaker is down);
+4. the Network controller, which starts again on its own when central was
+   away.
 
-The Network controller runs on the leader too (controller-runtime's
-leader election covers it). Followers only stand by: no controller, no
-speaker.
+Followers only stand by: no controller, no speaker. The Lease, the token and
+the stored state are all in the state API ([Cells](#cells)), so losing
+central ends no leader unless the two are the same.
 
 **The token and Deposed.**
 
@@ -983,7 +1088,8 @@ speaker.
   `Deposed`, abandons its speaker and exits non-zero. systemd or
   Kubernetes restarts it as a follower.
 - **Deleting is harmless.** Deleting the Lease or the `FabricEpoch` does
-  no harm: the next leader re-creates the counter above every stored
+  no harm: the next leader (with `--state-kubeconfig`, once central
+  answered it) re-creates the counter above every stored
   token. The CRD refuses lowering it in place. Restoring an old copy is
   harmless too, for the same reason.
 
@@ -1168,7 +1274,8 @@ The CRD also enforces these rules:
 - **Tombstones grow.** The agent's `node.json` keeps a tombstone per
   detached attachment, and a FabricSubject keeps its released attachments
   while its Machine exists. Both grow with churn; a Machine's
-  FabricSubjects go once it is deleted.
+  FabricSubjects go once it is deleted. Those of an interface delegated to a
+  cell are bounded instead, and stay.
 - **A lost host can still send** VXLAN frames to MACs it knows (no
   underlay ACLs). See also the guard's
   [not covered](#guest-isolation) list.
