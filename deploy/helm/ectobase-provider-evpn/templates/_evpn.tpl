@@ -43,3 +43,48 @@ readinessProbe:
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/* The controller's rights on its state, in --namespace, for its
+ServiceAccount in <namespace>: (list $ "<namespace>" <moved>). With <moved>
+the state is in another API server and this is central, where the controller
+only looks whether a FabricEpoch says that the state is still here. */}}
+{{- define "evpn.stateRole" -}}
+{{- $root := index . 0 -}}
+{{- $ns := $root.Values.controller.flags.namespace -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $root.Release.Name }}-controller
+  namespace: {{ $ns }}
+rules:
+{{- if index . 2 }}
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["fabricepochs"]
+    resourceNames: ["leader"]
+    verbs: ["get"]
+{{- else }}
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["fabricsubjects"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["evpn.ectobase.dev"]
+    resources: ["fabricepochs"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $root.Release.Name }}-controller
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $root.Release.Name }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ $root.Release.Name }}-controller
+    namespace: {{ index . 1 }}
+{{- end -}}

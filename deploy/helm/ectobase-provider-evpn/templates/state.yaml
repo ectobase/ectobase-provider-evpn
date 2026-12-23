@@ -1,0 +1,31 @@
+{{- if and .Values.controller.enabled .Values.controller.state.kubeconfigSecret }}
+{{- $ns := .Values.controller.flags.namespace }}
+# What the API server that holds the controller's state needs
+# (controller.state): the operator applies it there, not in central. The
+# kubeconfig in the Secret authenticates as the ServiceAccount below, or as an
+# identity the operator binds to the same Role.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-controller-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list . "controller") | nindent 4 }}
+data:
+  state.yaml: |
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: {{ $ns }}
+    {{- range list "fabricsubjects" "fabricepochs" }}
+    {{- $.Files.Get (printf "crds/evpn.ectobase.dev_%s.yaml" .) | required (printf "the chart has no CRD of %s" .) | trim | nindent 4 }}
+    {{- end }}
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: {{ .Release.Name }}-controller
+      namespace: {{ $ns }}
+    ---
+    {{- include "evpn.stateRole" (list . $ns false) | nindent 4 }}
+{{- end }}

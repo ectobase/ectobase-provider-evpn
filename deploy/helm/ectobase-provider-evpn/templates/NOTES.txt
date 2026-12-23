@@ -4,3 +4,16 @@ passwords (TCP-MD5 is off). Anything that reaches a reflector from an
 rr.flags.clients prefix gets the fabric's routes, and anything from an
 rr.flags.originator address can announce routes. Use it for tests only.
 {{- end }}
+{{- if .Values.controller.enabled }}
+{{- if .Values.controller.state.kubeconfigSecret }}
+The controller keeps its state in the API server of the Secret
+{{ .Values.controller.state.kubeconfigSecret }} (ectobase-providers), and runs once that has this:
+
+  kubectl -n {{ .Release.Namespace }} get configmap {{ .Release.Name }}-controller-state \
+    -o jsonpath='{.data.state\.yaml}' | kubectl --kubeconfig <that API server> apply -f -
+{{- else if .Values.controller.cells }}
+WARNING: the controller serves cells, and keeps its state in central's
+kube-apiserver (controller.state is empty): while that is away, no cell
+recovers a Machine with an evpn interface by itself.
+{{- end }}
+{{- end }}

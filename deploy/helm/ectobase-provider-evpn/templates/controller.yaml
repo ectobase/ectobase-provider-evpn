@@ -9,6 +9,57 @@
 {{- if $originators }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/originators/password" }}
 {{- end }}
+{{- $cells := $v.cells | default list }}
+{{- $config := "" }}
+{{- if $cells }}
+{{- $config = include "ectobase.cellsConfig" (list $cells "controller.cells") }}
+{{- $_ := set $flags "cells-config" "/etc/ectobase/cells-config/cells.yaml" }}
+# The cells the networkprovider serves directly (--cells-config).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-controller-cells
+  namespace: ectobase-providers
+  labels:
+    {{- include "ectobase.labels" (list . "controller") | nindent 4 }}
+data:
+  cells.yaml: |
+    {{- $config | nindent 4 }}
+---
+{{- end }}
+{{- if include "ectobase.bool" (list $v.enableDelegation "controller.enableDelegation") }}
+{{- $_ := set $flags "enable-delegation" true }}
+{{- end }}
+{{- $state := $v.state.kubeconfigSecret }}
+{{- if $state }}
+{{- $_ := set $flags "state-kubeconfig" "/etc/ectobase/state/kubeconfig" }}
+{{- end }}
+{{- if .Values.egressPolicy.enabled }}
+{{- if $v.hostNetwork }}{{ fail "egressPolicy.enabled needs controller.hostNetwork: false: a NetworkPolicy does not apply to a pod in its node's network" }}{{ end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-controller
+  namespace: ectobase-providers
+  labels:
+    {{- include "ectobase.labels" (list . "controller") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ectobase.selectorLabels" (list . "controller") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    {{- if $state }}
+    {{- if not (and $v.state.api.cidr $v.state.api.port) }}{{ fail "controller.state.api.cidr and .port are required with egressPolicy.enabled: where the API server with the controller's state is" }}{{ end }}
+    - to:
+        - ipBlock:
+            cidr: {{ $v.state.api.cidr }}
+      ports:
+        - port: {{ $v.state.api.port }}
+    {{- end }}
+    {{- include "ectobase.cellEgress" (list $cells "controller.cells" .Values.egressPolicy.others) | trim | nindent 4 }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -25,6 +76,11 @@ spec:
     metadata:
       labels:
         {{- include "ectobase.labels" (list . "controller") | nindent 8 }}
+      {{- with $config }}
+      annotations:
+        # The binary reads the file at its start only.
+        checksum/cells-config: {{ sha256sum . }}
+      {{- end }}
     spec:
       serviceAccountName: {{ .Release.Name }}-controller
       hostNetwork: {{ $v.hostNetwork }}
@@ -83,6 +139,14 @@ spec:
               mountPath: /etc/ectobase/evpn/originators
               readOnly: true
             {{- end }}
+            {{- if $state }}
+            - name: state
+              mountPath: /etc/ectobase/state
+              readOnly: true
+            {{- end }}
+            {{- if $cells }}
+            {{- include "ectobase.cellMounts" $cells | nindent 12 }}
+            {{- end }}
       volumes:
         - name: run
           emptyDir: {}
@@ -91,5 +155,14 @@ spec:
           secret:
             secretName: {{ $originators }}
             defaultMode: 0440
+        {{- end }}
+        {{- if $state }}
+        - name: state
+          secret:
+            secretName: {{ $state }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if $cells }}
+        {{- include "ectobase.cellVolumes" (list $cells (printf "%s-controller-cells" .Release.Name)) | nindent 8 }}
         {{- end }}
 {{- end }}

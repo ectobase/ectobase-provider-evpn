@@ -42,6 +42,44 @@ controller:
   hostNetwork: true
   nodeSelector: {}
   tolerations: []
+  # true: --enable-delegation. The provider then advertises delegation, and
+  # central lets its cells recover Machines on their own. Without it a cell's
+  # own executions get no interface, whatever cells lists. A bool.
+  enableDelegation: false
+  # The cells the networkprovider serves directly, besides central (core's
+  # docs/deployment.md, "A provider that serves cells directly"). A change
+  # restarts it; a renewed certificate does not. All of them are served by one
+  # process and its standbys: a second release for some of the cells is not
+  # supported, since everything of the controller runs inside one election.
+  #   - name: cell-a            # its ComputeCell
+  #     uid: 6e6a4a1c-...       # the ComputeCell's metadata.uid in central
+  #     # The ranges of its hosts' storage addresses (the addresses its
+  #     # computelets report, their VTEP address among them). They are
+  #     # written here and in the ComputeCell's spec.hostRanges, both by an
+  #     # operator, and must agree: the networkprovider fences no other
+  #     # address for the cell.
+  #     hostRanges: [10.1.0.0/24]
+  #     # A Secret of ectobase-providers with the key "kubeconfig" and the
+  #     # files it names, relative to it: ca.crt, tls.crt, tls.key (the client
+  #     # certificate system:provider:evpn.ectobase.dev).
+  #     kubeconfigSecret: evpn-cell-a
+  #     # Where its API is; read only with egressPolicy.enabled.
+  #     api: {cidr: 172.18.0.2/32, port: 30443}
+  cells: []
+  # The API server that holds the controller's own state: its FabricSubjects,
+  # the FabricEpoch and its election Lease, all in flags.namespace. Empty: the
+  # kube-apiserver of central, and then a cell recovers no Machine by itself
+  # while that is away. Else a Secret of ectobase-providers with the key
+  # "kubeconfig" and the files it names, relative to it. In central the
+  # controller may then only read its FabricEpoch; what that API server needs
+  # (the namespace, two CRDs, the ServiceAccount and its Role) is in the
+  # ConfigMap <release>-controller-state of the release's namespace, to be
+  # applied there. Decide it at the first install: moving the state is not
+  # supported, and the controller refuses to start if central still has it.
+  state:
+    kubeconfigSecret: ""
+    # Where it is; read only with egressPolicy.enabled.
+    api: {cidr: "", port: 6443}
   # The flags of ectobase-evpn-controller, by name, with its defaults;
   # health-probe-bind-address serves its probes ("0" drops them); "" is
   # the node's IP, port 8091, with hostNetwork (not every address of the
@@ -78,6 +116,16 @@ controller:
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 512Mi}
+
+# A NetworkPolicy that lets the controller connect to each cell's API
+# (controller.cells[].api), to the one with its state and to others, a list of
+# egress rules, and to nothing else. So others must name the rest it needs:
+# DNS, central's kube-apiserver, the reflectors. It needs
+# controller.hostNetwork: false: no NetworkPolicy applies to a pod in its
+# node's network.
+egressPolicy:
+  enabled: false
+  others: []
 
 # The route reflectors (hostNetwork, at most one per node). Their router
 # id defaults to the node's IP. One replica by default; run two in
