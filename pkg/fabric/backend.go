@@ -614,11 +614,11 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 // subject commits a later epoch on that node: the host lives. An ended
 // fence is kept: the same Fence repeated does not cut the node off again.
 //
-// An OK with host_addresses says that the lost host is cut off. So when the
-// subject was committed on nodes and none of them is among the addresses,
-// the Fence does all of the above and fails (missed): core shows the
-// message, retries, and does not recover the Machine meanwhile. Nor is it OK
-// while no route reflector is connected: the withdrawals reach no host.
+// When the subject was committed on nodes and none of them is among the
+// addresses, the Fence does all of the above and says in host_not_cut_off
+// that the lost host is not cut off, and why (missedBy): whether that holds
+// up a recovery is core's to decide. It is not OK while no route reflector
+// is connected: the withdrawals reach no host.
 func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRequest) (*networkruntimev1alpha1.FenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -626,7 +626,7 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 	}
 	nodes := canonical(req.GetHostAddresses())
 	upTo := req.GetUpToEpoch()
-	var missed error
+	var missed string
 	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
 		if err := t.Fence(s.Key(), upTo); err != nil {
 			return err
@@ -658,9 +658,6 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 		}
 		return nil
 	})
-	if err == nil {
-		err = missed
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -670,19 +667,20 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 	case !connected:
 		return nil, status.Error(codes.Unavailable, "the fence is recorded, but no route reflector is connected to take the withdrawals")
 	}
-	return &networkruntimev1alpha1.FenceResponse{}, nil
+	return &networkruntimev1alpha1.FenceResponse{HostNotCutOff: missed}, nil
 }
 
-// missedBy is the error of a Fence whose host addresses (nodes, as given
-// addrs) cut off none of the nodes the fenced subject may still run on: its
-// attachments at or below upTo that are neither withdrawn nor on a node an
-// earlier Fence of the subject cut off. The lost host then has a VTEP the
-// Fence does not name. One node among them is enough: a Fence also covers
-// the targets of failed migrations, on hosts that live. Nil too when there
-// is no such attachment: no route of the subject says where it ran.
-func missedBy(s *Subject, upTo int64, nodes map[string]bool, addrs []string) error {
+// missedBy says why a Fence with the host addresses addrs (nodes: those that
+// are IP addresses) does not cut the lost host off: none is a node the
+// fenced subject may still run on, which are those of its attachments at or
+// below upTo that are neither withdrawn nor on a node an earlier Fence of the
+// subject cut off. The lost host then has a VTEP the Fence does not name. One
+// node among them is enough: a Fence also covers the targets of failed
+// migrations, on hosts that live. Empty: it does cut the host off, or there
+// is no such attachment, and no route of the subject says where it ran.
+func missedBy(s *Subject, upTo int64, nodes map[string]bool, addrs []string) string {
 	if len(nodes) == 0 {
-		return status.Errorf(codes.InvalidArgument, "the lost host is not cut off: none of its addresses (%s) is an IP address", strings.Join(addrs, ", "))
+		return fmt.Sprintf("none of the lost host's addresses (%s) is an IP address", strings.Join(addrs, ", "))
 	}
 	var vteps []string
 	for _, a := range s.Attachments {
@@ -690,15 +688,15 @@ func missedBy(s *Subject, upTo int64, nodes map[string]bool, addrs []string) err
 			continue
 		}
 		if nodes[a.Node] {
-			return nil
+			return ""
 		}
 		vteps = append(vteps, a.Node)
 	}
 	if len(vteps) == 0 {
-		return nil
+		return ""
 	}
 	slices.Sort(vteps)
-	return eristatus.Conflict("the lost host is not cut off: its addresses (%s) do not include the VTEP address its interface was committed on (%s): the computelet's --storage-address must list the VTEP address",
+	return fmt.Sprintf("the lost host's addresses (%s) do not include the VTEP address its interface was committed on (%s): the computelet's --storage-address must list the VTEP address",
 		strings.Join(addrs, ", "), strings.Join(slices.Compact(vteps), ", "))
 }
 

@@ -108,7 +108,7 @@ stored state, and only the leader originates:
 A Fence therefore takes effect centrally. It withdraws the fenced epochs'
 routes, and with the host's address it withdraws every route of that host.
 The agents then drop their entries for those routes. A Fence whose
-addresses do not name the host it is about fails rather than pretend, and
+addresses do not name the host it is about says so rather than pretend, and
 a host that runs on in spite of its Fence can still send to MACs it knows.
 
 The provider registers itself (the chart's Job names its ServiceAccount on

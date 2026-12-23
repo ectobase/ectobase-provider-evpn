@@ -346,7 +346,7 @@ func driveTheFabric(t *testing.T, run *controllerRun) {
 func fenceHost(t *testing.T, ns, machine string, epoch int64, addr string, host *speaker.Speaker) {
 	t.Helper()
 	ctx := context.Background()
-	waitFence(t, createFence(t, ns, machine, epoch, addr), runtimev1alpha1.FenceEnforcerEnforced)
+	waitFence(t, createFence(t, ns, machine, epoch, runtimev1alpha1.FenceReasonHostLost, addr), runtimev1alpha1.FenceEnforcerEnforced)
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		if got, err := host.Routes(ctx); err == nil && len(got) == 0 {
 			break
@@ -372,15 +372,15 @@ func waitFence(t *testing.T, f *runtimev1alpha1.Fence, phase runtimev1alpha1.Fen
 	return e
 }
 
-// createFence creates the Fence of machine's epoch, whose host was lost at
-// addr.
-func createFence(t *testing.T, ns, machine string, epoch int64, addr string) *runtimev1alpha1.Fence {
+// createFence creates the Fence of machine's epoch for reason, whose host
+// was lost at addr.
+func createFence(t *testing.T, ns, machine string, epoch int64, reason runtimev1alpha1.FenceReason, addr string) *runtimev1alpha1.Fence {
 	t.Helper()
 	f := &runtimev1alpha1.Fence{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d", machine, epoch), Labels: map[string]string{
 			runtimev1alpha1.LabelMachineUID: "m-" + machine, runtimev1alpha1.LabelMachine: machine, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch)}},
 		Spec: runtimev1alpha1.FenceSpec{
-			MachineRef: runtimev1alpha1.MachineReference{Name: machine, UID: types.UID("m-" + machine)}, Epoch: epoch, Reason: runtimev1alpha1.FenceReasonHostLost,
+			MachineRef: runtimev1alpha1.MachineReference{Name: machine, UID: types.UID("m-" + machine)}, Epoch: epoch, Reason: reason,
 			Network: &runtimev1alpha1.FenceNetwork{MachineUID: types.UID("m-" + machine), UpToEpoch: epoch, Interfaces: []string{"eth0"},
 				Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
 			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{addr},

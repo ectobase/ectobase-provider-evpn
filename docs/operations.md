@@ -638,18 +638,28 @@ the VTEP, for example
 address for both. A host that does not list it gets no evpn interface: the
 Commit is refused with a message that names the VTEP and the addresses.
 
-**A Fence that does not name the host fails.** When none of a Fence's
-addresses is a VTEP the fenced interface may still run on, the backend
-withdraws the fenced epochs' own routes but does not call the host cut
-off: it answers a conflict, `the lost host is not cut off: its addresses
-(…) do not include the VTEP address its interface was committed on (…)`,
-which central shows as the `Failed` entry of `evpn.ectobase.dev` in the
-Fence's status, and the Machine's recovery waits. A Fence's addresses
-cannot be changed, so correcting `--storage-address` helps the next loss,
-not this one: the backend enforces this one once the interface's old grants
-are withdrawn (deleted).
+**A Fence that does not name the host.** When none of a Fence's addresses
+is a VTEP the fenced interface may still run on (or none is an IP address),
+the backend withdraws the fenced epochs' own routes, and answers that the
+host was not cut off, and why: `the lost host's addresses (…) do not
+include the VTEP address its interface was committed on (…)`. The entry of
+`evpn.ectobase.dev` in the Fence's status shows it. What follows is
+central's decision:
+
+- the Fence of a lost host (`HostLost`) whose class requires host fencing
+  (the default) is `Failed`, and the Machine's recovery waits;
+- any other is `Enforced`, with the message: a `Manual` one (the operator's
+  order), a `CellLost` one (the operator confirmed the exclusion of the
+  cell), or one of a class with `hostFencing: NotRequired`.
+
+A Fence's addresses (`spec.hostAddresses`) cannot be changed. After a wrong
+`--storage-address`, correcting it helps the next loss, not the Fence that
+waits: the way out of that one is to recover the Machine by hand, once you
+made sure that the host is off. The Fence's message says how (annotate the
+Machine for recovery, then delete the Fence).
+
 The one thing the backend cannot check is an interface it never committed:
-it knows no VTEP of it, and enforces the Fence as it is.
+it knows no VTEP of it, and answers as if the host was cut off.
 
 **An address fence is bounded.** It ends:
 

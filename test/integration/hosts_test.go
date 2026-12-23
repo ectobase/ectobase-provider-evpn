@@ -98,12 +98,13 @@ func TestTheReflectorGoes(t *testing.T) {
 	}
 }
 
-// TestAFenceThatMissesTheHostIsNotEnforced: the NetworkPlugin's status
-// shows address-fencing, so central recovers a lost host's Machines once
-// evpn enforced their Fences. One whose host addresses do not name the VTEP
-// its grant was committed on stays Failed, with a message that names both,
-// though the grant's own route goes.
-func TestAFenceThatMissesTheHostIsNotEnforced(t *testing.T) {
+// TestAFenceThatMissesTheHost: the NetworkPlugin's status shows
+// address-fencing, so central recovers a lost host's Machines once evpn
+// enforced their Fences. A Fence whose host addresses do not name the VTEP
+// its grant was committed on withdraws the grant's own route, and its entry
+// names both. The lost host's, whose class requires host fencing (the
+// default), stays Failed; the operator's Manual one is Enforced.
+func TestAFenceThatMissesTheHost(t *testing.T) {
 	c, ctx := central.Client, context.Background()
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
 	run := runController(t, ns, false)
@@ -112,17 +113,30 @@ func TestAFenceThatMissesTheHostIsNotEnforced(t *testing.T) {
 		p := &networkingv1alpha1.NetworkPlugin{}
 		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilityAddressFencing)
 	})
-	na := ownGrant(t, ns, "missed")
-	gctx := readyContext(t, na)
-	bind(t, na, "192.0.2.33", gctx.MAC)
-	waitRoutes(t, run.host, routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.33", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}}))
+	for _, tc := range []struct {
+		machine string
+		reason  runtimev1alpha1.FenceReason
+		phase   runtimev1alpha1.FenceEnforcerPhase
+	}{
+		{"missed", runtimev1alpha1.FenceReasonHostLost, runtimev1alpha1.FenceEnforcerFailed},
+		{"missed-by-hand", runtimev1alpha1.FenceReasonManual, runtimev1alpha1.FenceEnforcerEnforced},
+	} {
+		t.Run(string(tc.reason), func(t *testing.T) {
+			na := ownGrant(t, ns, tc.machine)
+			gctx := readyContext(t, na)
+			bind(t, na, "192.0.2.33", gctx.MAC)
+			waitRoutes(t, run.host, routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.33", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}}))
 
-	f := createFence(t, ns, "missed", 1, "198.51.100.33")
-	if e := waitFence(t, f, runtimev1alpha1.FenceEnforcerFailed); !strings.Contains(e.Message, "192.0.2.33") || !strings.Contains(e.Message, "198.51.100.33") {
-		t.Fatalf("the Fence failed with %q: want the VTEP and the addresses named", e.Message)
+			f := createFence(t, ns, tc.machine, 1, tc.reason, "198.51.100.33")
+			e := waitFence(t, f, tc.phase)
+			t.Logf("%s: %s: %s", tc.reason, e.Phase, e.Message)
+			if !strings.Contains(e.Message, "192.0.2.33") || !strings.Contains(e.Message, "198.51.100.33") {
+				t.Fatalf("the %s Fence is %s with %q: want the VTEP and the addresses named", tc.reason, e.Phase, e.Message)
+			}
+			waitRoutes(t, run.host, nil)
+			hostIs(t, hostReport(t, "192.0.2.33"), "True") // no fence names it
+		})
 	}
-	waitRoutes(t, run.host, nil)
-	hostIs(t, hostReport(t, "192.0.2.33"), "True") // no fence names it
 }
 
 // TestAProviderRestartDisturbsNothing: while the controller is gone, and

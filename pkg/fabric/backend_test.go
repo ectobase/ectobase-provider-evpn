@@ -618,18 +618,30 @@ func TestAnAddressFenceExpires(t *testing.T) {
 
 // lost fences s up to upTo as the subject of a host lost at addrs.
 func lost(b *Backend, s *corev1alpha1.NetworkSubject, upTo int64, addrs ...string) error {
-	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: s, UpToEpoch: upTo, Reason: "HostLost", HostAddresses: addrs})
+	resp, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: s, UpToEpoch: upTo, Reason: "HostLost", HostAddresses: addrs})
+	if why := resp.GetHostNotCutOff(); why != "" {
+		return errors.New("the host was not cut off: " + why)
+	}
 	return err
 }
 
-// TestAFenceThatMissesTheHostFails: the backend declares address-fencing,
-// so an OK to a Fence with host addresses says that the lost host is cut
-// off. One whose addresses do not name the VTEP its interface was committed
-// on (a --storage-address without it) is a CONFLICT naming both, however
-// often it is repeated; the interface itself is fenced all the same. With
-// the VTEP among the addresses it is OK, and the host's other attachments
-// go too.
-func TestAFenceThatMissesTheHostFails(t *testing.T) {
+// notCutOff fences as lost does, and returns why that did not cut the host
+// off ("": it did). The call itself must be OK.
+func notCutOff(t *testing.T, b *Backend, s *corev1alpha1.NetworkSubject, upTo int64, addrs ...string) string {
+	t.Helper()
+	resp, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: s, UpToEpoch: upTo, Reason: "HostLost", HostAddresses: addrs})
+	must(t, err)
+	return resp.GetHostNotCutOff()
+}
+
+// TestAFenceThatMissesTheHostSaysSo: the backend declares address-fencing,
+// so an answer to a Fence with host addresses that has no host_not_cut_off
+// says that the lost host is cut off. One whose addresses do not name the
+// VTEP its interface was committed on (a --storage-address without it) names
+// both there, however often it is repeated; the interface itself is fenced
+// all the same. With the VTEP among the addresses it is empty, and the
+// host's other attachments go too.
+func TestAFenceThatMissesTheHostSaysSo(t *testing.T) {
 	b, st, rec := newBackend(t)
 	info, err := b.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})
 	must(t, err)
@@ -642,9 +654,8 @@ func TestAFenceThatMissesTheHostFails(t *testing.T) {
 		Context: gctxOf("02:ec:00:00:00:02"), Binding: bindingOf(nodeA, "02:ec:00:00:00:02")})
 	must(t, err)
 	for range 2 {
-		err := lost(b, subj, 1, "198.51.100.7", "2001:db8::7")
-		if eristatus.Reason(err) != eristatus.ReasonConflict || !strings.Contains(err.Error(), nodeA) || !strings.Contains(err.Error(), "198.51.100.7") {
-			t.Fatalf("a Fence that misses the host: %v, want CONFLICT naming its VTEP and the addresses", err)
+		if why := notCutOff(t, b, subj, 1, "198.51.100.7", "2001:db8::7"); !strings.Contains(why, nodeA) || !strings.Contains(why, "198.51.100.7") {
+			t.Fatalf("a Fence that misses the host says %q, want its VTEP and the addresses named", why)
 		}
 	}
 	otherRoute := route(nodeA, 1, routes.PrefActive)
@@ -653,8 +664,8 @@ func TestAFenceThatMissesTheHostFails(t *testing.T) {
 	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
 		t.Fatalf("the fenced interface's Commit: %v, want FENCED", err)
 	}
-	if err := lost(b, subj, 1, "not-an-ip"); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("a Fence with no usable address: %v, want InvalidArgument", err)
+	if why := notCutOff(t, b, subj, 1, "not-an-ip"); !strings.Contains(why, "not-an-ip") {
+		t.Fatalf("a Fence with no usable address says %q, want it named", why)
 	}
 	must(t, lost(b, subj, 1, "198.51.100.7", nodeA))
 	expectRoutes(t, rec)
