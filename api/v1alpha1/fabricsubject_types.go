@@ -42,6 +42,12 @@ type FabricAttachment struct {
 type FabricAddressFence struct {
 	// Node is the address (an attachment's node, its VTEP).
 	Node string `json:"node"`
+	// BaseEpoch is the base epoch of the delegation whose cell sent the Fence;
+	// 0 for central's. A cell's Unfence ends the fences of its own
+	// delegation only, so central's of the same node stands beside it.
+	// +optional
+	// +kubebuilder:default=0
+	BaseEpoch int64 `json:"baseEpoch"`
 	// UpTo is the epoch the Fence fenced the subject up to.
 	UpTo int64 `json:"upTo"`
 	// Since is when the subject's first Fence with the address came; a
@@ -56,7 +62,8 @@ type FabricAddressFence struct {
 	// Ended: the fence ended (its subject recovered after its Unfence, its
 	// node proved alive, or it expired). It is kept, so that the same Fence
 	// repeated (up to UpTo) does not cut the node off again; a Fence of a
-	// later epoch starts a new one. It goes with its FabricSubject.
+	// later epoch starts a new one. It goes with its FabricSubject; a
+	// cell's goes once its delegation is over.
 	// +optional
 	Ended bool `json:"ended,omitempty"`
 }
@@ -68,7 +75,7 @@ type FabricSubjectSpec struct {
 	MachineID string `json:"machineID"`
 	Interface string `json:"interface"`
 	// Tracker is the subject's eri/subject SubjectState (epochs, holders,
-	// fence watermark, tombstones), as JSON.
+	// fence watermark, tombstones, the last delegation to a cell), as JSON.
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Type=object
@@ -79,12 +86,13 @@ type FabricSubjectSpec struct {
 	// +listMapKey=id
 	Attachments []FabricAttachment `json:"attachments,omitempty"`
 	// AddressFences are the address fences this subject's Fences carried
-	// (host_addresses), one per node address: while one stands, every
-	// attachment on that node, of every subject, is cut off: not
-	// originated, and a Commit there held.
+	// (host_addresses), one per node address for central's and one for each
+	// delegation's: while one stands, every attachment on that node, of
+	// every subject, is cut off: not originated, and a Commit there held.
 	// +optional
 	// +listType=map
 	// +listMapKey=node
+	// +listMapKey=baseEpoch
 	AddressFences []FabricAddressFence `json:"addressFences,omitempty"`
 	// LeaderToken is the fencing token of the controller replica that wrote
 	// or claimed the subject last: the FabricEpoch it drew when it became
@@ -98,7 +106,9 @@ type FabricSubjectSpec struct {
 
 // FabricSubject is the evpn backend's record of one network subject
 // (machine UID + interface), in the provider's system namespace: what the
-// backend restores, and re-originates from, after a restart.
+// backend restores, and re-originates from, after a restart. One that was ever
+// delegated to a cell is never deleted: it is what refuses that cell's late
+// calls.
 // +kubebuilder:object:root=true
 // +kubebuilder:printcolumn:name="Machine",type=string,JSONPath=`.spec.machineID`
 // +kubebuilder:printcolumn:name="Interface",type=string,JSONPath=`.spec.interface`

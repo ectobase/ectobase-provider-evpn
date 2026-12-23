@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
@@ -78,10 +79,7 @@ func (x *index) set(key string, s *Subject) []string {
 				delete(x.onNode, a.Node)
 			}
 		}
-		for n, f := range old.AddressFences {
-			if f.Ended {
-				continue
-			}
+		for _, n := range old.cutOff() {
 			was := x.cutOff(n)
 			delete(x.fenced[n], key)
 			if len(x.fenced[n]) == 0 {
@@ -102,10 +100,7 @@ func (x *index) set(key string, s *Subject) []string {
 			}
 			x.onNode[a.Node][key] = true
 		}
-		for n, f := range s.AddressFences {
-			if f.Ended {
-				continue
-			}
+		for _, n := range s.cutOff() {
 			was := x.cutOff(n)
 			if x.fenced[n] == nil {
 				x.fenced[n] = map[string]bool{}
@@ -256,11 +251,15 @@ func keysOf(ss ...*Subject) []string {
 	var keys []string
 	for _, s := range ss {
 		for _, a := range s.Attachments {
-			r := routes.Route{Kind: routes.MACIP, VNI: uint32(a.VNI), Node: a.Node, MAC: a.MAC, IP: a.IP}
-			keys = append(keys, r.Key(), imetOf(r).Key())
+			keys = append(keys, keysOfAttachment(a)...)
 		}
 	}
 	return keys
+}
+
+func keysOfAttachment(a evpnv1alpha1.FabricAttachment) []string {
+	r := routes.Route{Kind: routes.MACIP, VNI: uint32(a.VNI), Node: a.Node, MAC: a.MAC, IP: a.IP}
+	return []string{r.Key(), imetOf(r).Key()}
 }
 
 // all returns every desired route, sorted.

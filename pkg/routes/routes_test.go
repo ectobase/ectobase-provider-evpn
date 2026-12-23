@@ -354,10 +354,9 @@ func TestForSubject(t *testing.T) {
 	if got := ForSubject(state(), atts); len(got) != 0 {
 		t.Fatalf("fenced up to the active epoch: %+v, want none", got)
 	}
-	tr.Unfence("s")
-	a2 := atts["a2"]
-	a2.Suppressed = true
-	atts["a2"] = a2
+	// Suppressed alone, above the watermark.
+	must(tr.Acquire("s", "a3", 3, subject.Active))
+	atts["a3"] = Attachment{ID: "a3", Epoch: 3, Node: "192.0.2.1", MAC: atts["a2"].MAC, IP: atts["a2"].IP, VNI: atts["a2"].VNI, Suppressed: true}
 	if got := ForSubject(state(), atts); len(got) != 0 {
 		t.Fatalf("suppressed: %+v, want none", got)
 	}

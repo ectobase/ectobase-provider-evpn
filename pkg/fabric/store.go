@@ -4,6 +4,7 @@
 package fabric
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,23 +28,60 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
-// Subject is the backend's state of one network subject: its tracker
+// Subject is the backend's state of one network subject: its record's
 // state and its committed attachments.
 type Subject struct {
 	MachineID, Interface string
-	// Tracker is the subject's eri/subject state; nil before its first
-	// acquire, fence or release.
+	// Tracker is the subject's eri/subject state, its last delegation
+	// included; nil before its first acquire, delegation or fence.
 	Tracker *subject.SubjectState
 	// Attachments are by id.
-	Attachments map[string]evpnv1alpha1.FabricAttachment
-	// AddressFences are by node.
-	AddressFences map[string]evpnv1alpha1.FabricAddressFence
+	Attachments   map[string]evpnv1alpha1.FabricAttachment
+	AddressFences map[fenceKey]evpnv1alpha1.FabricAddressFence
 	// version is the stored object's resourceVersion, "" before it is
 	// stored.
 	version string
 }
 
-// Key is the subject's tracker key, machine_id/interface.
+// fenceKey is an address fence's node, and who set it: the base epoch of the
+// cell's delegation, 0 for central.
+type fenceKey struct {
+	node string
+	base int64
+}
+
+func keyOfFence(f evpnv1alpha1.FabricAddressFence) fenceKey { return fenceKey{f.Node, f.BaseEpoch} }
+
+// sortedFences returns s's address fences by node, then by who set them.
+func (s *Subject) sortedFences() []evpnv1alpha1.FabricAddressFence {
+	return slices.SortedFunc(maps.Values(s.AddressFences), func(a, b evpnv1alpha1.FabricAddressFence) int {
+		return cmp.Or(cmp.Compare(a.Node, b.Node), cmp.Compare(a.BaseEpoch, b.BaseEpoch))
+	})
+}
+
+// cutOff returns the nodes an address fence of s stands for, sorted.
+func (s *Subject) cutOff() []string {
+	var nodes []string
+	for _, f := range s.sortedFences() {
+		if !f.Ended {
+			nodes = append(nodes, f.Node)
+		}
+	}
+	return slices.Compact(nodes)
+}
+
+// fencedAt returns the highest epoch a Fence of s with node's address
+// covered, ended or not, and false if there was none.
+func (s *Subject) fencedAt(node string) (upTo int64, ok bool) {
+	for k, f := range s.AddressFences {
+		if k.node == node {
+			upTo, ok = max(upTo, f.UpTo), true
+		}
+	}
+	return upTo, ok
+}
+
+// Key is the subject's name in its record, machine_id/interface.
 func (s *Subject) Key() string { return s.MachineID + "/" + s.Interface }
 
 // empty reports whether s holds nothing worth storing.
@@ -62,31 +100,22 @@ func (s *Subject) clone() *Subject {
 	for id, a := range s.Attachments {
 		out.Attachments[id] = *a.DeepCopy()
 	}
-	out.AddressFences = make(map[string]evpnv1alpha1.FabricAddressFence, len(s.AddressFences))
+	out.AddressFences = make(map[fenceKey]evpnv1alpha1.FabricAddressFence, len(s.AddressFences))
 	for n, f := range s.AddressFences {
 		out.AddressFences[n] = *f.DeepCopy()
 	}
 	return &out
 }
 
-// tracker returns a backend-tier tracker holding s's state.
-func (s *Subject) tracker() (*subject.Tracker, error) {
-	t := subject.NewTracker(subject.BackendTier)
-	if s.Tracker != nil {
-		if err := t.Restore(s.Key(), *s.Tracker); err != nil {
-			return nil, err
-		}
-	}
-	return t, nil
-}
+// record returns the subject's record: its epochs and its delegation.
+func (s *Subject) record() (*subject.Record, error) { return subject.LoadRecord(s.Key(), s.Tracker) }
 
-// setTracker stores t's state of s.
-func (s *Subject) setTracker(t *subject.Tracker) {
-	if st, ok := t.Snapshot(s.Key()); ok {
-		s.Tracker = &st
-	} else {
-		s.Tracker = nil
+// delegation returns the subject's last delegation, nil if it never had one.
+func (s *Subject) delegation() *subject.DelegationState {
+	if s.Tracker == nil {
+		return nil
 	}
+	return s.Tracker.Delegation
 }
 
 // same reports whether a and b hold the same state.
@@ -356,9 +385,7 @@ func toObject(s *Subject, namespace string) (*evpnv1alpha1.FabricSubject, error)
 	for _, id := range slices.Sorted(maps.Keys(s.Attachments)) {
 		obj.Spec.Attachments = append(obj.Spec.Attachments, s.Attachments[id])
 	}
-	for _, n := range slices.Sorted(maps.Keys(s.AddressFences)) {
-		obj.Spec.AddressFences = append(obj.Spec.AddressFences, s.AddressFences[n])
-	}
+	obj.Spec.AddressFences = s.sortedFences()
 	return obj, nil
 }
 
@@ -377,10 +404,10 @@ func fromObject(obj *evpnv1alpha1.FabricSubject) (*Subject, error) {
 		s.Attachments[a.ID] = a
 	}
 	if len(obj.Spec.AddressFences) > 0 {
-		s.AddressFences = map[string]evpnv1alpha1.FabricAddressFence{}
+		s.AddressFences = map[fenceKey]evpnv1alpha1.FabricAddressFence{}
 	}
 	for _, f := range obj.Spec.AddressFences {
-		s.AddressFences[f.Node] = f
+		s.AddressFences[keyOfFence(f)] = f
 	}
 	return s, nil
 }

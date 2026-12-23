@@ -113,9 +113,10 @@ func (r *recorder) stick(keys ...string) {
 
 func (r *recorder) routes() []routes.Route { return r.Announced() }
 
-// countingStore counts Puts and Claims.
+// countingStore counts Puts and Claims, and fails those of the subject failOf.
 type countingStore struct {
 	*MemoryStore
+	failOf string
 	puts   int
 	claims atomic.Int32
 }
@@ -127,6 +128,9 @@ func (c *countingStore) Claim(ctx context.Context) ([]*Subject, error) {
 
 func (c *countingStore) Put(ctx context.Context, s *Subject) (*Subject, error) {
 	c.puts++
+	if c.failOf != "" && s.Key() == c.failOf {
+		return nil, fmt.Errorf("FabricSubject %s of %s: timeout", ObjectName(s.Key()), s.Key())
+	}
 	return c.MemoryStore.Put(ctx, s)
 }
 
@@ -751,7 +755,9 @@ func TestAHostLossCostsLinearWrites(t *testing.T) {
 // node comes from that host's computelet after the Fence: the host lives, so
 // every address fence of the node ends, its route is originated, and the
 // other attachments held there (committed while cut off) come back at
-// once. A repeated Fence afterwards cuts nothing off again.
+// once. A repeated Fence afterwards cuts nothing off again. That the node is
+// the host's is known only of a host the Commit names: one without is held,
+// and ends nothing.
 func TestARecoveryBackOnTheFencedHostEndsItsAddressFence(t *testing.T) {
 	b, st, rec := newBackend(t)
 	commitOther := suppressedPair(t, b, rec) // m1 fenced with nodeA; m2's o1 held
@@ -759,9 +765,19 @@ func TestARecoveryBackOnTheFencedHostEndsItsAddressFence(t *testing.T) {
 	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: third, UpToEpoch: 1, Reason: "CellLost", HostAddresses: []string{nodeA}})
 	must(t, err)
 	c := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:21", IP: "10.10.0.21", PrefixLen: 24, MTU: 1450}.Encode()
-	_, err = b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
+	recovery := &networkruntimev1alpha1.CommitRequest{
 		AttachmentId: "a2", Subject: subj, Epoch: 2, Mode: active, Context: c, Binding: bindingOf(nodeA, "02:ec:00:00:00:21"),
-	})
+	}
+	_, err = b.Commit(context.Background(), recovery)
+	must(t, err)
+	expectRoutes(t, rec)
+	// Nor does one whose host was not assessed: repeated, it is done already.
+	recovery.Host = hostA
+	_, err = b.Commit(context.Background(), recovery)
+	must(t, err)
+	expectRoutes(t, rec)
+	assess(t, b, targetOf(hostA, nodeA))
+	_, err = b.Commit(context.Background(), recovery)
 	must(t, err)
 	recovered := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: nodeA, MAC: "02:ec:00:00:00:21", IP: "10.10.0.21", LocalPref: routes.PrefActive, Epoch: 2}
 	expectRoutes(t, rec, recovered, otherRoute)

@@ -19,6 +19,13 @@
 // committed on the node (the host lives), or Config.AddressFenceDuration
 // after its first Fence.
 //
+// Central may delegate a subject to a cell (Delegate), whose Commits,
+// Withdraws and Fences the backend then takes for that range of epochs, and
+// central's no more. Who may call is judged from the subject's record alone
+// (eri/subject.Record), which is stored in the FabricSubject in one write with
+// everything else of it. So a FabricSubject with a delegation is kept for good,
+// and bounded (compact, bounded).
+//
 // One backend writes at a time: the leader's, with its leader token
 // (NextLeaderToken). New stamps the token on every stored subject before
 // it serves (Store.Claim), so the previous leader's writes of them are
@@ -103,6 +110,10 @@ type Config struct {
 	// after the last Fence that carried their node's address, unfenced or
 	// not. Default 3 h.
 	AddressFenceDuration time.Duration
+	// Delegation lets central delegate subjects to cells, and says so
+	// (eri.ectobase.dev/delegation). Without it Delegate is Unimplemented; a
+	// delegation on record is judged all the same.
+	Delegation bool
 	// Now is the clock (tests); default time.Now.
 	Now func() time.Time
 }
@@ -124,9 +135,9 @@ type Backend struct {
 	// unreadable are the FabricSubjects the last read of them could not
 	// decode, by object name: the address fences they hold are unknown.
 	unreadable []string
-	// hosts are the hosts of the last AssessHosts, by UID, with their
-	// addresses in canonical form (checkHost).
-	hosts map[string][]string
+	// hosts are the hosts of each caller's last AssessHosts, by its cell_uid
+	// ("": central): one's never stand for another's (checkHost).
+	hosts map[string]hostTable
 
 	// deposed is closed when the store refused a write for a newer
 	// leader's token (ErrDeposed).
@@ -163,6 +174,7 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		cfg:     cfg,
 		x:       newIndex(),
 		stale:   map[string]bool{},
+		hosts:   map[string]hostTable{},
 		deposed: make(chan struct{}),
 		identity: identity.Server{
 			Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName},
@@ -170,6 +182,9 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 			// recovers no Machine of a class that needs it without this.
 			Capabilities: map[string]string{capability.AddressFencing: "true"},
 		},
+	}
+	if cfg.Delegation {
+		b.identity.Capabilities[capability.Delegation] = "true"
 	}
 	if err := b.leading(); err != nil {
 		return nil, fmt.Errorf("fabric: %w", err)
@@ -254,19 +269,26 @@ func (b *Backend) Register(s *grpc.Server) {
 // another writer created meanwhile (a deposed leader's create, which no
 // token can refuse) is adopted, stamped and originated. While the process
 // may not lead (Config.Leading) it does nothing.
+//
+// Every GCInterval it deletes the subjects of gone Machines, beside the
+// resync: to ask which Machines there are takes as long as central likes.
 func (b *Backend) Run(ctx context.Context) {
-	t := time.NewTicker(b.cfg.ResyncInterval)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() { every(ctx, b.cfg.GCInterval, b.collect) })
+	every(ctx, b.cfg.ResyncInterval, b.resync)
+}
+
+// every runs fn each interval until ctx is done.
+func every(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+	t := time.NewTicker(interval)
 	defer t.Stop()
-	gc := time.NewTicker(b.cfg.GCInterval)
-	defer gc.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			b.resync(ctx)
-		case <-gc.C:
-			b.collect(ctx)
+			fn(ctx)
 		}
 	}
 }
@@ -336,17 +358,36 @@ func subjectKey(s *corev1alpha1.NetworkSubject) (machineID, iface string, err er
 	return s.GetMachineId(), s.GetInterface(), nil
 }
 
+// caller is whose call a verb serves: a cell's (core.DelegationRef) or
+// central's (nil).
+type caller struct{ ref *corev1alpha1.DelegationRef }
+
+func (c caller) cell() bool { return c.ref != nil }
+
+// unavailable is the answer to a call that the store or the speaker failed.
+// Their errors may name what is another cell's, a route on the same host say,
+// so a cell gets what alone, and the log the rest.
+func (b *Backend) unavailable(c caller, what string, err error) error {
+	if !c.cell() {
+		return status.Errorf(codes.Unavailable, "%s: %v", what, err)
+	}
+	b.cfg.Log.Error("a cell's call failed", "cell", c.ref.GetCellUid(), "what", what, "error", err)
+	return status.Error(codes.Unavailable, what)
+}
+
 // mutate runs fn on a copy of the subject (a new one if unknown) and its
-// tracker; if fn changed either, it stores the copy and keeps it. Changed
-// or not, the speaker must then hold the subject's routes (enforce), so a
-// retried verb whose routes did not go out the first time is not OK. fn's
-// error is returned as is, and changes nothing.
+// record (eri/subject: every verb's request goes to it first, before fn
+// changes anything); if fn changed either, it stores the copy and keeps it.
+// Changed or not, the speaker must then hold the subject's routes (enforce),
+// so a retried verb whose routes did not go out the first time is not OK.
+// fn's error is returned as is, and changes nothing. limit bounds what a
+// cell's call may add to the subject (bounded); 0: nothing does.
 //
 // The backend's copy of a subject can be stale: a write whose outcome it
 // never learnt (a timeout after the commit), or someone else's (another
 // leader's). A failed write reads the subject again (refresh); a conflict
 // applies fn once more, to the subject as stored.
-func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*subject.Tracker, *Subject) error) error {
+func (b *Backend) mutate(ctx context.Context, c caller, machineID, iface string, limit int, fn func(*subject.Record, *Subject) error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.leading(); err != nil {
@@ -355,7 +396,7 @@ func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*
 	key := machineID + "/" + iface
 	if b.stale[key] {
 		if err := b.refresh(ctx, key); err != nil {
-			return status.Errorf(codes.Unavailable, "reading subject %s: %v", key, err)
+			return b.unavailable(c, "reading subject "+key, err)
 		}
 	}
 	for attempt := 0; ; attempt++ {
@@ -364,25 +405,33 @@ func (b *Backend) mutate(ctx context.Context, machineID, iface string, fn func(*
 			cur = &Subject{MachineID: machineID, Interface: iface}
 		}
 		next := cur.clone()
-		t, err := next.tracker()
+		rec, err := next.record()
 		if err != nil {
 			return status.Errorf(codes.Internal, "subject %s: %v", key, err)
 		}
-		if err := fn(t, next); err != nil {
+		if err := fn(rec, next); err != nil {
 			return err
 		}
-		next.setTracker(t)
+		next.Tracker = rec.State()
+		if !same(cur, next) {
+			b.compact(cur, next)
+		}
 		var changed []string
 		if !same(cur, next) && (known || !next.empty()) {
+			if c.cell() && limit > 0 {
+				if err := bounded(cur, next, limit); err != nil {
+					return err
+				}
+			}
 			if changed, err = b.store(ctx, next); err != nil {
 				if attempt == 0 && errors.Is(err, ErrConflict) && b.refresh(ctx, key) == nil {
 					continue
 				}
 				_ = b.refresh(ctx, key)
-				return status.Errorf(codes.Unavailable, "storing subject %s: %v", key, err)
+				return b.unavailable(c, "storing subject "+key, err)
 			}
 		}
-		return b.enforce(ctx, append(keysOf(cur, next), changed...))
+		return b.enforce(ctx, c, append(keysOf(cur, next), changed...))
 	}
 }
 
@@ -421,7 +470,7 @@ func (b *Backend) refresh(ctx context.Context, key string) error {
 // enforce makes sure the speaker holds exactly the desired routes of keys,
 // syncing the routes when it does not: a verb is done only once its
 // routes are. Called with mu held.
-func (b *Backend) enforce(ctx context.Context, keys []string) error {
+func (b *Backend) enforce(ctx context.Context, c caller, keys []string) error {
 	if b.holds(keys) {
 		return nil
 	}
@@ -429,7 +478,7 @@ func (b *Backend) enforce(ctx context.Context, keys []string) error {
 	if b.holds(keys) {
 		return nil
 	}
-	return status.Errorf(codes.Unavailable, "the fabric's speaker does not hold the routes: %v", err)
+	return b.unavailable(c, "the fabric's speaker does not hold the routes", err)
 }
 
 // holds reports whether the speaker originates exactly the desired routes
@@ -460,26 +509,55 @@ func (b *Backend) update(ctx context.Context, keys []string) error {
 	return b.cfg.Originator.Update(ctx, desired, withdraw)
 }
 
-func grantMode(m corev1alpha1.GrantMode) (subject.Mode, error) {
-	switch m {
-	case corev1alpha1.GrantMode_GRANT_MODE_ACTIVE:
-		return subject.Active, nil
-	case corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET:
-		return subject.MigrationTarget, nil
-	default:
-		return 0, status.Errorf(codes.InvalidArgument, "grant mode %v is not allowed", m)
+// Delegate gives a cell a range of the subject's epochs: recorded with the
+// subject's epochs, before it is answered.
+func (b *Backend) Delegate(ctx context.Context, req *networkruntimev1alpha1.DelegateRequest) (*networkruntimev1alpha1.DelegateResponse, error) {
+	if !b.cfg.Delegation {
+		return b.UnimplementedNetworkRuntimeServer.Delegate(ctx, req)
 	}
-}
-
-// Commit originates an attachment: its MAC/IP route from the VTEP its
-// host's agent plumbed it on, with that MAC (the binding), and the context's
-// VNI and IP, at its epoch.
-func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.CommitRequest) (*networkruntimev1alpha1.CommitResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
 		return nil, err
 	}
-	mode, err := grantMode(req.GetMode())
+	if err := subject.ValidateDelegation(req.GetDelegation(), math.MaxUint32); err != nil {
+		return nil, err
+	}
+	err = b.mutate(ctx, caller{}, machineID, iface, 0, func(rec *subject.Record, _ *Subject) error {
+		return rec.Delegate(req.GetDelegation())
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &networkruntimev1alpha1.DelegateResponse{}, nil
+}
+
+// attachmentOf is what req commits.
+func attachmentOf(req *networkruntimev1alpha1.CommitRequest) (evpnv1alpha1.FabricAttachment, error) {
+	var none evpnv1alpha1.FabricAttachment
+	binding, err := evpncontext.DecodeBinding(req.GetBinding())
+	if err != nil {
+		return none, status.Error(codes.InvalidArgument, err.Error())
+	}
+	gctx, err := evpncontext.Decode(req.GetContext())
+	if err != nil {
+		return none, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if binding.MAC != gctx.MAC {
+		return none, status.Errorf(codes.InvalidArgument, "the binding has mac %s, and the grant's context %s", binding.MAC, gctx.MAC)
+	}
+	if req.GetEpoch() > math.MaxUint32 {
+		return none, status.Errorf(codes.InvalidArgument, "epoch %d does not fit the MAC Mobility sequence number", req.GetEpoch())
+	}
+	return evpnv1alpha1.FabricAttachment{ID: req.GetAttachmentId(), Epoch: req.GetEpoch(), Node: binding.VTEP.String(), MAC: binding.MAC,
+		IP: gctx.IP, VNI: int32(gctx.VNI), Context: req.GetContext()}, nil
+}
+
+// Commit originates an attachment: its MAC/IP route from the VTEP its
+// host's agent plumbed it on, with that MAC (the binding), and the context's
+// VNI and IP, at its epoch. A cell's is held against the hosts that were
+// assessed for that cell (checkHost).
+func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.CommitRequest) (*networkruntimev1alpha1.CommitResponse, error) {
+	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
 		return nil, err
 	}
@@ -487,38 +565,38 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "Commit needs an attachment_id")
 	}
-	binding, err := evpncontext.DecodeBinding(req.GetBinding())
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	want, invalid := attachmentOf(req)
+	c, host := caller{req.GetDelegation()}, req.GetHost()
+	if invalid == nil && c.cell() && (host.GetName() == "" || host.GetUid() == "") {
+		invalid = status.Error(codes.InvalidArgument, "a cell's Commit names its host: a name and a UID")
 	}
-	gctx, err := evpncontext.Decode(req.GetContext())
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	if binding.MAC != gctx.MAC {
-		return nil, status.Errorf(codes.InvalidArgument, "the binding has mac %s, and the grant's context %s", binding.MAC, gctx.MAC)
-	}
-	if req.GetEpoch() > math.MaxUint32 {
-		return nil, status.Errorf(codes.InvalidArgument, "epoch %d does not fit the MAC Mobility sequence number", req.GetEpoch())
-	}
-	want := evpnv1alpha1.FabricAttachment{ID: id, Epoch: req.GetEpoch(), Node: binding.VTEP.String(), MAC: binding.MAC, IP: gctx.IP, VNI: int32(gctx.VNI), Context: req.GetContext()}
 	alive := false
-	host := req.GetHost()
-	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
+	err = b.mutate(ctx, c, machineID, iface, maxCellCommit, func(rec *subject.Record, s *Subject) error {
+		alive = false
+		// Whose call it is goes before what is wrong with it.
+		if err := rec.CheckDelegation(req); err != nil {
+			return err
+		}
+		if invalid != nil {
+			return invalid
+		}
 		if a, ok := s.Attachments[id]; ok && a.Fenced {
 			return eristatus.Fenced("attachment %s at epoch %d was fenced", id, a.Epoch)
 		}
-		if err := t.Acquire(s.Key(), id, req.GetEpoch(), mode); err != nil {
+		if err := rec.Acquire(req); err != nil {
 			return err
 		}
+		known := b.checkHost(c, host, want.Node)
 		// On a node an address fence cuts off, the Commit is accepted and
 		// held: not originated until the node's last fence ends (FENCED
 		// would hold the grant for good; Unavailable would leave it to core's
 		// backoff). One above the subject's own fenced epoch of that node
 		// was bound by that host's computelet after the Fence: the host lives,
-		// and every address fence of the node ends (alive).
-		if f, ok := s.AddressFences[want.Node]; ok && want.Epoch > f.UpTo && b.x.cutOff(want.Node) {
-			alive = true
+		// and every address fence of the node ends (alive). That it is this
+		// host's node is known only of a host that was named and checked:
+		// others' fences end with it.
+		if upTo, ok := s.fencedAt(want.Node); ok && want.Epoch > upTo && b.x.cutOff(want.Node) {
+			alive = known == nil && host.GetUid() != ""
 		}
 		if a, ok := s.Attachments[id]; ok {
 			if a.Epoch != want.Epoch || a.Node != want.Node || a.MAC != want.MAC || string(a.Context) != string(want.Context) {
@@ -527,10 +605,13 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 			liftRecovered(s)
 			return nil
 		}
-		if err := b.checkHost(host, want.Node); err != nil {
-			return err
+		if known != nil {
+			return known
 		}
 		if other := b.macUser(s.Key(), want); other != "" {
+			if c.cell() {
+				return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface", MACInUse, want.MAC, want.VNI)
+			}
 			return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface (subject %s): give this interface another mac", MACInUse, want.MAC, want.VNI, other)
 		}
 		s.Attachments[id] = want
@@ -541,7 +622,7 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 		return nil, err
 	}
 	if alive {
-		if err := b.endNode(ctx, want.Node, machineID+"/"+iface); err != nil {
+		if err := b.endNode(ctx, c, want.Node, machineID+"/"+iface); err != nil {
 			return nil, err
 		}
 	}
@@ -556,21 +637,35 @@ func (b *Backend) macUser(key string, a evpnv1alpha1.FabricAttachment) string {
 }
 
 // Withdraw withdraws an attachment's route. Like every cleanup verb it
-// never fails, except when the state cannot be stored.
+// never fails, except when the state cannot be stored, or when the record
+// refuses it: a cell's of what is not its own, or central's of a cell's.
+//
+// With ends_delegation it is central's release of a whole delegated range: a
+// Fence of it too. So it is OK only with a route reflector connected, as Fence.
 func (b *Backend) Withdraw(ctx context.Context, req *networkruntimev1alpha1.WithdrawRequest) (*networkruntimev1alpha1.WithdrawResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
+		if req.GetDelegation() != nil || req.GetEndsDelegation() != nil {
+			return nil, err // an OK would say that nothing holds the subject
+		}
 		return &networkruntimev1alpha1.WithdrawResponse{}, nil
 	}
-	id := req.GetAttachmentId()
-	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
-		t.Release(s.Key(), id)
-		if a, ok := s.Attachments[id]; ok {
-			a.Released = true
-			s.Attachments[id] = a
+	err = b.mutate(ctx, caller{req.GetDelegation()}, machineID, iface, maxCellEnd, func(rec *subject.Record, s *Subject) error {
+		released, err := rec.Release(req)
+		if err != nil {
+			return err
+		}
+		for _, id := range released {
+			if a, ok := s.Attachments[id]; ok {
+				a.Released = true
+				s.Attachments[id] = a
+			}
 		}
 		return nil
 	})
+	if err == nil && req.GetEndsDelegation() != nil {
+		err = b.withdrawalsReach(ctx, caller{})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -585,7 +680,10 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 		return nil, err
 	}
 	id := req.GetAttachmentId()
-	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
+	err = b.mutate(ctx, caller{req.GetDelegation()}, machineID, iface, 0, func(rec *subject.Record, s *Subject) error {
+		if err := rec.CheckDelegation(req); err != nil {
+			return err
+		}
 		a, ok := s.Attachments[id]
 		if !ok {
 			return status.Errorf(codes.NotFound, "attachment %s of subject %s is unknown", id, s.Key())
@@ -593,7 +691,7 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 		if a.Epoch != req.GetEpoch() {
 			return eristatus.Conflict("attachment %s is committed at epoch %d, not %d", id, a.Epoch, req.GetEpoch())
 		}
-		return t.Promote(s.Key(), req.GetEpoch())
+		return rec.Promote(req)
 	})
 	if err != nil {
 		return nil, err
@@ -619,72 +717,104 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 // that the lost host is not cut off, and why (missedBy): whether that holds
 // up a recovery is core's to decide. It is not OK while no route reflector
 // is connected: the withdrawals reach no host.
+//
+// A Fence the record refuses, or that fences nothing (a cell's below its
+// delegation), does nothing with the addresses either.
 func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRequest) (*networkruntimev1alpha1.FenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
 		return nil, err
 	}
-	nodes := canonical(req.GetHostAddresses())
-	upTo := req.GetUpToEpoch()
+	upTo, c := req.GetUpToEpoch(), caller{req.GetDelegation()}
 	var missed string
-	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
-		if err := t.Fence(s.Key(), upTo); err != nil {
+	var fenced bool
+	limit := maxCellEnd
+	if len(req.GetHostAddresses()) == 0 {
+		limit = 0
+	}
+	err = b.mutate(ctx, c, machineID, iface, limit, func(rec *subject.Record, s *Subject) error {
+		var err error
+		if fenced, err = rec.Fence(req); err != nil || !fenced {
 			return err
 		}
-		// Revoked for good: an Unfence lowers the watermark, and must not
-		// bring them back.
-		for id, a := range s.Attachments {
-			if a.Epoch <= upTo && !a.Released && !a.Fenced {
-				a.Fenced = true
-				s.Attachments[id] = a
-			}
+		revoke(s, upTo)
+		// What a cell's Fence is about, and may end again, is above the base
+		// epoch of its delegation.
+		var base int64
+		if c.cell() {
+			base = rec.State().Delegation.BaseEpoch
 		}
-		if len(req.GetHostAddresses()) > 0 {
-			missed = missedBy(s, upTo, nodes, req.GetHostAddresses())
+		var nodes map[string]bool
+		if nodes, missed, err = fenceNodes(s, req.GetHostAddresses(), c.ref); err != nil {
+			return err
+		}
+		if missed == "" && len(req.GetHostAddresses()) > 0 {
+			missed = missedBy(s, base, upTo, nodes, req.GetHostAddresses())
 		}
 		for n := range nodes {
-			f, ok := s.AddressFences[n]
+			k := fenceKey{n, base}
+			f, ok := s.AddressFences[k]
 			switch {
 			case ok && f.Ended && upTo <= f.UpTo:
 				continue // that fence ended: repeated, it cuts nothing off again
 			case !ok || f.Ended:
-				f = evpnv1alpha1.FabricAddressFence{Node: n, Since: metav1.NewTime(b.cfg.Now().UTC().Truncate(time.Second))}
+				f = evpnv1alpha1.FabricAddressFence{Node: n, BaseEpoch: base, Since: metav1.NewTime(b.cfg.Now().UTC().Truncate(time.Second))}
 			}
 			f.UpTo, f.Unfenced = max(f.UpTo, upTo), false
 			if s.AddressFences == nil {
-				s.AddressFences = map[string]evpnv1alpha1.FabricAddressFence{}
+				s.AddressFences = map[fenceKey]evpnv1alpha1.FabricAddressFence{}
 			}
-			s.AddressFences[n] = f
+			s.AddressFences[k] = f
 		}
 		return nil
 	})
+	if err == nil && fenced {
+		err = b.withdrawalsReach(ctx, c)
+	}
 	if err != nil {
 		return nil, err
-	}
-	switch connected, err := b.cfg.Originator.Connected(ctx); {
-	case err != nil:
-		return nil, status.Errorf(codes.Unavailable, "the fence is recorded; reading the speaker's sessions: %v", err)
-	case !connected:
-		return nil, status.Error(codes.Unavailable, "the fence is recorded, but no route reflector is connected to take the withdrawals")
 	}
 	return &networkruntimev1alpha1.FenceResponse{HostNotCutOff: missed}, nil
 }
 
+// revoke marks the attachments of s up to upTo that are not released as
+// fenced, for good.
+func revoke(s *Subject, upTo int64) {
+	for id, a := range s.Attachments {
+		if a.Epoch <= upTo && !a.Released && !a.Fenced {
+			a.Fenced = true
+			s.Attachments[id] = a
+		}
+	}
+}
+
+// withdrawalsReach refuses to call a Fence done while no route reflector is
+// connected: the hosts still have the routes.
+func (b *Backend) withdrawalsReach(ctx context.Context, c caller) error {
+	switch connected, err := b.cfg.Originator.Connected(ctx); {
+	case err != nil:
+		return b.unavailable(c, "the fence is recorded; reading the speaker's sessions", err)
+	case !connected:
+		return status.Error(codes.Unavailable, "the fence is recorded, but no route reflector is connected to take the withdrawals")
+	}
+	return nil
+}
+
 // missedBy says why a Fence with the host addresses addrs (nodes: those that
 // are IP addresses) does not cut the lost host off: none is a node the
-// fenced subject may still run on, which are those of its attachments at or
-// below upTo that are neither withdrawn nor on a node an earlier Fence of the
-// subject cut off. The lost host then has a VTEP the Fence does not name. One
+// fenced subject may still run on, which are those of its attachments above
+// base and up to upTo that are neither withdrawn nor on a node an earlier Fence
+// of the subject cut off. The lost host then has a VTEP the Fence does not name. One
 // node among them is enough: a Fence also covers the targets of failed
 // migrations, on hosts that live. Empty: it does cut the host off, or there
 // is no such attachment, and no route of the subject says where it ran.
-func missedBy(s *Subject, upTo int64, nodes map[string]bool, addrs []string) string {
+func missedBy(s *Subject, base, upTo int64, nodes map[string]bool, addrs []string) string {
 	if len(nodes) == 0 {
 		return fmt.Sprintf("none of the lost host's addresses (%s) is an IP address", strings.Join(addrs, ", "))
 	}
 	var vteps []string
 	for _, a := range s.Attachments {
-		if f, ok := s.AddressFences[a.Node]; a.Epoch > upTo || a.Released || ok && !nodes[a.Node] && a.Epoch <= f.UpTo {
+		if cut, ok := s.fencedAt(a.Node); a.Epoch <= base || a.Epoch > upTo || a.Released || ok && !nodes[a.Node] && a.Epoch <= cut {
 			continue
 		}
 		if nodes[a.Node] {
@@ -720,19 +850,24 @@ func liftRecovered(s *Subject) {
 	}
 }
 
-// Unfence lifts the subject's fence for new holders, and its address
-// fences once it recovered (liftRecovered: now, or at the Commit of its
-// next epoch). Its fenced attachments stay so.
+// Unfence ends the subject's address fences once it recovered
+// (liftRecovered: now, or at the Commit of its next epoch): for central every
+// one, for a cell those its own Fences set. What was fenced stays so.
 func (b *Backend) Unfence(ctx context.Context, req *networkruntimev1alpha1.UnfenceRequest) (*networkruntimev1alpha1.UnfenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
 		return nil, err
 	}
-	err = b.mutate(ctx, machineID, iface, func(t *subject.Tracker, s *Subject) error {
-		t.Unfence(s.Key())
-		for n, f := range s.AddressFences {
-			f.Unfenced = true
-			s.AddressFences[n] = f
+	err = b.mutate(ctx, caller{req.GetDelegation()}, machineID, iface, 0, func(rec *subject.Record, s *Subject) error {
+		above, err := rec.Unfence(req)
+		if err != nil {
+			return err
+		}
+		for k, f := range s.AddressFences {
+			if f.UpTo > above {
+				f.Unfenced = true
+				s.AddressFences[k] = f
+			}
 		}
 		liftRecovered(s)
 		return nil
@@ -755,11 +890,11 @@ func (b *Backend) expire(ctx context.Context) error {
 			continue
 		}
 		next := cur.clone()
-		for n, f := range next.AddressFences {
+		for fk, f := range next.AddressFences {
 			if !f.Ended && !now.Before(f.Since.Add(b.cfg.AddressFenceDuration)) {
 				f.Ended = true
-				next.AddressFences[n] = f
-				b.cfg.Log.Info("an address fence expired", "subject", k, "node", n, "since", f.Since.Time)
+				next.AddressFences[fk] = f
+				b.cfg.Log.Info("an address fence expired", "subject", k, "node", f.Node, "since", f.Since.Time)
 			}
 		}
 		if same(cur, next) {
@@ -773,15 +908,20 @@ func (b *Backend) expire(ctx context.Context) error {
 		}
 		keys = append(keys, changed...)
 	}
-	if err := b.enforce(ctx, keys); err != nil {
+	if err := b.enforce(ctx, caller{}, keys); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
 
 // collectable reports whether s holds nothing live: every attachment is
-// withdrawn, and no address fence of it stands.
+// withdrawn, and no address fence of it stands. One that was ever delegated
+// never is: without its record a cell's late call, or a repeated Delegate,
+// would find a subject nobody fenced.
 func collectable(s *Subject) bool {
+	if s.delegation() != nil {
+		return false
+	}
 	for _, f := range s.AddressFences {
 		if !f.Ended {
 			return false // it cuts a lost host off until it ends
@@ -847,7 +987,7 @@ func (b *Backend) collect(ctx context.Context) {
 // bound the new epoch after the Fence). That subject's own fence ends
 // last, so a failed write leaves the evidence for the retried Commit.
 // One write per subject with a standing fence of the node.
-func (b *Backend) endNode(ctx context.Context, node, evidence string) error {
+func (b *Backend) endNode(ctx context.Context, c caller, node, evidence string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.leading(); err != nil {
@@ -861,20 +1001,23 @@ func (b *Backend) endNode(ctx context.Context, node, evidence string) error {
 		if cur == nil {
 			continue
 		}
-		f, ok := cur.AddressFences[node]
-		if !ok || f.Ended {
+		next := cur.clone()
+		for fk, f := range next.AddressFences {
+			if fk.node == node {
+				f.Ended = true
+				next.AddressFences[fk] = f
+			}
+		}
+		if same(cur, next) {
 			continue
 		}
-		next := cur.clone()
-		f.Ended = true
-		next.AddressFences[node] = f
-		c, err := b.store(ctx, next)
+		keys, err := b.store(ctx, next)
 		if err != nil {
 			_ = b.refresh(ctx, k)
-			return status.Errorf(codes.Unavailable, "ending the address fence of %s by subject %s: %v", node, k, err)
+			return b.unavailable(c, "ending the address fences of "+node, fmt.Errorf("subject %s: %w", k, err))
 		}
-		changed = append(changed, c...)
+		changed = append(changed, keys...)
 	}
 	b.cfg.Log.Info("a host cut off by an address fence is alive: a fenced Machine's next epoch was committed there; its address fences ended", "node", node, "subject", evidence)
-	return b.enforce(ctx, changed)
+	return b.enforce(ctx, c, changed)
 }
