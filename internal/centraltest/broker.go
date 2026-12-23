@@ -49,7 +49,7 @@ func (c *Central) Report(ctx context.Context, host string, addresses ...string) 
 	at := hostRef(host)
 	r := &runtimev1alpha1.HostProviderStatus{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   runtimev1alpha1.HostProviderStatusName(at.UID, runtimev1alpha1.ProviderNetworkPlugin, ref.UID),
+			Name:   runtimev1alpha1.HostProviderStatusName(CellA().UID, at.UID, runtimev1alpha1.ProviderNetworkPlugin, ref.UID),
 			Labels: map[string]string{runtimev1alpha1.LabelProvider: ref.Name, runtimev1alpha1.LabelCell: CellA().Name},
 		},
 		Spec: runtimev1alpha1.HostProviderStatusSpec{

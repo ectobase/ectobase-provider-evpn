@@ -384,6 +384,7 @@ func createFence(t *testing.T, ns, machine string, epoch int64, reason runtimev1
 			Network: &runtimev1alpha1.FenceNetwork{MachineUID: types.UID("m-" + machine), UpToEpoch: epoch, Interfaces: []string{"eth0"},
 				Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
 			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{addr},
+			HostExclusionRequired: reason == runtimev1alpha1.FenceReasonHostLost, // as central sets it
 		},
 	}
 	must(t, central.Client.Create(context.Background(), f))

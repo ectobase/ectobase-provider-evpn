@@ -33,10 +33,10 @@ github.com/eapache/channels v1.1.0 h1:F1taHcn7/F0i8DYqKXJnyhJcVpp2kgFcNePxXtnyu4
 github.com/eapache/channels v1.1.0/go.mod h1:jMm2qB5Ubtg9zLd+inMZd2/NUvXgzmWXsDaLyQIGfH0=
 github.com/eapache/queue v1.1.0 h1:YOEu7KNc61ntiQlcEeUIoDTJ2o8mQznoNvUhiigpIqc=
 github.com/eapache/queue v1.1.0/go.mod h1:6eCeP0CKFpHLu8blIFXhExK/dRa7WDZfr6jVFPTqq+I=
-github.com/ectobase/ectobase v0.0.0-20261223035948-24e69daca517 h1:A6VgxqXKI7QXphiVKu9gV33DyMNFr8y2Um20UZs8m7Y=
-github.com/ectobase/ectobase v0.0.0-20261223035948-24e69daca517/go.mod h1:XbR7tzuh8voge4x7RrP0j1mBbm/T72cF3ZE52SHyZCA=
-github.com/ectobase/ectobase/eri v0.0.0-20261223035948-24e69daca517 h1:z/src9kDS4g9/M+I/E4tyW35XhOv/ybGWTs5eARZLOE=
-github.com/ectobase/ectobase/eri v0.0.0-20261223035948-24e69daca517/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
+github.com/ectobase/ectobase v0.0.0-20261223231204-3ab93be36966 h1:Z28BVNJf+I4Pc5E52vYCuGk1wn/j5TO1K6k94AhYSf4=
+github.com/ectobase/ectobase v0.0.0-20261223231204-3ab93be36966/go.mod h1:6varixCbgtbMWMwlAiY/XS9ZtZku3t3TVLbkYcrzVzA=
+github.com/ectobase/ectobase/eri v0.0.0-20261223231204-3ab93be36966 h1:i1ThhCG0c3xzDCBg99reU0V0ZlxPyI2JCrDS9pMvcP4=
+github.com/ectobase/ectobase/eri v0.0.0-20261223231204-3ab93be36966/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
 github.com/emicklei/go-restful/v3 v3.13.0 h1:C4Bl2xDndpU6nJ4bc1jXd+uTmYPVUwkD6bFY/oTyCes=
 github.com/emicklei/go-restful/v3 v3.13.0/go.mod h1:6n3XBCmQQb25CM2LCACGz8ukIrRry+4bhvbpWn3mrbc=
 github.com/evanphx/json-patch v5.6.0+incompatible h1:jBYDEEiFBPxA0v50tFdvOzQQTCvpL6mnFh5mB2/l16U=
@@ -242,8 +242,8 @@ github.com/subosito/gotenv v1.6.0 h1:9NlTDc1FTs4qu0DDq7AEtTPNw6SVm7uBMsUCUjABIf8
 github.com/subosito/gotenv v1.6.0/go.mod h1:Dk4QP5c2W3ibzajGcXpNraDfq2IrhjMIvMSWPKKo0FU=
 github.com/tmc/grpc-websocket-proxy v0.0.0-20220101234140-673ab2c3ae75 h1:6fotK7otjonDflCTK0BCfls4SPy3NcCVb5dqqmbRknE=
 github.com/tmc/grpc-websocket-proxy v0.0.0-20220101234140-673ab2c3ae75/go.mod h1:KO6IkyS8Y3j8OdNO85qEYBsRPuteD+YciPomcXdrMnk=
-github.com/trevex/apiserver-kit v0.0.0-20261219010715-385d2031a3ac h1:BX6Q1Sb5isNAQOUy3IPkSngYysr6iBZWdTICnc4lQkk=
-github.com/trevex/apiserver-kit v0.0.0-20261219010715-385d2031a3ac/go.mod h1:cNqoiT18rHaXDPBeY55Y4Dcevmk8RSCNQEgIyo9MwjE=
+github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91 h1:BGdNYgd95F2djcMNOcM4ekJKTZxsALmNfdkzBRQ0F6U=
+github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91/go.mod h1:cNqoiT18rHaXDPBeY55Y4Dcevmk8RSCNQEgIyo9MwjE=
 github.com/u-root/uio v0.0.0-20230220225925-ffce2a382923 h1:tHNk7XK9GkmKUR6Gh8gVBKXc2MVSZ4G/NnWLtzw4gNA=
 github.com/u-root/uio v0.0.0-20230220225925-ffce2a382923/go.mod h1:eLL9Nub3yfAho7qB0MzZizFhTU2QkLeoVsWdHtDW264=
 github.com/vishvananda/netlink v1.3.1 h1:3AEMt62VKqz90r0tmNhog0r/PpWKmrEShJU0wJW6bV0=
