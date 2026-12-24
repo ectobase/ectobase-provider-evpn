@@ -5,6 +5,7 @@ package speaker_test
 
 import (
 	"context"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -370,4 +371,21 @@ func TestConnectedFollowsTheReflector(t *testing.T) {
 	if got := sp.Announced(); len(got) != 2 {
 		t.Fatalf("announced %+v after the reflector went, want both routes kept", got)
 	}
+}
+
+// TestALeaderStartsWithAReflectorDown: a reflector that is down does not keep a new
+// leader's routes from the other one.
+func TestALeaderStartsWithAReflectorDown(t *testing.T) {
+	local := bgptest.Loopback(t)
+	_, addr := bgptest.RR(t, local)
+	host := start(t, addr, bgptest.Loopback(t))
+	leader := func(rrs ...string) speaker.Config {
+		return speaker.Config{RouterID: local, LocalAddress: local, RRs: rrs, HoldTime: 9, KeepaliveInterval: 3, GracefulRestartTime: 60, OriginateOnly: true, Restarting: true}
+	}
+	gone, kept := macip("192.0.2.1", 1, routes.PrefActive), macip("192.0.2.2", 2, routes.PrefActive)
+	old := bgptest.Speaker(t, leader(addr), gone, kept)
+	eventually(t, host, []routes.Route{gone, kept})
+	old.Abandon()
+	bgptest.Speaker(t, leader(addr, net.JoinHostPort(bgptest.Loopback(t), "9")), kept)
+	eventually(t, host, []routes.Route{kept})
 }

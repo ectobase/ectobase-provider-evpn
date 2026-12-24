@@ -30,6 +30,14 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
 )
 
+// deferralTime (seconds) is how long after Connect a restarting speaker waits for
+// the End-of-RIB of every reflector before it sends its routes. RFC 4724 has it
+// wait so that it chooses its routes with a full view; this one takes no route from
+// anyone, so the wait only keeps the reflectors' stale routes while the sessions
+// come up. Short, as one reflector that is down makes it last this long, and the
+// others drop the previous leader's routes meanwhile. GoBGP's default is 360.
+const deferralTime = 5
+
 // Config configures a speaker.
 type Config struct {
 	// ASN is the fabric's AS. Default rr.DefaultASN.
@@ -93,8 +101,8 @@ type announced struct {
 // before Connect adds the route reflectors as peers. A restarted backend
 // must originate all its routes before it connects: a reflector keeps the
 // previous backend's routes only until the new one's End-of-RIB, which
-// GoBGP sends as soon as the session is up and the reflector's End-of-RIB
-// arrived, with whatever routes the speaker has then.
+// GoBGP sends as soon as the sessions are up and the reflectors' End-of-RIBs
+// arrived (or after deferralTime), with whatever routes the speaker has then.
 func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 	if cfg.RouterID == "" || len(cfg.RRs) == 0 {
 		return nil, fmt.Errorf("speaker: RouterID and RRs are required")
@@ -122,7 +130,7 @@ func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 			TtlSecurity:     rr.TTLSecurity(cfg.TTLSecurityHops),
 			Transport:       &api.Transport{LocalAddress: cfg.LocalAddress, RemotePort: port},
 			AfiSafis:        rr.AfiSafis(),
-			GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: cfg.GracefulRestartTime, LocalRestarting: cfg.Restarting},
+			GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: cfg.GracefulRestartTime, LocalRestarting: cfg.Restarting, DeferralTime: deferralTime},
 			Timers:          &api.Timers{Config: &api.TimersConfig{ConnectRetry: 1, HoldTime: cfg.HoldTime, KeepaliveInterval: cfg.KeepaliveInterval}},
 			ApplyPolicy:     applyPolicy(cfg),
 		})

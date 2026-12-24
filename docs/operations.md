@@ -1113,7 +1113,8 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
     End-of-RIB has arrived. Changes therefore wait until a reflector is
     back. Until then a host hears a Machine that moved, or a new one, no
     more than it reaches it, and still hears one that was fenced.
-  - With two reflectors, one is enough.
+  - With two reflectors, one is enough. A controller that starts while the
+    other is down announces its routes within 5 s of connecting.
   - A reflector exits without a NOTIFICATION, so its peers keep its routes
     for its graceful-restart time.
   - A restarted reflector sends its End-of-RIB only after its originators
