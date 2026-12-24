@@ -701,9 +701,12 @@ no cell's Fence completes (about the lease duration, 15 s, plus its start),
 and running guests are not affected. A cell whose API is away delays no
 other.
 
-**While central is away** the leader goes on, and one can start and take
-over. The Network controller waits and starts again, and nothing is
-collected. No new Network, lease or delegation is made.
+**While central is away**, and the state API is another one that answers, the
+leader goes on, and one can start and take over. The Network controller waits and
+starts again, and nothing is collected. No new Network, lease or delegation is
+made. **If the state API is away**, which by default is central's own, there is no
+leader, and after about 40 s the hosts lose their entries (see
+[Known gaps](#known-gaps)).
 
 **What a cell cannot do.** Its Commit must name a host, by name and UID, that
 was assessed for that cell, and one of that host's addresses as the VTEP.
@@ -1036,7 +1039,7 @@ leader runs, in this order:
 
 Followers only stand by: no controller, no speaker. The Lease, the token and
 the stored state are all in the state API ([Cells](#cells)), so losing
-central ends no leader unless the two are the same.
+central ends no leader unless the two are the same, as they are by default.
 
 **The token and Deposed.**
 
@@ -1112,9 +1115,10 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
     the reflectors kept. A handover to another replica leaves the old copy
     also when it was planned, as the leader never withdraws its routes
     before the next one has announced them.
-  - A reflector that the controller has no session with is not asked. A host
-    whose only session is to that one keeps the old route for as long as the
-    reflector does.
+  - A reflector that the controller has no session with is not asked, and a Fence
+    does not wait for it. It keeps the fenced route for the graceful-restart time
+    (30 s, 39 s if the connection broke silently), and so does every host with a
+    session to it, also one that has a session to another reflector.
 - **A hypervisor pause that stops both clocks** (until NTP steps the wall
   clock). On waking, the process believes it leads for **less than 10 s**.
   - Its writes in that window are refused once the new leader has
@@ -1298,7 +1302,16 @@ The CRD also enforces these rules:
 - **No controller for longer than its graceful-restart time**, while reflectors
   run: they drop its routes after `--bgp-graceful-restart-time` (30 s), and the
   hosts drop their entries until a controller is back. A second reflector does not
-  help; a second controller replica does, as it takes over sooner.
+  help. A second controller replica helps when the leader's process or node is gone,
+  as it takes over sooner. It does not help when the Lease's API is away (next).
+- **The state API is away for longer than about 40 s.** It has the leader-election
+  Lease, and by default it is central's kube-apiserver. The leader stops 10 s after
+  its last renewal, no replica can take the Lease, and 30 s later the reflectors
+  drop the routes, and every host its entries: VMs on different hosts do not reach
+  each other until the API is back and a controller leads again, although every host
+  and reflector is healthy. In a test the entries went 38 to 39 s after the API,
+  and were back 1 to 21 s after it. A state API of its own (`--state-kubeconfig`) moves this
+  from central's outages to its own.
 - **One queue count.** A tap's queue count is the agent's
   `--tap-queues`, not per interface.
 - **A host's addresses are its own word.** A compromised computelet can
