@@ -77,11 +77,11 @@ func TestFlags(t *testing.T) {
 	}
 }
 
-// startRR runs the binary on port, as a child process.
-func startRR(t *testing.T, port int32, originator string) *exec.Cmd {
+// startRR runs the binary on port, as a child process. Later flags win.
+func startRR(t *testing.T, port int32, originator string, flags ...string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "--router-id=10.255.0.1", "--listen-address=127.0.0.1", fmt.Sprintf("--port=%d", port),
-		"--clients=127.0.0.0/8", "--originator="+originator, "--deferral-time=30")
+	cmd := exec.Command(os.Args[0], append([]string{"--router-id=10.255.0.1", "--listen-address=127.0.0.1", fmt.Sprintf("--port=%d", port),
+		"--clients=127.0.0.0/8", "--originator=" + originator, "--deferral-time=30"}, flags...)...)
 	cmd.Env = append(os.Environ(), "ECTOBASE_EVPN_RR_MAIN=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func startRR(t *testing.T, port int32, originator string) *exec.Cmd {
 // new process) while a backend originates and an agent's speaker receives;
 // the backend is down too and comes back 8 s after the new reflector, long
 // after the agent reconnected. Whenever the agent's speaker says it is
-// synced (Synced: the condition on which the agent programs the FDB), it
+// synced (View: the condition on which the agent programs the FDB), it
 // holds every route: the agent never removes an entry because of the
 // restart. Afterwards new routes flow.
 func TestRestartKeepsTheFabric(t *testing.T) {
@@ -112,12 +112,8 @@ func TestRestartKeepsTheFabric(t *testing.T) {
 	}
 	want := routes.Fabric([]routes.Route{r})
 	synced := func() ([]routes.Route, bool) {
-		ok, err := host.Synced(context.Background())
-		if err != nil || !ok {
-			return nil, false
-		}
-		got, err := host.Routes(context.Background())
-		return got, err == nil
+		got, ok, err := host.View(context.Background())
+		return got, ok && err == nil
 	}
 	wait := func(what string, cond func([]routes.Route) bool) {
 		t.Helper()

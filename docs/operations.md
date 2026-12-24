@@ -1170,7 +1170,9 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   NOTIFICATION leaves its routes at the hosts as stale. While another
   session keeps the agent synced, the agent ignores stale paths, so a
   route the backend withdrew (for example a Fence) does not keep its FDB
-  entry through a dead reflector's stale copy.
+  entry through a dead reflector's stale copy. When the last session ends, the
+  routes become stale one by one: an agent that reads them in that moment throws
+  the reading away, and keeps its entries.
 - **A reboot of the host.** The taps and bridges are gone, and so are the VMs.
   The agent sees that the kernel's boot id is another one than `node.json`
   has, and starts with an empty record: it makes a device only once core

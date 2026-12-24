@@ -5,6 +5,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -29,12 +30,13 @@ type fabric struct {
 	mu     sync.Mutex
 	rs     []routes.Route
 	synced bool
+	err    error
 }
 
-func (f *fabric) Routes(context.Context) ([]routes.Route, error) {
+func (f *fabric) View(context.Context) ([]routes.Route, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.rs, nil
+	return f.rs, f.synced, f.err
 }
 
 func (f *fabric) Synced(context.Context) (bool, error) {
@@ -78,7 +80,14 @@ func TestReconcileProgramsTheFDBOnceSynced(t *testing.T) {
 	if got, _ := dp.ReadFDB(7); !reflect.DeepEqual(got, want) {
 		t.Fatalf("an unsynced fabric changed the FDB: %+v", got)
 	}
-	f.synced = true // back, without the remote: its entries go
+	f.synced, f.err = true, errors.New("the session changed") // it cannot tell: nothing changes either
+	if err := a.Reconcile(context.Background()); err == nil {
+		t.Fatal("Reconcile hides that the view failed")
+	}
+	if got, _ := dp.ReadFDB(7); !reflect.DeepEqual(got, want) {
+		t.Fatalf("a view that failed changed the FDB: %+v", got)
+	}
+	f.err = nil // back, without the remote: its entries go
 	must(t, a.Reconcile(context.Background()))
 	if got, _ := dp.ReadFDB(7); len(got.Unicast) != 0 || len(got.Flood) != 0 {
 		t.Fatalf("withdrawn routes left entries: %+v", got)

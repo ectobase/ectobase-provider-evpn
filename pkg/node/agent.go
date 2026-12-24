@@ -20,7 +20,10 @@ import (
 
 // Receiver is the agent's view of the fabric: a receive-only speaker.
 type Receiver interface {
-	Routes(ctx context.Context) ([]routes.Route, error)
+	// View returns the fabric's routes and whether that is all of them. A route
+	// is missing from a synced view only if the fabric does not have it: a
+	// receiver that cannot tell returns an error.
+	View(ctx context.Context) (rs []routes.Route, synced bool, err error)
 	Synced(ctx context.Context) (bool, error)
 	Watch(ctx context.Context, fn func()) error
 }
@@ -114,13 +117,9 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 }
 
 func (a *Agent) reconcile(ctx context.Context) (synced bool, err error) {
-	synced, err = a.Fabric.Synced(ctx)
+	rs, synced, err := a.Fabric.View(ctx)
 	if err != nil || !synced {
 		return false, err
-	}
-	rs, err := a.Fabric.Routes(ctx)
-	if err != nil {
-		return true, err
 	}
 	want := dataplane.Desired(a.VTEP, a.Node.Locals(), rs)
 	var errs []error

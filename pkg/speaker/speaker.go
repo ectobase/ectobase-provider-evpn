@@ -5,7 +5,7 @@
 // the route reflectors over L2VPN-EVPN, with graceful restart. Start
 // starts it without sessions and Connect adds the reflectors. The backend
 // originates its routes through Sync, before it connects; a host agent only
-// receives, through Routes, Synced and Watch.
+// receives, through View, Synced and Watch.
 package speaker
 
 import (
@@ -288,34 +288,55 @@ func (sp *Speaker) Announced() []routes.Route {
 	return routes.Sorted(out)
 }
 
-// Routes returns the fabric's routes the speaker received: the best path
-// of each destination, parsed; paths that are not the fabric's are left
-// out. While some reflector keeps the speaker synced, stale paths (kept
-// from a reflector whose session went down, for its graceful-restart
-// time) are ignored: a destination is the first path of it that is not
-// stale, and one with stale paths only is gone, so a route that a synced
+// ErrSessionChanged: a session with a reflector began or ended while the routes
+// were read. What was read may lack routes that nobody withdrew; ask again.
+var ErrSessionChanged = errors.New("speaker: a reflector's session changed meanwhile")
+
+// View returns the fabric's routes the speaker received, and whether that is
+// all of them (Synced): the best path of each destination, parsed; paths that
+// are not the fabric's are left out. While some reflector keeps the speaker
+// synced, stale paths (kept from a reflector whose session went down, for its
+// graceful-restart time) are ignored: a destination is the first path of it that
+// is not stale, and one with stale paths only is gone, so a route that a synced
 // reflector withdrew does not linger as a dead reflector's copy.
-func (sp *Speaker) Routes(ctx context.Context) ([]routes.Route, error) {
-	synced, err := sp.Synced(ctx)
+//
+// A route is missing from a synced view only if a synced reflector does not have
+// it. When a session ends, GoBGP marks its routes stale, or drops them, and only
+// then takes back that it is synced. It does so while it answers no ListPeer, so
+// if the synced sessions are the same before and after the routes were read,
+// none ended in between; else View fails with ErrSessionChanged.
+func (sp *Speaker) View(ctx context.Context) (rs []routes.Route, synced bool, err error) {
+	before, err := sp.synced(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out []routes.Route
+	synced = len(before) > 0
 	err = sp.s.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_EVPN}, func(_ bgp.NLRI, paths []*apiutil.Path) {
 		for _, p := range paths {
 			if synced && p.Stale || !synced && !p.Best {
 				continue
 			}
 			if r, ok := routes.Parse(p, sp.asn); ok {
-				out = append(out, r)
+				rs = append(rs, r)
 			}
 			break
 		}
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return routes.Sorted(out), nil
+	if after, err := sp.synced(ctx); err != nil {
+		return nil, false, err
+	} else if !maps.Equal(before, after) {
+		return nil, false, ErrSessionChanged
+	}
+	return routes.Sorted(rs), synced, nil
+}
+
+// Routes is View without whether it is all.
+func (sp *Speaker) Routes(ctx context.Context) ([]routes.Route, error) {
+	rs, _, err := sp.View(ctx)
+	return rs, err
 }
 
 // Synced reports whether the speaker holds a full view of the fabric: a
@@ -323,18 +344,38 @@ func (sp *Speaker) Routes(ctx context.Context) ([]routes.Route, error) {
 // End-of-RIB. A reflector sends its End-of-RIB only once its originators
 // (the backends) sent theirs, or its deferral time ran out (rr.Config).
 func (sp *Speaker) Synced(ctx context.Context) (bool, error) {
-	synced := false
+	s, err := sp.synced(ctx)
+	return len(s) > 0, err
+}
+
+// synced returns the sessions that make the speaker synced, by the reflector's
+// address.
+func (sp *Speaker) synced(ctx context.Context) (map[string]session, error) {
+	s := map[string]session{}
 	err := sp.s.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
 		if p.GetState().GetSessionState() != api.PeerState_SESSION_STATE_ESTABLISHED {
 			return
 		}
 		for _, a := range p.GetAfiSafis() {
 			if a.GetMpGracefulRestart().GetState().GetEndOfRibReceived() {
-				synced = true
+				s[p.GetConf().GetNeighborAddress()] = sessionOf(p)
 			}
 		}
 	})
-	return synced, err
+	return s, err
+}
+
+// session tells an established session from every other of the same reflector.
+type session struct {
+	// up is when it came up, in seconds.
+	up time.Time
+	// flops counts the reflector's sessions that lasted less than 30 s, so it
+	// differs between two that came up in the same second.
+	flops uint32
+}
+
+func sessionOf(p *api.Peer) session {
+	return session{up: p.GetTimers().GetState().GetUptime().AsTime(), flops: p.GetState().GetFlops()}
 }
 
 // Connected reports whether a session to some route reflector is
@@ -384,22 +425,22 @@ func (sp *Speaker) FromOthers(ctx context.Context) ([]routes.Route, error) {
 	if after, err := sp.sessions(ctx); err != nil {
 		return nil, err
 	} else if !maps.Equal(before, after) {
-		return nil, errors.New("speaker: a reflector's session changed meanwhile")
+		return nil, ErrSessionChanged
 	}
 	return out, nil
 }
 
-// sessions returns the established sessions by the reflector's address, each with
-// the time it came up, or why what one of them shows is not all (FromOthers).
-func (sp *Speaker) sessions(ctx context.Context) (map[string]time.Time, error) {
-	up := map[string]time.Time{}
+// sessions returns the established sessions by the reflector's address, or why
+// what one of them shows is not all (FromOthers).
+func (sp *Speaker) sessions(ctx context.Context) (map[string]session, error) {
+	up := map[string]session{}
 	var errs []error
 	err := sp.s.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
 		if p.GetState().GetSessionState() != api.PeerState_SESSION_STATE_ESTABLISHED {
 			return
 		}
 		addr := p.GetConf().GetNeighborAddress()
-		up[addr] = p.GetTimers().GetState().GetUptime().AsTime()
+		up[addr] = sessionOf(p)
 		for _, a := range p.GetAfiSafis() {
 			switch {
 			case !sendsAllPaths(p):
