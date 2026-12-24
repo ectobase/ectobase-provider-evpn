@@ -602,7 +602,7 @@ func (n *Node) Promote(_ context.Context, req *networkpluginv1alpha1.PromoteRequ
 // that fails keeps the attachment, and its retry deletes again. Of an id
 // node.json does not have it removes what the kernel still has (clearUnknown), and
 // tombstones it: an Attach the Detach overtook is refused, after a restart
-// too. So OK means that nothing is left. Like every cleanup verb it never
+// too. So OK means that its tap is gone. Like every cleanup verb it never
 // fails, but for the kernel refusing or the state not being saved.
 func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachRequest) (*networkpluginv1alpha1.DetachResponse, error) {
 	id := req.GetAttachmentId()
@@ -655,9 +655,11 @@ func (n *Node) unplumb(id string, a Attachment) error {
 // clearUnknown removes what the kernel has of attachment id, which node.json does
 // not have: the file may have been lost while a VM had the tap open, and New
 // left it then. The tap goes even if it is open, as a Detach comes once the
-// VM is gone; then what no attachment needs, by a sweep. A tap that node.json
-// has under another id is that attachment's, and stays: the two ids hash
-// alike, and id has none. Called with mu held.
+// VM is gone; then what no attachment needs, by a sweep. An error of the sweep
+// is logged only: it may be another attachment's device, which must not hold up
+// this one's VM, and Repair sweeps again. A tap that node.json has under another
+// id is that attachment's, and stays: the two ids hash alike, and id has none.
+// Called with mu held.
 func (n *Node) clearUnknown(id string) error {
 	tap := TapName(id)
 	for other, a := range n.state.Attachments {
@@ -669,5 +671,8 @@ func (n *Node) clearUnknown(id string) error {
 	if err := n.cfg.Dataplane.DeleteTap(tap); err != nil {
 		return err
 	}
-	return n.sweep()
+	if err := n.sweep(); err != nil {
+		n.cfg.Log.Error("removing devices of no attachment after a Detach; it is retried", "attachment", id, "error", err)
+	}
+	return nil
 }

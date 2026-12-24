@@ -594,8 +594,10 @@ The binding depends on nothing but the grant and the host, so the same
 attachment gets the same bytes at every Attach, after an agent restart too.
 The agent declares its Attach safe to repeat: a repeated one answers as
 the first did, and one that arrives after its Detach is refused
-(`node.json` keeps a tombstone). A Detach is answered OK only once nothing
-of the attachment is left, also if `node.json` was lost and does not have it.
+(`node.json` keeps a tombstone). A Detach is answered OK only once the
+attachment's tap is gone, also if `node.json` was lost and does not have it. In
+that case the devices of its VNI, if nothing else needs them, go with it or, if
+the kernel refuses, with a later repair (every 10 s).
 
 ### What the hosts' reports say
 

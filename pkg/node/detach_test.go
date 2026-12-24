@@ -4,11 +4,14 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -146,38 +149,58 @@ func TestDetachRemovesATapThatNodeJSONLost(t *testing.T) {
 	}
 }
 
-// TestDetachOfAnUnknownAttachmentFailsWithTheKernel: while the kernel refuses
-// to delete the tap or the VNI's devices, Detach is not OK, and its repeat
-// finishes it.
-func TestDetachOfAnUnknownAttachmentFailsWithTheKernel(t *testing.T) {
-	dir, dp := t.TempDir(), dataplane.NewFake()
+// TestDetachOfAnUnknownAttachmentNeedsItsOwnTapGone: while the kernel refuses to
+// delete the attachment's tap, its Detach is not OK. What else the sweep cannot
+// delete, the VNI's devices or a tap of another lost attachment, does not fail
+// it: that is logged, and goes with a later repair.
+func TestDetachOfAnUnknownAttachmentNeedsItsOwnTapGone(t *testing.T) {
+	ctx, dir, dp := context.Background(), t.TempDir(), dataplane.NewFake()
 	n, _ := newNode(t, dir, dp)
-	_, err := n.Attach(context.Background(), attachVNI("lost", 7, "m1"))
-	must(t, err)
-	tap := TapName("lost")
-	dp.SetInUse(tap, true)
+	lost, foreign := TapName("lost"), TapName("foreign")
+	for _, req := range []*networkpluginv1alpha1.AttachRequest{attachVNI("lost", 7, "m1"), attachVNI("foreign", 8, "m2")} {
+		_, err := n.Attach(ctx, req)
+		must(t, err)
+	}
+	dp.SetInUse(lost, true)
+	dp.SetInUse(foreign, true)
 	n = losesState(t, n, dir, dp)
-	for _, c := range []struct {
-		call string
-		left []string
-	}{{"DeleteTap " + tap, []string{tap}}, {"DeleteVNI 7", nil}} {
+	dp.SetInUse(foreign, false)
+	var log bytes.Buffer
+	n.cfg.Log = slog.New(slog.NewTextHandler(&log, nil))
+	refuse := func(calls ...string) {
 		dp.Fail = func(call string) error {
-			if call == c.call {
-				return errors.New("the kernel refuses")
+			if slices.Contains(calls, call) {
+				return errors.New("the kernel refuses " + call)
 			}
 			return nil
 		}
-		for range 2 {
-			if _, err := n.Detach(context.Background(), detachOf("lost", "m1")); status.Code(err) != codes.Unavailable {
-				t.Fatalf("Detach while %s fails: %v, want Unavailable", c.call, err)
-			}
-			expectDevices(t, dp, "while "+c.call+" fails", c.left, 7)
+	}
+
+	refuse("DeleteTap "+lost, "DeleteTap "+foreign)
+	for range 2 {
+		if _, err := n.Detach(ctx, detachOf("lost", "m1")); status.Code(err) != codes.Unavailable {
+			t.Fatalf("Detach while its own tap stays: %v, want Unavailable", err)
+		}
+		expectDevices(t, dp, "while its own tap stays", []string{lost, foreign}, 7, 8)
+	}
+
+	rest := []string{"DeleteVNI 7", "DeleteTap " + foreign, "DeleteVNI 8"}
+	refuse(rest...)
+	_, err := n.Detach(ctx, detachOf("lost", "m1"))
+	must(t, err)
+	expectDevices(t, dp, "after the Detach", []string{foreign}, 7, 8)
+	for _, call := range rest {
+		if !strings.Contains(log.String(), "the kernel refuses "+call) {
+			t.Errorf("the log does not say that %s failed:\n%s", call, log.String())
 		}
 	}
+	if _, err := n.Attach(ctx, attachVNI("lost", 7, "m1")); err == nil {
+		t.Fatal("an attachment that was detached was attached again")
+	}
+
 	dp.Fail = nil
-	_, err = n.Detach(context.Background(), detachOf("lost", "m1"))
-	must(t, err)
-	expectDevices(t, dp, "after the repeat", nil)
+	must(t, n.Repair())
+	expectDevices(t, dp, "after a repair", nil)
 }
 
 // TestDetachLeavesTheTapOfAnIDThatHashesAlike: a tap that node.json has under
