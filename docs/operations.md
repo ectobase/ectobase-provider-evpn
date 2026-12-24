@@ -591,7 +591,8 @@ The binding depends on nothing but the grant and the host, so the same
 attachment gets the same bytes at every Attach, after an agent restart too.
 The agent declares its Attach safe to repeat: a repeated one answers as
 the first did, and one that arrives after its Detach is refused
-(`node.json` keeps a tombstone).
+(`node.json` keeps a tombstone). A Detach is answered OK only once nothing
+of the attachment is left, also if `node.json` was lost and does not have it.
 
 ### What the hosts' reports say
 
@@ -1173,7 +1174,8 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
     open (a queue attached): that one stays, with its VNI's devices, and
     is logged as an error (`a tap of no attachment is in use by a VM`).
     Its guest is one the host no longer knows (a lost or replaced
-    `node.json`): stop that VM, or attach its interface again;
+    `node.json`): stop that VM, or attach its interface again. A Detach
+    of its attachment, which comes once the VM is gone, removes it;
   - reprograms the FDB once it is synced.
 
   An attachment it cannot plumb is logged and retried every 10 s, and it

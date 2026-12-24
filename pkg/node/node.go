@@ -528,10 +528,11 @@ func (n *Node) Promote(_ context.Context, req *networkpluginv1alpha1.PromoteRequ
 
 // Detach removes the attachment's tap and DHCP server, and its VNI's
 // devices with the VNI's last attachment, and then forgets it: a Detach
-// that fails keeps the attachment, and its retry deletes again. An id it
-// never saw it tombstones: an Attach the Detach overtook is refused, after
-// a restart too. Like every cleanup verb it never fails, but for the kernel
-// refusing or the state not being saved.
+// that fails keeps the attachment, and its retry deletes again. Of an id
+// node.json does not have it removes what the kernel still has (clearUnknown), and
+// tombstones it: an Attach the Detach overtook is refused, after a restart
+// too. So OK means that nothing is left. Like every cleanup verb it never
+// fails, but for the kernel refusing or the state not being saved.
 func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachRequest) (*networkpluginv1alpha1.DetachResponse, error) {
 	id := req.GetAttachmentId()
 	n.mu.Lock()
@@ -540,6 +541,9 @@ func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachReques
 			n.mu.Unlock()
 			return nil, status.Errorf(codes.Unavailable, "unplumbing attachment %s: %v", id, err)
 		}
+	} else if err := n.clearUnknown(id); err != nil {
+		n.mu.Unlock()
+		return nil, status.Errorf(codes.Unavailable, "removing what is left of attachment %s: %v", id, err)
 	}
 	err := n.commit(func(st *State, t *subject.Tracker) error {
 		if a, ok := st.Attachments[id]; ok {
@@ -575,4 +579,24 @@ func (n *Node) unplumb(id string, a Attachment) error {
 		}
 	}
 	return n.cfg.Dataplane.DeleteVNI(a.Context.VNI)
+}
+
+// clearUnknown removes what the kernel has of attachment id, which node.json does
+// not have: the file may have been lost while a VM had the tap open, and New
+// left it then. The tap goes even if it is open, as a Detach comes once the
+// VM is gone; then what no attachment needs, by a sweep. A tap that node.json
+// has under another id is that attachment's, and stays: the two ids hash
+// alike, and id has none. Called with mu held.
+func (n *Node) clearUnknown(id string) error {
+	tap := TapName(id)
+	for other, a := range n.state.Attachments {
+		if a.Tap == tap {
+			n.cfg.Log.Warn("leaving the tap of another attachment", "tap", tap, "attachment", other, "detached", id)
+			return nil
+		}
+	}
+	if err := n.cfg.Dataplane.DeleteTap(tap); err != nil {
+		return err
+	}
+	return n.sweep()
 }
