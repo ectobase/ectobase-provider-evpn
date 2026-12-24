@@ -131,7 +131,7 @@ func TestAFenceCutsOffOneMachineOfALostHost(t *testing.T) {
 // TestAProviderRestartDisturbsNothing: while the controller is gone, and
 // while the next one takes over, a host never misses the route of a
 // committed grant, and the grant's status stays as it was. The next one
-// commits it again with the same binding.
+// commits it again with the same binding. Its Fences are not slower.
 func TestAProviderRestartDisturbsNothing(t *testing.T) {
 	c, ctx := central.Client, context.Background()
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
@@ -165,6 +165,13 @@ func TestAProviderRestartDisturbsNothing(t *testing.T) {
 	hostIs(t, hostReport(t, "192.0.2.34"), "True")
 	undisturbed("with the next controller's sessions up", time.Second)
 
-	must(t, c.Delete(ctx, na))
-	waitRoutes(t, run.host, nil) // the next controller's own
+	// The previous one's route is its own now: a Fence need not wait for it to go
+	// (30 s, --bgp-graceful-restart-time).
+	start := time.Now()
+	waitFence(t, createFence(t, ns, "restarted", 1, runtimev1alpha1.FenceReasonHostLost), runtimev1alpha1.FenceEnforcerEnforced)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("a Fence took %v after a restart", took)
+	}
+	waitRoutes(t, run.host, nil)
+	deleteGrant(t, na) // while there is a controller
 }

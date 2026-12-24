@@ -20,6 +20,10 @@
 //     static neighbours an agent that reconnected first would get an
 //     End-of-RIB without the backend's routes (Decision 7).
 //
+// An originator gets every other originator's copy of each route (ADD-PATH, RFC
+// 7911), not the best one alone: a new leader sees what its predecessor left here,
+// also where its own route is the better one.
+//
 // The process that runs it exits without stopping the speaker (no
 // NOTIFICATION): its clients see the session drop, and keep its routes.
 package rr
@@ -28,6 +32,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/netip"
 
 	api "github.com/osrg/gobgp/v4/api"
@@ -76,7 +81,8 @@ type Config struct {
 	// Clients are the prefixes its clients connect from. Required.
 	Clients []netip.Prefix
 	// Originators are the addresses the backends (the controller replicas)
-	// connect from: static, passive neighbours, waited for after a start.
+	// connect from: static, passive neighbours, waited for after a start. At
+	// most 255 (ADD-PATH's limit in GoBGP).
 	// The ectobase-evpn-rr binary requires at least one.
 	Originators []netip.Addr
 	// GracefulRestartTime (seconds) is the restart time it advertises.
@@ -113,6 +119,9 @@ type RR struct {
 func Start(ctx context.Context, cfg Config) (*RR, error) {
 	if cfg.RouterID == "" || len(cfg.Clients) == 0 {
 		return nil, fmt.Errorf("rr: RouterID and Clients are required")
+	}
+	if len(cfg.Originators) > math.MaxUint8 {
+		return nil, fmt.Errorf("rr: %d originators, want at most %d", len(cfg.Originators), math.MaxUint8)
 	}
 	if cfg.ASN == 0 {
 		cfg.ASN = DefaultASN
@@ -156,13 +165,17 @@ func Start(ctx context.Context, cfg Config) (*RR, error) {
 		s.Stop()
 		return nil, fmt.Errorf("rr: the client peer group: %w", err)
 	}
+	// All of them: a destination has one path of each originator at most, as
+	// nobody else's are taken.
+	toOriginators := AfiSafis()
+	toOriginators[0].AddPaths = &api.AddPaths{Config: &api.AddPathsConfig{SendMax: uint32(len(cfg.Originators))}}
 	for _, a := range cfg.Originators {
 		peer := &api.Peer{
 			Conf:            &api.PeerConf{NeighborAddress: a.String(), PeerAsn: cfg.ASN, AuthPassword: cfg.OriginatorPassword},
 			TtlSecurity:     pg.TtlSecurity,
 			Transport:       &api.Transport{PassiveMode: true},
 			RouteReflector:  pg.RouteReflector,
-			AfiSafis:        AfiSafis(),
+			AfiSafis:        toOriginators,
 			GracefulRestart: pg.GracefulRestart,
 			Timers:          pg.Timers,
 		}

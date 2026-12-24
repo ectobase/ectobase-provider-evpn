@@ -5,6 +5,7 @@ package speaker_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"reflect"
 	"slices"
@@ -373,8 +374,98 @@ func TestConnectedFollowsTheReflector(t *testing.T) {
 	}
 }
 
+// fromOthers waits until sp can say what the reflectors have from others.
+func fromOthers(t *testing.T, sp *speaker.Speaker) []routes.Route {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		got, err := sp.FromOthers(context.Background())
+		if err == nil {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("FromOthers: %v", err)
+		}
+	}
+}
+
+// TestALeaderSeesItsPredecessorsRoutes: the reflector shows a new leader the route
+// that the previous one left there while the new one announces the same route too,
+// whichever of the two is the better one, and until no host has it any more.
+func TestALeaderSeesItsPredecessorsRoutes(t *testing.T) {
+	low, high := bgptest.Loopback(t), bgptest.Loopback(t)
+	low2, high2 := bgptest.Loopback(t), bgptest.Loopback(t)
+	for name, at := range map[string][2]string{"the lower address first": {low, high}, "the higher address first": {high2, low2}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			_, addr := bgptest.RR(t, at[0], at[1])
+			leader := func(local string) speaker.Config {
+				return speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, GracefulRestartTime: 5, OriginateOnly: true, Restarting: true}
+			}
+			host := start(t, addr, bgptest.Loopback(t))
+			want := macip("192.0.2.1", 1, routes.PrefActive)
+			old := bgptest.Speaker(t, leader(at[0]), want)
+			eventually(t, host, []routes.Route{want})
+			old.Abandon()
+			next := bgptest.Speaker(t, leader(at[1]), want)
+			if got := fromOthers(t, next); !reflect.DeepEqual(got, []routes.Route{want}) {
+				t.Fatalf("from others, before the withdrawal: %+v, want %+v", got, want)
+			}
+			must(t, next.Update(ctx, nil, []string{want.Key()}))
+			for len(fromOthers(t, next)) > 0 {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(time.Second)
+			if got, err := host.Routes(ctx); err != nil || len(got) > 0 {
+				t.Fatalf("a host has %+v (%v) 1 s after the reflector had nothing from the old leader", got, err)
+			}
+		})
+	}
+}
+
+// TestWhatAReflectorCannotSay: FromOthers is an error, not "nothing", without a
+// reflector, before the reflector's End-of-RIB, and without ADD-PATH.
+func TestWhatAReflectorCannotSay(t *testing.T) {
+	ctx := context.Background()
+	local := bgptest.Loopback(t)
+	// It waits 10 s for the originator that is not there.
+	reflector, addr := bgptest.RR(t, local, bgptest.Loopback(t))
+	sp, unlisted := start(t, addr, local), start(t, addr, bgptest.Loopback(t))
+	connected := func(sp *speaker.Speaker) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if up, err := sp.Connected(ctx); err == nil && up {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no session")
+			}
+		}
+	}
+	connected(sp)
+	if _, err := sp.FromOthers(ctx); err == nil || !strings.Contains(err.Error(), "End-of-RIB") {
+		t.Fatalf("before the End-of-RIB: %v", err)
+	}
+	if got := fromOthers(t, sp); len(got) > 0 {
+		t.Fatalf("from others: %+v, want none", got)
+	}
+	connected(unlisted)
+	if _, err := unlisted.FromOthers(ctx); err == nil || !strings.Contains(err.Error(), "ADD-PATH") {
+		t.Fatalf("without ADD-PATH: %v", err)
+	}
+	reflector.Stop()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if _, err := sp.FromOthers(ctx); errors.Is(err, speaker.ErrNoReflector) {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("without a reflector: %v", err)
+		}
+	}
+}
+
 // TestALeaderStartsWithAReflectorDown: a reflector that is down does not keep a new
-// leader's routes from the other one.
+// leader's routes from the other one. Until they are there, the leader cannot say
+// what that one has: maybe what a previous process left at this address.
 func TestALeaderStartsWithAReflectorDown(t *testing.T) {
 	local := bgptest.Loopback(t)
 	_, addr := bgptest.RR(t, local)
@@ -386,6 +477,10 @@ func TestALeaderStartsWithAReflectorDown(t *testing.T) {
 	old := bgptest.Speaker(t, leader(addr), gone, kept)
 	eventually(t, host, []routes.Route{gone, kept})
 	old.Abandon()
-	bgptest.Speaker(t, leader(addr, net.JoinHostPort(bgptest.Loopback(t), "9")), kept)
-	eventually(t, host, []routes.Route{kept})
+	next := bgptest.Speaker(t, leader(addr, net.JoinHostPort(bgptest.Loopback(t), "9")), kept)
+	fromOthers(t, next)
+	time.Sleep(time.Second)
+	if got, err := host.Routes(context.Background()); err != nil || !reflect.DeepEqual(got, []routes.Route{kept}) {
+		t.Fatalf("a host has %+v (%v) after the leader could say, want %+v", got, err, kept)
+	}
 }

@@ -56,6 +56,7 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/internal/identity"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
 // MACInUse starts the message of a Commit refused (CONFLICT) because
@@ -76,6 +77,10 @@ type Originator interface {
 	Holds(key string) (routes.Route, bool)
 	// Connected reports whether a route reflector takes what it originates.
 	Connected(ctx context.Context) (bool, error)
+	// FromOthers returns the routes that the connected route reflectors have
+	// from other originators: a previous leader's. It fails if none is connected
+	// (speaker.ErrNoReflector), or if one that is cannot say yet.
+	FromOthers(ctx context.Context) ([]routes.Route, error)
 }
 
 // Config configures a Backend.
@@ -357,9 +362,7 @@ func (b *Backend) unavailable(c caller, what string, err error) error {
 // Changed or not, the speaker must then hold the subject's routes (enforce),
 // so a retried verb whose routes did not go out the first time is not OK.
 // fn's error is returned as is, and changes nothing. limit bounds what a
-// cell's call may add to the subject (bounded); 0: nothing does. before, if any,
-// runs when nothing but the subject's own write is left: its error is returned,
-// and the subject stays as it was.
+// cell's call may add to the subject (bounded); 0: nothing does.
 //
 // The backend's copy of a subject can be stale: a write whose outcome it
 // never learnt (a timeout after the commit), or someone else's (another
@@ -392,7 +395,7 @@ func (b *Backend) mutate(ctx context.Context, c caller, machineID, iface string,
 		}
 		next.Tracker = rec.State()
 		if !same(cur, next) {
-			b.compact(cur, next)
+			b.compact(ctx, cur, next)
 		}
 		var changed []string
 		if !same(cur, next) && (known || !next.empty()) {
@@ -598,7 +601,7 @@ func (b *Backend) macUser(key string, a evpnv1alpha1.FabricAttachment) string {
 // refuses it: a cell's of what is not its own, or central's of a cell's.
 //
 // With ends_delegation it is central's release of a whole delegated range: a
-// Fence of it too. So it is OK only with a route reflector connected, as Fence.
+// Fence of it too. So it is OK only when a Fence would be (cutOff).
 func (b *Backend) Withdraw(ctx context.Context, req *networkruntimev1alpha1.WithdrawRequest) (*networkruntimev1alpha1.WithdrawResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -621,7 +624,7 @@ func (b *Backend) Withdraw(ctx context.Context, req *networkruntimev1alpha1.With
 		return nil
 	})
 	if err == nil && req.GetEndsDelegation() != nil {
-		err = b.withdrawalsReach(ctx, caller{})
+		err = b.cutOff(ctx, caller{}, machineID+"/"+iface, req.GetEndsDelegation().GetUpToEpoch())
 	}
 	if err != nil {
 		return nil, err
@@ -661,8 +664,9 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 // others of a lost host keep their routes until their own Fence. It reads nothing
 // that the request says of a host.
 //
-// It is not OK while no route reflector is connected: the withdrawals reach no
-// host. A repeated Fence writes nothing, and asks that again.
+// It is OK once no connected route reflector has a route of these holders any
+// more, this leader's or a previous one's (cutOff). A repeated Fence writes nothing,
+// and asks that again.
 func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRequest) (*networkruntimev1alpha1.FenceResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -677,7 +681,7 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 		return err
 	})
 	if err == nil && fenced {
-		err = b.withdrawalsReach(ctx, c)
+		err = b.cutOff(ctx, c, machineID+"/"+iface, req.GetUpToEpoch())
 	}
 	if err != nil {
 		return nil, err
@@ -696,14 +700,33 @@ func revoke(s *Subject, upTo int64) {
 	}
 }
 
-// withdrawalsReach refuses to call a Fence done while no route reflector is
-// connected: the hosts still have the routes.
-func (b *Backend) withdrawalsReach(ctx context.Context, c caller) error {
-	switch connected, err := b.cfg.Originator.Connected(ctx); {
-	case err != nil:
-		return b.unavailable(c, "the fence is recorded; reading the speaker's sessions", err)
-	case !connected:
+// cutOff refuses to call subject key fenced up to upTo while hosts may still get a
+// route of it at or below that epoch. The speaker has withdrawn its own (enforce);
+// it looks for those that a previous leader left at the route reflectors, which
+// keep them for its graceful-restart time. Nothing else can be there: only leaders
+// originate. It refuses also while no reflector is connected, or one that is cannot
+// say what it has. Without a leader change there are no such routes to look
+// through.
+func (b *Backend) cutOff(ctx context.Context, c caller, key string, upTo int64) error {
+	left, err := b.cfg.Originator.FromOthers(ctx)
+	switch {
+	case errors.Is(err, speaker.ErrNoReflector):
 		return status.Error(codes.Unavailable, "the fence is recorded, but no route reflector is connected to take the withdrawals")
+	case err != nil:
+		return b.unavailable(c, "the fence is recorded, but a route reflector cannot say yet whether it still has a route of the fenced holder from a previous leader", err)
+	}
+	b.mu.Lock()
+	own := map[string]bool{}
+	if s := b.x.subjects[key]; s != nil {
+		for _, k := range keysOf(s) {
+			own[k] = true
+		}
+	}
+	b.mu.Unlock()
+	for _, r := range left {
+		if r.Kind == routes.MACIP && int64(r.Epoch) <= upTo && own[r.Key()] {
+			return status.Errorf(codes.Unavailable, "the fence is recorded, but the route reflectors still have the previous leader's route of the holder at epoch %d: they drop it when that leader's graceful-restart time ends", r.Epoch)
+		}
 	}
 	return nil
 }

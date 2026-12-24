@@ -129,7 +129,7 @@ func Start(ctx context.Context, cfg Config) (*Speaker, error) {
 			Conf:            &api.PeerConf{NeighborAddress: host, PeerAsn: cfg.ASN, AuthPassword: cfg.Password},
 			TtlSecurity:     rr.TTLSecurity(cfg.TTLSecurityHops),
 			Transport:       &api.Transport{LocalAddress: cfg.LocalAddress, RemotePort: port},
-			AfiSafis:        rr.AfiSafis(),
+			AfiSafis:        afiSafis(cfg),
 			GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: cfg.GracefulRestartTime, LocalRestarting: cfg.Restarting, DeferralTime: deferralTime},
 			Timers:          &api.Timers{Config: &api.TimersConfig{ConnectRetry: 1, HoldTime: cfg.HoldTime, KeepaliveInterval: cfg.KeepaliveInterval}},
 			ApplyPolicy:     applyPolicy(cfg),
@@ -154,6 +154,16 @@ func (sp *Speaker) Connect(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// afiSafis is the family of a speaker's sessions. One that originates takes every
+// path a reflector has of a route (ADD-PATH), for FromOthers.
+func afiSafis(cfg Config) []*api.AfiSafi {
+	f := rr.AfiSafis()
+	if !cfg.ReceiveOnly {
+		f[0].AddPaths = &api.AddPaths{Config: &api.AddPathsConfig{Receive: true}}
+	}
+	return f
 }
 
 // applyPolicy is the policy of a speaker's sessions: reject everything
@@ -335,6 +345,92 @@ func (sp *Speaker) Connected(ctx context.Context) (bool, error) {
 		connected = connected || p.GetState().GetSessionState() == api.PeerState_SESSION_STATE_ESTABLISHED
 	})
 	return connected, err
+}
+
+// ErrNoReflector: no session to a route reflector is established.
+var ErrNoReflector = errors.New("speaker: no route reflector is connected")
+
+// FromOthers returns the fabric's routes that the connected route reflectors
+// have from other originators: a previous leader's, kept for its
+// graceful-restart time. A reflector shows them beside the speaker's own, so
+// they are seen before the speaker withdraws its own, not after.
+//
+// It fails with ErrNoReflector if no reflector is connected, and if one that is
+// cannot say yet: it has not sent its End-of-RIB, the speaker has not sent its
+// own routes and End-of-RIB yet (which end what the reflector kept of a previous
+// process at this address), or the session has no ADD-PATH, where a route of the
+// speaker's own could hide another's (an older reflector, or one that does not list
+// the speaker as an originator).
+func (sp *Speaker) FromOthers(ctx context.Context) ([]routes.Route, error) {
+	before, err := sp.sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []routes.Route
+	for addr := range before {
+		// Adj-RIB-In: what the session has, taken or not (OriginateOnly).
+		err := sp.s.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_ADJ_IN, Name: addr, Family: bgp.RF_EVPN}, func(_ bgp.NLRI, paths []*apiutil.Path) {
+			for _, p := range paths {
+				if r, ok := routes.Parse(p, sp.asn); ok {
+					out = append(out, r)
+				}
+			}
+		})
+		if err != nil {
+			return nil, fmt.Errorf("speaker: the routes of reflector %s: %w", addr, err)
+		}
+	}
+	// The same sessions throughout: a new one starts with no routes.
+	if after, err := sp.sessions(ctx); err != nil {
+		return nil, err
+	} else if !maps.Equal(before, after) {
+		return nil, errors.New("speaker: a reflector's session changed meanwhile")
+	}
+	return out, nil
+}
+
+// sessions returns the established sessions by the reflector's address, each with
+// the time it came up, or why what one of them shows is not all (FromOthers).
+func (sp *Speaker) sessions(ctx context.Context) (map[string]time.Time, error) {
+	up := map[string]time.Time{}
+	var errs []error
+	err := sp.s.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+		if p.GetState().GetSessionState() != api.PeerState_SESSION_STATE_ESTABLISHED {
+			return
+		}
+		addr := p.GetConf().GetNeighborAddress()
+		up[addr] = p.GetTimers().GetState().GetUptime().AsTime()
+		for _, a := range p.GetAfiSafis() {
+			switch {
+			case !sendsAllPaths(p):
+				errs = append(errs, fmt.Errorf("speaker: reflector %s has no ADD-PATH for this speaker: it is an older one, or does not list the speaker as an originator", addr))
+			case !a.GetMpGracefulRestart().GetState().GetEndOfRibReceived():
+				errs = append(errs, fmt.Errorf("speaker: reflector %s has not sent its End-of-RIB yet", addr))
+			case p.GetGracefulRestart().GetLocalRestarting():
+				errs = append(errs, fmt.Errorf("speaker: this speaker has not sent reflector %s its routes yet", addr))
+			}
+		}
+	})
+	if err = errors.Join(append(errs, err)...); err != nil {
+		return nil, err
+	}
+	if len(up) == 0 {
+		return nil, ErrNoReflector
+	}
+	return up, nil
+}
+
+// sendsAllPaths reports whether p, a reflector, said when the session came up that it
+// sends every path (ADD-PATH) of the fabric's one family.
+func sendsAllPaths(p *api.Peer) bool {
+	for _, c := range p.GetState().GetRemoteCap() {
+		for _, t := range c.GetAddPath().GetTuples() {
+			if t.GetMode()&api.AddPathCapabilityTuple_MODE_SEND != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Watch calls fn after every change of the best paths and of a session's

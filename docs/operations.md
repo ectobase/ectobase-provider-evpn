@@ -248,7 +248,12 @@ Upgrade in this order:
    `cells`). With `--state-kubeconfig`, in both API servers.
 2. **RBAC** (`deploy/rbac`), with the CRDs: a newer controller may need
    more.
-3. **Controllers.** Replace the replicas one at a time. Every new leader
+3. **Reflectors, one at a time**, and before the controllers: the leader
+   answers every Fence `Unavailable` while a reflector without ADD-PATH is
+   connected to it. Wait until the restarted one has its sessions back (its
+   clients are synced through the other meanwhile; with followers it may
+   withhold updates for `--deferral-time`, and Fences wait as long).
+4. **Controllers.** Replace the replicas one at a time. Every new leader
    draws a higher token and stamps every FabricSubject before it serves,
    so an old leader still running cannot write after it; the reflectors
    keep the old leader's routes for its graceful-restart time meanwhile.
@@ -260,9 +265,6 @@ Upgrade in this order:
    it reports every host not ready. That controller has no
    `--address-fence-duration`: remove the flag. The address fences a
    FabricSubject has are dropped, and what they held back is routed again.
-4. **Reflectors, one at a time.** Wait until the restarted one has its
-   sessions back (its clients are synced through the other meanwhile;
-   with followers it may withhold updates for `--deferral-time`).
 5. **Agents, host by host.** An agent restart keeps running guests
    connected: it re-adopts the taps, guards and bridges from `node.json`
    (and its nftables table with them) and reprograms the FDB once
@@ -505,7 +507,7 @@ The binaries default to none; the Helm chart sets both by default
 
 | Flag | Where | Default | Meaning |
 |---|---|---|---|
-| `--bgp-graceful-restart-time` | controller | 30 s | How long the reflectors keep a lost leader's routes. Range 1..4095. |
+| `--bgp-graceful-restart-time` | controller | 30 s | How long the reflectors keep a lost leader's routes, and so how long a Fence can wait after a leader change. Range 1..4095. |
 | `--bgp-hold-time` / `--bgp-keepalive` | controller | 9 s / 3 s | A dead controller host is noticed in 9 s. |
 | `--hold-time` / `--keepalive` | reflector | GoBGP's 90 s; the example unit uses 9 s / 3 s | Set 9/3, so that a dead agent or controller is noticed in 9 s. |
 | `--graceful-restart-time` | reflector, agent | 120 s | How long peers keep a dead reflector's routes. The agents and reflectors must agree. |
@@ -520,7 +522,10 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 
 - **`--bgp-local-address`** (required) is the source address of the
   backend's sessions. Every reflector lists it as an `--originator`.
-- **`--router-id`** (required) is the speaker's BGP identifier.
+- **`--router-id`** (required) is the speaker's BGP identifier, another one
+  for each replica. A reflector does not show a leader the routes of a
+  predecessor with the same one, and a [Fence](#fencing-a-lost-host) would
+  not wait for them.
 - **`--fabric-mtu`** (default 1500) is the underlay's MTU. A Network's MTU
   is at most this minus 50.
 - **`--fabric`** (default `default`) is the ComputeCell label value.
@@ -718,8 +723,13 @@ withdrawn for good, and every host drops its frames as soon as it has
 applied that. OK does not wait for the hosts. A host that has lost its
 reflectors, or whose agent is down, keeps its last state until it is back:
 until then its guests may go on talking to the old holder, and do not hear
-the new one. Within the 30 s after a leader change the old leader's copy of the
-route may outlast OK (see [Leader election](#leader-election)).
+the new one.
+
+OK does say that the controller has withdrawn the route at every reflector it is
+connected to, and that none of them still has a previous leader's. They keep a lost
+leader's routes for a while, so **within 30 s after a leader change (39 s if the
+old leader's host died) a Fence can wait for the rest of that time** (see
+[Leader election](#leader-election)). At any other time it costs nothing more.
 
 **On the old host itself** the fabric cuts nothing off: its guests reach the
 old holder, and each other, over the host's own bridge until the holder is
@@ -1072,12 +1082,28 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   The new leader originates the very same NLRIs (the RD is the VTEP's,
   not the backend's), so in the common case nothing changes for the
   hosts.
-- **A Fence during the handover.** A Fence the new leader serves
-  withdraws its own routes at once. The stale copy the old leader
-  announced (from another address) then takes their place at the reflectors
-  until those 30 s end: the hosts go on reaching and hearing the fenced
-  holder. The Machine's next epoch, once it is committed, wins over that copy
-  at every host.
+- **A Fence during the handover waits.** The new leader records it and
+  withdraws its own routes at once. The old leader's copy then takes their
+  place at the reflectors until those 30 s end, and the hosts go on reaching and
+  hearing the fenced holder. So until then the Fence is `Unavailable`, with a
+  message that names the previous leader's route, and is not `Enforced`; core
+  asks again, which writes nothing.
+  - The reflectors send every originator the others' copies of each route
+    (ADD-PATH), so the leader sees the old copy before it withdraws its own
+    route. It takes none of them into its table.
+  - The Fence waits only for routes of its own Machine's interface at or below
+    the fenced epoch. If the old leader had none, it does not wait.
+  - It also waits while a connected reflector cannot say what it has: until
+    its End-of-RIB has arrived, and for as long as it has no ADD-PATH (an older
+    reflector, or one that does not list the replica as an `--originator`).
+  - A controller that starts again at the same address, as a single replica
+    does, waits for nothing: with its End-of-RIB its new routes replace what
+    the reflectors kept. A handover to another replica leaves the old copy
+    also when it was planned, as the leader never withdraws its routes
+    before the next one has announced them.
+  - A reflector that the controller has no session with is not asked. A host
+    whose only session is to that one keeps the old route for as long as the
+    reflector does.
 - **A hypervisor pause that stops both clocks** (until NTP steps the wall
   clock). On waking, the process believes it leads for **less than 10 s**.
   - Its writes in that window are refused once the new leader has
@@ -1092,7 +1118,8 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   End-of-RIB, so with more than one replica a restarted reflector waits
   the full `--deferral-time` (30 s) before it sends anything.
   - Meanwhile its clients are unsynced: forwarding continues as
-    programmed, and only updates wait.
+    programmed, and only updates wait. A Fence waits too (above), also with
+    another reflector connected.
   - With two reflectors, restart them one at a time: the agents stay
     synced through the other.
   - An empty speaker on the followers was rejected: its End-of-RIB would
@@ -1230,9 +1257,9 @@ The CRD also enforces these rules:
   is back. Fence does not wait for it, and does not name it. The other hosts
   drop the fenced holder's frames as soon as they have applied the
   withdrawal. See also the guard's [not covered](#guest-isolation) list.
-- **A stale route during a handover.** A Fence the new leader serves
-  leaves the old leader's stale copy at the reflectors for up to 30 s
-  (see [Leader election](#leader-election)).
+- **A Fence can take 30 s right after a leader change**, 39 s if the old
+  leader's host died, and as long as a restarted reflector holds back its
+  updates (see [Leader election](#leader-election)).
 - **One queue count.** A tap's queue count is the agent's
   `--tap-queues`, not per interface.
 - **A host's addresses are its own word.** A compromised computelet can

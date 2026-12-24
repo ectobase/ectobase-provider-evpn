@@ -4,8 +4,8 @@
 package fabric
 
 import (
+	"context"
 	"encoding/json"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,8 +14,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase/eri/subject"
-
-	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 )
 
 // A subject is one object of the API server, which takes at most 1.5 MiB. A
@@ -56,21 +54,38 @@ func bounded(cur, next *Subject, limit int) error {
 // compact drops from next, which replaces cur, what no longer decides
 // anything. It does so only for a subject that was ever delegated: such a one
 // is kept for good (collect), and a cell may add to it.
-//   - A released attachment, once the speaker holds none of its routes: the
-//     record alone refuses it from then on. Not in the write that releases it,
-//     as a repeated Withdraw has to look for the routes again.
+//   - A released attachment, once the speaker holds none of its routes and no
+//     reflector has one from a previous leader: the record alone refuses it from
+//     then on. Until then a Fence has to look for them (cutOff). Not in the write
+//     that releases it, as a repeated Withdraw has to look for the routes again.
 //   - The tombstone of a cell's attachment at or below the watermark, which
 //     refuses it as well.
 //
 // Called with mu held.
-func (b *Backend) compact(cur, next *Subject) {
+func (b *Backend) compact(ctx context.Context, cur, next *Subject) {
 	d := next.delegation()
 	if d == nil {
 		return
 	}
-	maps.DeleteFunc(next.Attachments, func(id string, a evpnv1alpha1.FabricAttachment) bool {
-		return a.Released && cur.Attachments[id].Released && b.holds(keysOfAttachment(a))
-	})
+	var gone []string
+	for id, a := range next.Attachments {
+		if a.Released && cur.Attachments[id].Released && b.holds(keysOfAttachment(a)) {
+			gone = append(gone, id)
+		}
+	}
+	if len(gone) > 0 {
+		if left, err := b.cfg.Originator.FromOthers(ctx); err == nil {
+			shown := map[string]bool{}
+			for _, r := range left {
+				shown[r.Key()] = true
+			}
+			for _, id := range gone {
+				if !shown[keysOfAttachment(next.Attachments[id])[0]] {
+					delete(next.Attachments, id)
+				}
+			}
+		}
+	}
 	if d.BaseAttachmentID == "" {
 		return
 	}

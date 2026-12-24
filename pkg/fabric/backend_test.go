@@ -25,6 +25,7 @@ import (
 
 	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
 // recorder is an Originator that holds what it was given, as a speaker
@@ -34,8 +35,12 @@ type recorder struct {
 	mu   sync.Mutex
 	held map[string]routes.Route
 	// down: no route reflector is connected.
-	down  bool
-	stuck map[string]bool
+	down bool
+	// others are the routes the reflectors have from other originators; unknown,
+	// if set, is why they cannot say.
+	others  []routes.Route
+	unknown error
+	stuck   map[string]bool
 }
 
 func (r *recorder) Sync(_ context.Context, desired []routes.Route) error {
@@ -61,6 +66,15 @@ func (r *recorder) Connected(context.Context) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return !r.down, nil
+}
+
+func (r *recorder) FromOthers(context.Context) ([]routes.Route, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.down {
+		return nil, speaker.ErrNoReflector
+	}
+	return r.others, r.unknown
 }
 
 func (r *recorder) Holds(key string) (routes.Route, bool) {
