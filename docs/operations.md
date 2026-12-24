@@ -973,6 +973,14 @@ frame follows them, a route replaces them, and they are gone after 300 s.
 check is on (the `learning off` it prints is the bridge port's own).
 The agent turns them on again within 10 s, if it is synced.
 
+An agent that replaces an older one keeps its devices, and turns the check on
+only once it has written every entry of the VNI, so that no routed sender is
+cut off. While one entry cannot be written, the VNI stays unchecked, however
+long that takes: any host of the fabric may send into it, as before the
+upgrade. The agent tries again at least every 10 s, and each time logs
+`reconciling the FDB` with the VNI, `its senders stay unchecked` and the entry
+that failed. A VNI whose devices this agent made is checked from the start.
+
 ### Guest isolation
 
 **The guard.** Each tap has a classic-BPF filter on its tc ingress

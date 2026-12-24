@@ -141,6 +141,9 @@ func (a *Agent) write(vni uint32, want dataplane.FDB) error {
 		return nil
 	}
 	if err := a.Dataplane.WriteFDB(vni, have, want); err != nil {
+		if want.Checked && !have.Checked {
+			return fmt.Errorf("its senders stay unchecked until every entry is written, so any host of the fabric may send into it under any MAC: %w", err)
+		}
 		return err
 	}
 	a.log().Debug("programmed the FDB", "vni", vni, "flood", want.Flood, "unicast", want.Unicast, "ports", want.Ports)

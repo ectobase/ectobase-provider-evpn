@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -105,6 +106,32 @@ func TestOneBrokenVNIDoesNotStopTheOthers(t *testing.T) {
 	dp.Fail = nil
 	if got, _ := dp.ReadFDB(9); got.Unicast[rs[2].MAC] != "192.0.2.2" {
 		t.Fatalf("VNI 9 was not programmed because VNIs 7 and 8 failed: %+v", got)
+	}
+}
+
+// TestEveryRetrySaysThatSendersAreUnchecked: while an entry of an adopted device
+// cannot be written, its source check stays off, and each reconcile says so; not
+// for a device that is checked.
+func TestEveryRetrySaysThatSendersAreUnchecked(t *testing.T) {
+	dp := dataplane.NewFake()
+	n, _ := newNode(t, t.TempDir(), dp)
+	for _, v := range []uint32{7, 8} {
+		_, err := n.Attach(context.Background(), attachVNI(fmt.Sprintf("a%d", v), v, fmt.Sprintf("m%d", v)))
+		must(t, err)
+	}
+	must(t, dp.WriteFDB(7, dataplane.FDB{}, dataplane.FDB{})) // an older agent's
+	a := &Agent{Node: n, Fabric: &fabric{synced: true}, Dataplane: dp, VTEP: vtep}
+	failOn(dp, "WriteFDB 7", "WriteFDB 8")
+	for range 2 {
+		err := a.Reconcile(context.Background())
+		if err == nil || strings.Count(err.Error(), "senders stay unchecked") != 1 || !strings.Contains(err.Error(), "VNI 7: its senders stay unchecked") {
+			t.Fatalf("Reconcile = %v, want it to name VNI 7 alone as unchecked", err)
+		}
+	}
+	dp.Fail = nil
+	must(t, a.Reconcile(context.Background()))
+	if got, _ := dp.ReadFDB(7); !got.Checked {
+		t.Fatalf("VNI 7 is still unchecked: %+v", got)
 	}
 }
 
