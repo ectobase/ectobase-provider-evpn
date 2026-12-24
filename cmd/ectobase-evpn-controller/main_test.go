@@ -386,7 +386,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	eventually(t, "the NetworkPlugin's status to show subject-fencing", func() bool {
 		running()
 		p := &networkingv1alpha1.NetworkPlugin{}
-		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && slices.Contains(p.Status.Capabilities, "subject-fencing")
+		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilitySubjectFencing)
 	})
 	report, err := cen.Report(ctx, "h1", "192.0.2.1")
 	must(t, err)

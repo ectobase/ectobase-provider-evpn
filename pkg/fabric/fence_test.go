@@ -109,8 +109,6 @@ func TestALostHostIsBack(t *testing.T) {
 			for range 2 {
 				refused(t, "the old epoch's late Commit", commitAt(b, "m1", "01", 7, nodeA), eristatus.ReasonFenced, 0)
 				must(t, lost(b, subjectOf("m1"), 7))
-				_, err := b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subjectOf("m1")})
-				must(t, err)
 				expectRoutes(t, rec, want)
 				b = restarted(t, st, rec)
 			}

@@ -35,7 +35,7 @@ func (c *Central) PluginRef(ctx context.Context) (*runtimev1alpha1.NetworkPlugin
 // VM or its address: core admits only lower case and no dots.
 func hostRef(host string) runtimev1alpha1.HostReference {
 	name := strings.ReplaceAll(strings.ToLower(host), ".", "-")
-	return runtimev1alpha1.HostReference{Name: name, UID: types.UID(name + "-uid")}
+	return runtimev1alpha1.HostReference{Name: name, UID: types.UID(name + "-uid"), Generation: name + "-1"}
 }
 
 // Report returns evpn's report on host (HostProviderStatus), whose
@@ -73,7 +73,7 @@ func (c *Central) Bind(ctx context.Context, na *runtimev1alpha1.NetworkAttachmen
 	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).WithStatus(runtimeac.NetworkAttachmentStatus().
 		WithBinding(runtimeac.NetworkBinding().WithData(binding...).WithEpoch(na.Spec.Epoch)).
 		WithHostBinding(runtimeac.HostBinding().WithRevision(1).WithInstanceUID(na.Spec.InstanceUID).WithMachineEpoch(na.Spec.Epoch).
-			WithHostRef(runtimeac.HostReference().WithName(at.Name).WithUID(at.UID))))
+			WithHostRef(runtimeac.HostReference().WithName(at.Name).WithUID(at.UID).WithGeneration(at.Generation))))
 	return c.Client.Status().Apply(ctx, obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership)
 }
 

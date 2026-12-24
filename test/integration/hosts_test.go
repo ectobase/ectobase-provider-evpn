@@ -109,7 +109,7 @@ func TestAFenceCutsOffOneMachineOfALostHost(t *testing.T) {
 	readyNetwork(t, ns, "blue")
 	eventually(t, "subject-fencing in the NetworkPlugin's status", func() bool {
 		p := &networkingv1alpha1.NetworkPlugin{}
-		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && slices.Contains(p.Status.Capabilities, "subject-fencing")
+		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilitySubjectFencing)
 	})
 	var want []routes.Route
 	for _, machine := range []string{"first", "second"} {

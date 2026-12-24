@@ -731,23 +731,6 @@ func (b *Backend) cutOff(ctx context.Context, c caller, key string, upTo int64) 
 	return nil
 }
 
-// Unfence has nothing to end: what was fenced stays so, and nothing else is. It
-// checks the subject, and that a cell's is the caller's.
-func (b *Backend) Unfence(ctx context.Context, req *networkruntimev1alpha1.UnfenceRequest) (*networkruntimev1alpha1.UnfenceResponse, error) {
-	machineID, iface, err := subjectKey(req.GetSubject())
-	if err != nil {
-		return nil, err
-	}
-	err = b.mutate(ctx, caller{req.GetDelegation()}, machineID, iface, 0, func(rec *subject.Record, _ *Subject) error {
-		_, err := rec.Unfence(req)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &networkruntimev1alpha1.UnfenceResponse{}, nil
-}
-
 // collectable reports whether s holds nothing live: every attachment is
 // withdrawn. One that was ever delegated never is: without its record a cell's
 // late call, or a repeated Delegate, would find a subject nobody fenced.

@@ -81,7 +81,7 @@ func (s *site) labels(epoch int64) map[string]string {
 func (s *site) host(t *testing.T, name, address string) {
 	t.Helper()
 	r := &runtimev1alpha1.HostProviderStatus{ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: runtimev1alpha1.HostReference{Name: name, UID: types.UID("uid-" + name)},
+		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: runtimev1alpha1.HostReference{Name: name, UID: types.UID("uid-" + name), Generation: name + "-1"},
 			ProviderRef: runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderNetworkPlugin, Name: plugin, UID: "plugin-uid"}, Addresses: []string{address}}}
 	must(t, s.Create(context.Background(), r))
 }
@@ -104,7 +104,7 @@ func (s *site) run(t *testing.T, epoch int64, host, address, mac string) *runtim
 	})
 	eventually(t, na.Name+" bound", func() bool {
 		must(t, s.Get(ctx, key, na))
-		na.Status.HostBinding = &runtimev1alpha1.HostBinding{Revision: 1, HostRef: runtimev1alpha1.HostReference{Name: host, UID: types.UID("uid-" + host)}, InstanceUID: na.Spec.InstanceUID, MachineEpoch: epoch}
+		na.Status.HostBinding = &runtimev1alpha1.HostBinding{Revision: 1, HostRef: runtimev1alpha1.HostReference{Name: host, UID: types.UID("uid-" + host), Generation: host + "-1"}, InstanceUID: na.Spec.InstanceUID, MachineEpoch: epoch}
 		na.Status.Binding = &runtimev1alpha1.NetworkBinding{Epoch: epoch, Data: evpncontext.Binding{VTEP: netip.MustParseAddr(address), MAC: mac}.Encode()}
 		return s.Status().Update(ctx, na) == nil
 	})

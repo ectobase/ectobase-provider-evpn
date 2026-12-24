@@ -90,11 +90,6 @@ func (d delegated) fence(b *Backend, upTo int64) error {
 	return err
 }
 
-func (d delegated) unfence(b *Backend) error {
-	_, err := b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: d.subject, Delegation: d.ref()})
-	return err
-}
-
 // release is central's release of the whole range.
 func (d delegated) release(b *Backend) error {
 	_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: d.grant(), Subject: d.subject, Epoch: d.base, EndsDelegation: d.ends()})
@@ -199,7 +194,7 @@ func TestASubjectWithoutARecordIsNotDelegated(t *testing.T) {
 	must(t, st.Delete(context.Background(), stored(t, st)))
 	b.resync(context.Background())
 	for what, err := range map[string]error{
-		"Commit": m1InA.commit(b, 11, hostA, nodeA), "Withdraw": m1InA.withdraw(b, 11), "Fence": m1InA.fence(b, 11), "Unfence": m1InA.unfence(b),
+		"Commit": m1InA.commit(b, 11, hostA, nodeA), "Withdraw": m1InA.withdraw(b, 11), "Fence": m1InA.fence(b, 11),
 	} {
 		refused(t, what, err, eristatus.ReasonNotDelegated, 0)
 	}
@@ -268,8 +263,6 @@ func TestAnEpochMovesToAnotherHostOfTheCell(t *testing.T) {
 	expectRoutes(t, rec, m1InA.route(12, nodeB), other)
 	expectReason(t, assessFor(t, b, m1InA.cell, hosts...)[0], "")
 
-	must(t, m1InA.unfence(b))
-	expectRoutes(t, rec, m1InA.route(12, nodeB), other)
 	must(t, m1InA.withdraw(b, 11))
 	expectRoutes(t, rec, m1InA.route(12, nodeB), other)
 }
@@ -472,8 +465,8 @@ func TestARepeatedWithdrawLooksForTheRoute(t *testing.T) {
 
 // TestCentralCanFenceWhateverACellSent: a cell fills its subject until it is
 // refused, with Commits and Withdraws of epochs it never committed. What it
-// committed it can still end, and central's Fence, its Unfence and its release are
-// written all the same.
+// committed it can still end, and central's Fence and its release are written all
+// the same.
 func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 	c, _ := kubetest.Start(t)
 	st := &CRDStore{Client: c, Namespace: kubetest.Namespace(t, c)}
@@ -536,11 +529,9 @@ func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 	}
 	must(t, long.fence(b, n+1)) // it always ends an epoch
 
-	// Central's: one below the delegation, which leaves all that is there, and
-	// its Unfence; then the one that ends the delegation.
+	// Central's: one below the delegation, which leaves all that is there;
+	// then the one that ends the delegation.
 	must(t, lost(b, subj, 5))
-	_, err := b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
-	must(t, err)
 	obj := &evpnv1alpha1.FabricSubject{}
 	must(t, c.Get(context.Background(), client.ObjectKey{Namespace: st.Namespace, Name: ObjectName("m1/eth0")}, obj))
 	raw, err := json.Marshal(obj)
