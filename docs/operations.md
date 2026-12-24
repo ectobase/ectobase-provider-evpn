@@ -559,7 +559,7 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 
   An attachment keeps its node for its whole life, so the agent refuses
   to start with another `--vtep-address` while `node.json` has
-  attachments. It may change only on an empty host.
+  attachments. It may change only on an empty host, or with a reboot.
 - **`--tap-queues`** (default 1) is the queue pairs of every tap. Above 1,
   the taps are multi-queue. The ERI's Attach carries no queue count, so
   this one flag applies to every tap. It must match what
@@ -572,7 +572,10 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   classes select by. Set it to the controller's `--fabric` (the cells'
   label). A plain string of at most 64 characters, without an `int:`,
   `bool:` or `version:` prefix.
-- **`--state-dir`** (default `/var/lib/ectobase-evpn`) holds `node.json`.
+- **`--state-dir`** (default `/var/lib/ectobase-evpn`) holds `node.json`,
+  the record of the host's attachments. It must outlive the agent's process
+  and pod: the record is what keeps running guests connected over an update.
+  See [Failure behaviour](#failure-behaviour) for a reboot.
 - **`--sysctl-dir`** (default `/proc/sys/net`) is where the agent sets
   its devices' sysctls. In a container, mount the host's `/proc/sys/net`
   elsewhere and point this there (the chart: `/host/proc/sys/net`).
@@ -1166,6 +1169,17 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   session keeps the agent synced, the agent ignores stale paths, so a
   route the backend withdrew (for example a Fence) does not keep its FDB
   entry through a dead reflector's stale copy.
+- **A reboot of the host.** The taps and bridges are gone, and so are the VMs.
+  The agent sees that the kernel's boot id is another one than `node.json`
+  has, and starts with an empty record: it makes a device only once core
+  attaches an interface again. A Detach of an attachment of the earlier boot
+  is answered OK. The record is kept, as after a restart of the agent alone,
+  if that is in doubt: the boot id cannot be read, the file has none (an
+  earlier version wrote it), or the host still has a device of the agent
+  although the boot id differs. The last is logged as an error (`node.json is
+  of another boot of the host, but …`): find out why the id changed. A kind
+  node that is restarted has the boot id of its host, so its record is kept,
+  and its devices are made again until core detaches them.
 - **An agent restart.** The kernel's taps, bridges and FDB stay, and
   running VMs keep their connectivity. The agent:
   - re-adopts its devices from `node.json`;
@@ -1251,9 +1265,9 @@ The CRD also enforces these rules:
 **Known gaps of the implementation:**
 
 - **Tombstones grow.** The agent's `node.json` keeps a tombstone per
-  detached attachment, and a FabricSubject keeps its released attachments
-  while its Machine exists. Both grow with churn; a Machine's
-  FabricSubjects go once it is deleted. Those of an interface delegated to a
+  detached attachment until the host is rebooted, and a FabricSubject keeps
+  its released attachments while its Machine exists. Both grow with churn;
+  a Machine's FabricSubjects go once it is deleted. Those of an interface delegated to a
   cell are bounded instead, and stay.
 - **A host that does not follow the fabric still hears a fenced holder.**
   One without a session to a reflector, or whose agent is down, keeps its

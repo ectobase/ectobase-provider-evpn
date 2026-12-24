@@ -10,4 +10,9 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/internal/userns"
 )
 
-func TestMain(m *testing.M) { os.Exit(userns.Main(m)) }
+func TestMain(m *testing.M) {
+	if dir := os.Getenv(envAgent); dir != "" {
+		os.Exit(agentProcess(dir))
+	}
+	os.Exit(userns.Main(m))
+}

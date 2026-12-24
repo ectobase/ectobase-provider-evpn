@@ -47,6 +47,9 @@ type Released struct {
 // State is node.json: what the agent restores after a restart.
 type State struct {
 	Version int `json:"version"`
+	// Boot is the boot of the host that the rest is of (sinceBoot). Empty in a
+	// file of a version that did not record it.
+	Boot string `json:"boot,omitempty"`
 	// VTEP is the address the attachments were plumbed with: it is in their
 	// bindings, which must not change for their life (ERI §7.6).
 	VTEP        string                          `json:"vtep,omitempty"`
@@ -128,6 +131,13 @@ func (st *State) save(dir string) error {
 	}
 	defer func() { _ = d.Close() }()
 	return d.Sync()
+}
+
+// bootID is the kernel's id of the host's present boot. A container reads the
+// host's: the file is of no namespace.
+func bootID() (string, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(b)), err
 }
 
 // tracker returns a node-tier tracker with st's subjects.

@@ -86,6 +86,8 @@ type Config struct {
 	// typed prefix), at most capability.MaxValueLength characters. Default
 	// DefaultFabric.
 	Fabric string
+	// BootID names the host's present boot. Default the kernel's.
+	BootID func() (string, error)
 	Log    *slog.Logger
 }
 
@@ -119,6 +121,9 @@ func TapName(attachmentID string) string {
 // that fails, is logged and stops nothing: the other attachments are
 // served, and Repair (the agent, every interval) plumbs it again. Only a
 // state it cannot read, or another VTEP, refuses to start.
+//
+// After a reboot of the host it starts with an empty state (sinceBoot): it makes
+// a device only once core asks for it with an Attach.
 func New(cfg Config) (*Node, error) {
 	if !cfg.VTEP.Is4() || cfg.StateDir == "" || cfg.Dataplane == nil {
 		return nil, errors.New("node: an IPv4 VTEP, StateDir and Dataplane are required")
@@ -135,6 +140,9 @@ func New(cfg Config) (*Node, error) {
 	if err := ValidFabric(cfg.Fabric); err != nil {
 		return nil, fmt.Errorf("node: %w", err)
 	}
+	if cfg.BootID == nil {
+		cfg.BootID = bootID
+	}
 	if cfg.DHCP == nil {
 		cfg.DHCP = func(tap string, l dhcpd.Lease, log *slog.Logger) (io.Closer, error) { return dhcpd.Serve(tap, l, log) }
 	}
@@ -148,6 +156,10 @@ func New(cfg Config) (*Node, error) {
 	if err := removeTemporary(cfg.StateDir); err != nil {
 		cfg.Log.Error("removing what an interrupted write of node.json left", "error", err)
 	}
+	if _, err := st.tracker(); err != nil {
+		return nil, fmt.Errorf("node.json: %w", err)
+	}
+	st = sinceBoot(cfg, st)
 	n := &Node{
 		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
 		identity: identity.Server{
@@ -163,9 +175,6 @@ func New(cfg Config) (*Node, error) {
 			},
 		},
 	}
-	if _, err := st.tracker(); err != nil {
-		return nil, fmt.Errorf("node.json: %w", err)
-	}
 	if st.VTEP != "" && st.VTEP != cfg.VTEP.String() && len(st.Attachments) > 0 {
 		return nil, fmt.Errorf("node.json holds %d attachments plumbed with VTEP %s: VTEP %s would change their binding, which stays for an attachment's life (ERI §7.6); detach them first", len(st.Attachments), st.VTEP, cfg.VTEP)
 	}
@@ -179,6 +188,51 @@ func New(cfg Config) (*Node, error) {
 		cfg.Log.Error("removing devices of no attachment", "error", err)
 	}
 	return n, nil
+}
+
+// sinceBoot returns the state to start with: st, or an empty one if the host was
+// rebooted since st was written. No device, no VM and no call under way survives
+// a reboot, and core names what it lets go of by its id, which Detach takes for
+// unknown ids too. So nothing of st is needed any more.
+//
+// A restart of the agent alone, as for an update, must lose nothing. So st is
+// kept in every doubt: the boot id cannot be read, st has none (an earlier
+// version wrote it), or the host still has a device of the agent.
+func sinceBoot(cfg Config, st *State) *State {
+	boot, err := cfg.BootID()
+	if err == nil && boot == "" {
+		err = errors.New("it is empty")
+	}
+	if err != nil {
+		cfg.Log.Error("reading the host's boot id: keeping what node.json has", "error", err)
+		return st
+	}
+	if st.Boot == boot {
+		return st
+	}
+	log := cfg.Log.With("recorded", st.Boot, "present", boot, "attachments", len(st.Attachments), "released", len(st.Released))
+	next := newState()
+	if st.Boot == "" {
+		next = st.clone()
+	} else if taps, vnis, err := devices(cfg.Dataplane); err != nil || len(taps)+len(vnis) > 0 {
+		log.Error("node.json is of another boot of the host, but the agent's devices are not known to be gone, as they are after a reboot: keeping what node.json has; find out why the boot id changed", "taps", taps, "vnis", vnis, "error", err)
+		next = st.clone()
+	} else {
+		log.Info("the host was rebooted: starting without what node.json has of the earlier boot")
+	}
+	next.Boot = boot
+	if err := next.save(cfg.StateDir); err != nil {
+		log.Error("saving node.json; the next change saves it", "error", err)
+	}
+	return next
+}
+
+// devices are the agent's devices on the host.
+func devices(dp dataplane.Dataplane) (taps []string, vnis []uint32, err error) {
+	if taps, err = dp.Taps(); err == nil {
+		vnis, err = dp.VNIs()
+	}
+	return taps, vnis, err
 }
 
 // OnChange sets the function called after the local attachments changed.
