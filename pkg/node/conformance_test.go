@@ -4,6 +4,7 @@
 package node
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 
 	"github.com/ectobase/ectobase/eri/conformance"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -33,6 +35,7 @@ type agent struct {
 	sock string
 	node *Node
 	srv  *grpc.Server
+	conn *grpc.ClientConn // the suite's
 }
 
 func (a *agent) start(t *testing.T) {
@@ -56,11 +59,20 @@ func (a *agent) stop() {
 	a.node.Close()
 }
 
-// Restart is the conformance fixture's Restart.
+// Restart is the conformance fixture's Restart. It returns once the suite's connection
+// has seen that the old server is gone: a call before that would go to the old one, and
+// fail (EOF).
 func (a *agent) Restart(t *testing.T) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for a.conn.GetState() == connectivity.Ready {
+		if !a.conn.WaitForStateChange(ctx, connectivity.Ready) {
+			t.Fatal("the connection to the stopped agent stays")
+		}
+	}
 	a.start(t)
 }
 
@@ -79,6 +91,7 @@ func TestNetworkPluginConformance(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	a.conn = conn
 	conformance.NetworkPlugin(t, conformance.NetworkPluginFixture{
 		Dial: func(*testing.T) grpc.ClientConnInterface { return conn },
 		NewContext: func(t *testing.T, s *corev1alpha1.NetworkSubject) []byte {
