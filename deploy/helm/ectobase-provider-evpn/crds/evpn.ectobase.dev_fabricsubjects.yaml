@@ -52,64 +52,6 @@ spec:
             description: FabricSubjectSpec is the backend's durable state of one network
               subject.
             properties:
-              addressFences:
-                description: |-
-                  AddressFences are the address fences this subject's Fences carried
-                  (host_addresses), one per node address for central's and one for each
-                  delegation's: while one stands, every attachment on that node, of
-                  every subject, is cut off: not originated, and a Commit there held.
-                items:
-                  description: FabricAddressFence is one node address a subject's
-                    Fence cut off.
-                  properties:
-                    baseEpoch:
-                      default: 0
-                      description: |-
-                        BaseEpoch is the base epoch of the delegation whose cell sent the Fence;
-                        0 for central's. A cell's Unfence ends the fences of its own
-                        delegation only, so central's of the same node stands beside it.
-                      format: int64
-                      type: integer
-                    ended:
-                      description: |-
-                        Ended: the fence ended (its subject recovered after its Unfence, its
-                        node proved alive, or it expired). It is kept, so that the same Fence
-                        repeated (up to UpTo) does not cut the node off again; a Fence of a
-                        later epoch starts a new one. It goes with its FabricSubject; a
-                        cell's goes once its delegation is over.
-                      type: boolean
-                    node:
-                      description: Node is the address (an attachment's node, its
-                        VTEP).
-                      type: string
-                    since:
-                      description: |-
-                        Since is when the subject's Fence up to UpTo with the address came
-                        first; the same Fence repeated leaves it, and one of a later epoch sets
-                        it anew. The fence ends the backend's address-fence duration after it.
-                      format: date-time
-                      type: string
-                    unfenced:
-                      description: |-
-                        Unfenced: the subject was unfenced since. The fence then ends as soon
-                        as the subject has a live attachment above UpTo (it recovered); an
-                        Unfence without one (its Machine was deleted) does not end it.
-                      type: boolean
-                    upTo:
-                      description: UpTo is the epoch the Fence fenced the subject
-                        up to.
-                      format: int64
-                      type: integer
-                  required:
-                  - node
-                  - since
-                  - upTo
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - node
-                - baseEpoch
-                x-kubernetes-list-type: map
               attachments:
                 description: Attachments are the committed attachments, by id.
                 items:
@@ -129,8 +71,8 @@ spec:
                     fenced:
                       description: |-
                         Fenced: a Fence revoked it (its epoch was at or below the watermark).
-                        It is never originated again, an Unfence included, and its Commit is
-                        FENCED.
+                        It is never originated again, and its Commit is FENCED. Nothing takes this
+                        back.
                       type: boolean
                     id:
                       description: 'ID is the ERI attachment_id: the central NetworkAttachment''s

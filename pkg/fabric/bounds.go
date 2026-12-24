@@ -5,7 +5,6 @@ package fabric
 
 import (
 	"encoding/json"
-	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -14,7 +13,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
@@ -29,15 +27,11 @@ const (
 	// Commit that adds to it is refused. The API server adds about as much
 	// again for the owners of each field.
 	maxCellCommit = 256 << 10
-	// maxCellEnd is the same for what ends an epoch and still adds: a Fence with
-	// host addresses, and the Withdraw of an attachment that was never
+	// maxCellEnd is the same for the Withdraw of an attachment that was never
 	// committed, which leaves a tombstone of some 50 bytes. The Withdraw of a
-	// committed one makes the subject smaller, and a Fence without addresses
-	// adds a mark to what was committed: neither is ever refused.
+	// committed one makes the subject smaller, and a Fence adds a mark to what was
+	// committed: neither is ever refused.
 	maxCellEnd = 512 << 10
-	// maxFenceAddresses is how many addresses of a lost host one Fence cuts
-	// off. Core gives a cell's host at most 16.
-	maxFenceAddresses = 64
 )
 
 // size is about how large s is as a stored spec.
@@ -54,7 +48,7 @@ func (s *Subject) size() int {
 // is larger than limit.
 func bounded(cur, next *Subject, limit int) error {
 	if n := next.size(); n > limit && n > cur.size() {
-		return status.Errorf(codes.ResourceExhausted, "subject %s has %d bytes of attachments, address fences and releases, and a cell may use %d: fence or release its older epochs", next.Key(), n, limit)
+		return status.Errorf(codes.ResourceExhausted, "subject %s has %d bytes of attachments and releases, and a cell may use %d: fence or release its older epochs", next.Key(), n, limit)
 	}
 	return nil
 }
@@ -67,8 +61,6 @@ func bounded(cur, next *Subject, limit int) error {
 //     as a repeated Withdraw has to look for the routes again.
 //   - The tombstone of a cell's attachment at or below the watermark, which
 //     refuses it as well.
-//   - An ended address fence of a delegation that is over: it is kept against
-//     the same Fence repeated, which only that cell sends.
 //
 // Called with mu held.
 func (b *Backend) compact(cur, next *Subject) {
@@ -78,9 +70,6 @@ func (b *Backend) compact(cur, next *Subject) {
 	}
 	maps.DeleteFunc(next.Attachments, func(id string, a evpnv1alpha1.FabricAttachment) bool {
 		return a.Released && cur.Attachments[id].Released && b.holds(keysOfAttachment(a))
-	})
-	maps.DeleteFunc(next.AddressFences, func(k fenceKey, f evpnv1alpha1.FabricAddressFence) bool {
-		return f.Ended && k.base != 0 && (d.Ended || k.base != d.BaseEpoch)
 	})
 	if d.BaseAttachmentID == "" {
 		return
@@ -100,34 +89,4 @@ func epochOf(d *subject.DelegationState, id string) (int64, bool) {
 	}
 	epoch, err := strconv.ParseInt(suffix, 10, 64)
 	return epoch, err == nil
-}
-
-// fenceNodes returns the nodes the Fence of s with the host addresses addrs
-// cuts off, and why those may miss the lost host ("": they do not, as far as
-// their number goes). A cell's Fence with too many is refused. Central's never
-// is: it keeps the first ones, and those the subject was committed on before
-// any other, as they tell the lost host.
-func fenceNodes(s *Subject, addrs []string, ref *corev1alpha1.DelegationRef) (nodes map[string]bool, missed string, err error) {
-	all := canonical(addrs)
-	if len(all) <= maxFenceAddresses {
-		return all, "", nil
-	}
-	if ref != nil {
-		return nil, "", status.Errorf(codes.InvalidArgument, "a Fence with %d host addresses: at most %d are taken", len(all), maxFenceAddresses)
-	}
-	nodes = map[string]bool{}
-	for _, a := range s.Attachments {
-		if all[a.Node] && !a.Released && len(nodes) < maxFenceAddresses {
-			nodes[a.Node] = true
-		}
-	}
-	if len(nodes) == 0 {
-		missed = fmt.Sprintf("the lost host has %d addresses, of which the first %d are cut off, and nothing tells which is its VTEP", len(all), maxFenceAddresses)
-	}
-	for _, n := range slices.Sorted(maps.Keys(all)) {
-		if len(nodes) < maxFenceAddresses {
-			nodes[n] = true
-		}
-	}
-	return nodes, missed, nil
 }

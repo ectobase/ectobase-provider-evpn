@@ -86,7 +86,6 @@ controller:
   # node), else ":8091";
   # bgp-local-address and router-id "" are the node's IP.
   flags:
-    address-fence-duration: 3h
     asn: 65000
     bgp-graceful-restart-time: 30
     bgp-hold-time: 9

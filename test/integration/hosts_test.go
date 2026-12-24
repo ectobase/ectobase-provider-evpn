@@ -7,7 +7,6 @@ import (
 	"context"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -98,44 +97,34 @@ func TestTheReflectorGoes(t *testing.T) {
 	}
 }
 
-// TestAFenceThatMissesTheHost: the NetworkPlugin's status shows
-// address-fencing, so central recovers a lost host's Machines once evpn
-// enforced their Fences. A Fence whose host addresses do not name the VTEP
-// its grant was committed on withdraws the grant's own route, and its entry
-// names both. The lost host's, whose class requires host fencing (the
-// default), stays Failed; the operator's Manual one is Enforced.
-func TestAFenceThatMissesTheHost(t *testing.T) {
+// TestAFenceCutsOffOneMachineOfALostHost: the NetworkPlugin's status shows
+// subject-fencing, so central recovers a lost host's Machines once evpn enforced
+// their Fences, by classes that require host fencing (the default) too. A Fence
+// needs no address of the host: it takes its own Machine's route, and the other
+// Machine there keeps its own until its Fence. The host stays ready.
+func TestAFenceCutsOffOneMachineOfALostHost(t *testing.T) {
 	c, ctx := central.Client, context.Background()
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
 	run := runController(t, ns, false)
 	readyNetwork(t, ns, "blue")
-	eventually(t, "address-fencing in the NetworkPlugin's status", func() bool {
+	eventually(t, "subject-fencing in the NetworkPlugin's status", func() bool {
 		p := &networkingv1alpha1.NetworkPlugin{}
-		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilityAddressFencing)
+		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && slices.Contains(p.Status.Capabilities, "subject-fencing")
 	})
-	for _, tc := range []struct {
-		machine string
-		reason  runtimev1alpha1.FenceReason
-		phase   runtimev1alpha1.FenceEnforcerPhase
-	}{
-		{"missed", runtimev1alpha1.FenceReasonHostLost, runtimev1alpha1.FenceEnforcerFailed},
-		{"missed-by-hand", runtimev1alpha1.FenceReasonManual, runtimev1alpha1.FenceEnforcerEnforced},
-	} {
-		t.Run(string(tc.reason), func(t *testing.T) {
-			na := ownGrant(t, ns, tc.machine)
-			gctx := readyContext(t, na)
-			bind(t, na, "192.0.2.33", gctx.MAC)
-			waitRoutes(t, run.host, routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.33", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}}))
+	var want []routes.Route
+	for _, machine := range []string{"first", "second"} {
+		na := ownGrant(t, ns, machine)
+		gctx := readyContext(t, na)
+		bind(t, na, "192.0.2.33", gctx.MAC)
+		want = append(want, routes.Route{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.33", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1})
+	}
+	waitRoutes(t, run.host, routes.Fabric(want))
 
-			f := createFence(t, ns, tc.machine, 1, tc.reason, "198.51.100.33")
-			e := waitFence(t, f, tc.phase)
-			t.Logf("%s: %s: %s", tc.reason, e.Phase, e.Message)
-			if !strings.Contains(e.Message, "192.0.2.33") || !strings.Contains(e.Message, "198.51.100.33") {
-				t.Fatalf("the %s Fence is %s with %q: want the VTEP and the addresses named", tc.reason, e.Phase, e.Message)
-			}
-			waitRoutes(t, run.host, nil)
-			hostIs(t, hostReport(t, "192.0.2.33"), "True") // no fence names it
-		})
+	for i, machine := range []string{"first", "second"} {
+		e := waitFence(t, createFence(t, ns, machine, 1, runtimev1alpha1.FenceReasonHostLost), runtimev1alpha1.FenceEnforcerEnforced)
+		t.Logf("%s: %s", machine, e.Message)
+		waitRoutes(t, run.host, routes.Fabric(want[i+1:]))
+		hostIs(t, hostReport(t, "192.0.2.33"), "True")
 	}
 }
 

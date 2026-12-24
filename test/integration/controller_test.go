@@ -144,7 +144,7 @@ func waitRoutes(t *testing.T, sp *speaker.Speaker, want []routes.Route) {
 	}()
 	eventually(t, fmt.Sprintf("the fabric's routes %+v", want), func() bool {
 		got, _ = sp.Routes(context.Background())
-		return reflect.DeepEqual(got, want)
+		return len(got)+len(want) == 0 || reflect.DeepEqual(got, want)
 	})
 }
 
@@ -373,8 +373,8 @@ func waitFence(t *testing.T, f *runtimev1alpha1.Fence, phase runtimev1alpha1.Fen
 }
 
 // createFence creates the Fence of machine's epoch for reason, whose host
-// was lost at addr.
-func createFence(t *testing.T, ns, machine string, epoch int64, reason runtimev1alpha1.FenceReason, addr string) *runtimev1alpha1.Fence {
+// was lost at addrs.
+func createFence(t *testing.T, ns, machine string, epoch int64, reason runtimev1alpha1.FenceReason, addrs ...string) *runtimev1alpha1.Fence {
 	t.Helper()
 	f := &runtimev1alpha1.Fence{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: fmt.Sprintf("%s.e%d", machine, epoch), Labels: map[string]string{
@@ -383,7 +383,7 @@ func createFence(t *testing.T, ns, machine string, epoch int64, reason runtimev1
 			MachineRef: runtimev1alpha1.MachineReference{Name: machine, UID: types.UID("m-" + machine)}, Epoch: epoch, Reason: reason,
 			Network: &runtimev1alpha1.FenceNetwork{MachineUID: types.UID("m-" + machine), UpToEpoch: epoch, Interfaces: []string{"eth0"},
 				Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
-			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{addr},
+			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: addrs,
 			HostExclusionRequired: reason == runtimev1alpha1.FenceReasonHostLost, // as central sets it
 		},
 	}

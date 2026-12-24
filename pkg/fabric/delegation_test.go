@@ -11,14 +11,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/capability"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -88,11 +85,8 @@ func (d delegated) withdraw(b *Backend, epoch int64) error {
 	return err
 }
 
-func (d delegated) fence(b *Backend, upTo int64, addrs ...string) error {
-	resp, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: d.subject, UpToEpoch: upTo, Reason: "HostLost", HostAddresses: addrs, Delegation: d.ref()})
-	if why := resp.GetHostNotCutOff(); why != "" {
-		return errors.New("the host was not cut off: " + why)
-	}
+func (d delegated) fence(b *Backend, upTo int64) error {
+	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: d.subject, UpToEpoch: upTo, Reason: "HostLost", Delegation: d.ref()})
 	return err
 }
 
@@ -127,8 +121,8 @@ func refused(t *testing.T, what string, err error, reason string, code codes.Cod
 	}
 }
 
-// bystander is an attachment of another Machine on node: what an address
-// fence cuts off, and nothing else does.
+// bystander is an attachment of another Machine on node: nothing that is
+// done about another subject touches it.
 func bystander(t *testing.T, b *Backend, node string) routes.Route {
 	t.Helper()
 	must(t, commitOf(b, "bystander", "b0f", node))
@@ -205,7 +199,7 @@ func TestASubjectWithoutARecordIsNotDelegated(t *testing.T) {
 	must(t, st.Delete(context.Background(), stored(t, st)))
 	b.resync(context.Background())
 	for what, err := range map[string]error{
-		"Commit": m1InA.commit(b, 11, hostA, nodeA), "Withdraw": m1InA.withdraw(b, 11), "Fence": m1InA.fence(b, 11, nodeA), "Unfence": m1InA.unfence(b),
+		"Commit": m1InA.commit(b, 11, hostA, nodeA), "Withdraw": m1InA.withdraw(b, 11), "Fence": m1InA.fence(b, 11), "Unfence": m1InA.unfence(b),
 	} {
 		refused(t, what, err, eristatus.ReasonNotDelegated, 0)
 	}
@@ -247,15 +241,14 @@ func TestACellsCommitIsHeldAgainstItsOwnHosts(t *testing.T) {
 	// After a restart nobody was asked yet: a Commit waits, and what ends an
 	// epoch does not.
 	b = restarted(t, st, rec)
-	must(t, m1InA.fence(b, 11, nodeA))
+	must(t, m1InA.fence(b, 11))
 	must(t, m1InA.withdraw(b, 11))
 	refused(t, "Commit after a restart", m1InA.commit(b, 12, hostA, nodeA), "", codes.Unavailable)
 }
 
 // TestAnEpochMovesToAnotherHostOfTheCell: a cell recovers its Machine without
-// central: the lost host's epoch is fenced with its address, the next one
-// committed elsewhere, and the late Commit of the first stays refused, by
-// another process too.
+// central: the lost host's epoch is fenced, the next one committed elsewhere, and
+// the late Commit of the first stays refused, by another process too.
 func TestAnEpochMovesToAnotherHostOfTheCell(t *testing.T) {
 	b, st, rec := newDelegating(t)
 	must(t, m1InA.give(b))
@@ -266,14 +259,14 @@ func TestAnEpochMovesToAnotherHostOfTheCell(t *testing.T) {
 	expectRoutes(t, rec, m1InA.route(11, nodeA))
 	other := bystander(t, b, nodeA)
 
-	must(t, m1InA.fence(b, 11, nodeA))
-	expectRoutes(t, rec)
+	must(t, m1InA.fence(b, 11))
+	expectRoutes(t, rec, other)
 	b = restarted(t, st, rec)
 	assessFor(t, b, m1InA.cell, hosts...)
 	must(t, m1InA.commit(b, 12, hostB, nodeB))
 	refused(t, "the late Commit of the lost host", m1InA.commit(b, 11, hostA, nodeA), eristatus.ReasonFenced, 0)
-	expectRoutes(t, rec, m1InA.route(12, nodeB))
-	expectReason(t, assessFor(t, b, m1InA.cell, hosts...)[0], runtimev1alpha1.ReasonOutstandingHostFence)
+	expectRoutes(t, rec, m1InA.route(12, nodeB), other)
+	expectReason(t, assessFor(t, b, m1InA.cell, hosts...)[0], "")
 
 	must(t, m1InA.unfence(b))
 	expectRoutes(t, rec, m1InA.route(12, nodeB), other)
@@ -281,72 +274,25 @@ func TestAnEpochMovesToAnotherHostOfTheCell(t *testing.T) {
 	expectRoutes(t, rec, m1InA.route(12, nodeB), other)
 }
 
-// TestAFenceThatFencesNothingCutsNoHostOff: a Fence that is refused, or that is
-// a cell's below its delegation, does nothing with the host's addresses.
-func TestAFenceThatFencesNothingCutsNoHostOff(t *testing.T) {
+// TestAFenceThatFencesNothing: a Fence that is refused, or that is a cell's below
+// its delegation, writes nothing and withdraws nothing.
+func TestAFenceThatFencesNothing(t *testing.T) {
 	b, st, rec := newDelegating(t)
-	other := bystander(t, b, nodeA)
-	refused(t, "a cell's Fence without a delegation", m1InA.fence(b, 11, nodeA), eristatus.ReasonNotDelegated, 0)
+	refused(t, "a cell's Fence without a delegation", m1InA.fence(b, 11), eristatus.ReasonNotDelegated, 0)
 	must(t, m1InA.give(b))
+	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
+	must(t, m1InA.commit(b, 11, hostA, nodeA))
 	puts := st.puts
-	must(t, m1InA.fence(b, m1InA.base, nodeA))
-	refused(t, "a cell's Fence up to the end", m1InA.fence(b, m1InA.end, nodeA), eristatus.ReasonDelegatedRangeExceeded, 0)
+	must(t, m1InA.fence(b, m1InA.base))
+	refused(t, "a cell's Fence up to the end", m1InA.fence(b, m1InA.end), eristatus.ReasonDelegatedRangeExceeded, 0)
 	cellB := m1InA
 	cellB.cell = "cell-b"
-	refused(t, "another cell's Fence", cellB.fence(b, 11, nodeA), eristatus.ReasonDelegatedToAnother, 0)
-	refused(t, "central's Fence short of the end", lost(b, subj, 11, nodeA), eristatus.ReasonDelegatedRangeNotCovered, 0)
+	refused(t, "another cell's Fence", cellB.fence(b, 11), eristatus.ReasonDelegatedToAnother, 0)
+	refused(t, "central's Fence short of the end", lost(b, subj, 11), eristatus.ReasonDelegatedRangeNotCovered, 0)
 	if st.puts != puts {
 		t.Fatalf("%d writes", st.puts-puts)
 	}
-	expectRoutes(t, rec, other)
-	must(t, m1InA.fence(b, 11, nodeA))
-	expectRoutes(t, rec)
-}
-
-// TestACellsUnfenceEndsItsOwnAddressFences: the address fence of a node that
-// central's Fence set stands beside the cell's of the same node, and a cell's
-// Unfence, with its Machine recovered, ends the cell's alone. Central's
-// Unfence ends both.
-func TestACellsUnfenceEndsItsOwnAddressFences(t *testing.T) {
-	for name, before := range map[string]bool{"set before the delegation": true, "set beside it": false} {
-		t.Run(name, func(t *testing.T) {
-			b, _, rec := newDelegating(t)
-			other := bystander(t, b, nodeA)
-			if before {
-				must(t, lost(b, subj, 5, nodeA))
-			}
-			must(t, m1InA.give(b))
-			if !before {
-				must(t, lost(b, subj, 5, nodeA))
-			}
-			assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA), targetOf(hostB, nodeB))
-			must(t, m1InA.fence(b, 11, nodeA, "192.0.2.9"))
-			must(t, m1InA.commit(b, 12, hostB, nodeB))
-			must(t, m1InA.unfence(b))
-			expectRoutes(t, rec, m1InA.route(12, nodeB)) // nodeA is cut off still
-			expectReason(t, assess(t, b, targetOf(hostA, "192.0.2.9"))[0], "")
-
-			_, err := b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
-			must(t, err)
-			expectRoutes(t, rec, m1InA.route(12, nodeB), other)
-		})
-	}
-}
-
-// TestACellsFenceIsAboutItsOwnEpochs: where central's attachments of the
-// subject were, on another cell's hosts, neither counts as missed by a cell's
-// Fence nor is named to it.
-func TestACellsFenceIsAboutItsOwnEpochs(t *testing.T) {
-	b, _, _ := newDelegating(t)
-	must(t, commit(b, "a5", 5, active, nodeB))
-	must(t, lost(b, subj, 5))
-	must(t, m1InA.give(b))
-	must(t, m1InA.fence(b, 11, nodeA)) // 11 was never committed
-	assessFor(t, b, m1InA.cell, targetOf(hostB, "192.0.2.3"))
-	must(t, m1InA.commit(b, 12, hostB, "192.0.2.3"))
-	if err := m1InA.fence(b, 12, "192.0.2.9"); err == nil || !strings.Contains(err.Error(), "192.0.2.3") || strings.Contains(err.Error(), nodeB) {
-		t.Fatalf("a cell's Fence that misses its host: %v, want its own VTEP named and no other", err)
-	}
+	expectRoutes(t, rec, m1InA.route(11, nodeA))
 }
 
 // TestCentralsReleaseCutsTheCellOff: central's release of a delegated range is
@@ -440,19 +386,15 @@ func TestACellLearnsNothingOfOthers(t *testing.T) {
 	must(t, withdrawOf(b, "secret", "s01"))
 	must(t, m1InA.commit(b, 11, hostA, nodeA))
 
-	// The address fence takes another Machine's route with it, which the
-	// speaker keeps.
+	// Another Machine on its host is not the cell's to know of, nor what the
+	// store and the speaker say of it.
 	other := bystander(t, b, nodeA)
-	rec.stick(other.Key())
-	check("Fence while the speaker keeps another's route", m1InA.fence(b, 11, nodeA), "", codes.Unavailable)
+	rec.stick(m1InA.route(11, nodeA).Key())
+	check("Fence while the speaker keeps the route", m1InA.fence(b, 11), "", codes.Unavailable)
 	rec.stick()
-	must(t, m1InA.fence(b, 11, nodeA))
-
-	// The host shows that it lives, and another subject's fence of it cannot be
-	// ended.
-	must(t, lost(b, &corev1alpha1.NetworkSubject{MachineId: "secret", Interface: "eth0"}, 1, nodeA))
-	st.failOf = "secret/eth0"
-	check("Commit whose host has another's address fence", m1InA.commit(b, 12, hostA, nodeA), "", codes.Unavailable)
+	must(t, m1InA.fence(b, 11))
+	st.failOf = "m1/eth0"
+	check("Commit while the store fails", m1InA.commit(b, 12, hostA, nodeA), "", codes.Unavailable)
 	st.failOf = ""
 	must(t, m1InA.commit(b, 12, hostA, nodeA))
 	expectRoutes(t, rec, m1InA.route(12, nodeA), other)
@@ -529,9 +471,9 @@ func TestARepeatedWithdrawLooksForTheRoute(t *testing.T) {
 }
 
 // TestCentralCanFenceWhateverACellSent: a cell fills its subject until it is
-// refused, with Commits, Fences of many addresses and Withdraws of epochs it
-// never committed. What it committed it can still end, and central's Fence, its
-// Unfence and its release are written all the same.
+// refused, with Commits and Withdraws of epochs it never committed. What it
+// committed it can still end, and central's Fence, its Unfence and its release are
+// written all the same.
 func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 	c, _ := kubetest.Start(t)
 	st := &CRDStore{Client: c, Namespace: kubetest.Namespace(t, c)}
@@ -544,15 +486,15 @@ func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 		t.Helper()
 		refused(t, what, err, "", codes.ResourceExhausted)
 	}
-	// fill puts into the subject what as many calls would, until it is nearly
-	// as large as limit.
-	fill := func(limit int, add func(s *Subject, i int)) {
+	// fill puts into the subject what as many calls would, until it is as
+	// large as limit but for some room.
+	fill := func(limit, room int, add func(s *Subject, i int)) {
 		t.Helper()
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		next := b.x.subjects["m1/eth0"].clone()
-		for i := 0; next.size() < limit-8_000; {
-			for range 20 {
+		for i, left := 0, limit-room-next.size(); left > 0; left = limit - room - next.size() {
+			for range max(left/1000, 1) {
 				add(next, i)
 				i++
 			}
@@ -562,7 +504,7 @@ func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 	}
 
 	// Attachments that are fenced and never withdrawn.
-	fill(maxCellCommit, func(s *Subject, i int) {
+	fill(maxCellCommit, 8_000, func(s *Subject, i int) {
 		e := long.base + 1 + int64(i)
 		s.Attachments[long.id(e)] = evpnv1alpha1.FabricAttachment{ID: long.id(e), Epoch: e, Node: nodeA, MAC: mac, IP: "10.10.0.2", VNI: 10001, Context: gctx, Fenced: true}
 		if s.Tracker.Holders == nil {
@@ -582,39 +524,21 @@ func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 	}
 	must(t, long.withdraw(b, n))
 
-	// Address fences, then tombstones.
-	since := metav1.NewTime(time.Now().Truncate(time.Second))
-	fill(maxCellEnd, func(s *Subject, i int) {
-		if s.AddressFences == nil {
-			s.AddressFences = map[fenceKey]evpnv1alpha1.FabricAddressFence{}
-		}
-		f := evpnv1alpha1.FabricAddressFence{Node: fmt.Sprintf("2001:db8:ffff:ffff:ffff:ffff:%x:%x", 0x1000+i>>12, 0x1000+i&0xfff), BaseEpoch: long.base, UpTo: n, Since: since, Unfenced: true}
-		s.AddressFences[keyOfFence(f)] = f
+	// Tombstones.
+	fill(maxCellEnd, 500, func(s *Subject, i int) {
+		s.Tracker.ReleasedIDs = append(s.Tracker.ReleasedIDs, long.id(n+1_000_000+int64(i)))
 	})
-	many := func(net, count int) (addrs []string) {
-		for i := range count {
-			addrs = append(addrs, fmt.Sprintf("2001:db8:eeee:eeee:eeee:eeee:%x:%x", 0x1000+net, 0x1000+i))
-		}
-		return addrs
-	}
-	refused(t, "a cell's Fence with too many addresses", long.fence(b, n, many(0, maxFenceAddresses+1)...), "", codes.InvalidArgument)
-	for i := 0; ; i++ {
-		if err := long.fence(b, n, append(many(i, maxFenceAddresses-1), nodeA)...); err != nil {
-			refusedFull("a cell's Fence with addresses", err)
-			break
-		}
-	}
 	for i := int64(0); ; i++ {
 		if err := long.withdraw(b, n+1000+i); err != nil {
 			refusedFull("a cell's Withdraw of an epoch it never committed", err)
 			break
 		}
 	}
-	must(t, long.fence(b, n+1)) // without addresses it always ends an epoch
+	must(t, long.fence(b, n+1)) // it always ends an epoch
 
 	// Central's: one below the delegation, which leaves all that is there, and
 	// its Unfence; then the one that ends the delegation.
-	must(t, lost(b, subj, 5, many(0xf00, maxFenceAddresses)...))
+	must(t, lost(b, subj, 5))
 	_, err := b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
 	must(t, err)
 	obj := &evpnv1alpha1.FabricSubject{}
@@ -628,27 +552,5 @@ func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 	must(t, commit(b, "central2", long.end+2, active, nodeB))
 	if s := stored(t, st); len(s.Attachments) > 2 || len(s.Tracker.Holders) > 2 || len(s.Tracker.ReleasedIDs) > 2 {
 		t.Fatalf("after the end the subject still has %d attachments, %d holders and %d tombstones", len(s.Attachments), len(s.Tracker.Holders), len(s.Tracker.ReleasedIDs))
-	}
-}
-
-// TestCentralsFenceTakesTheVTEPOfManyAddresses: central's Fence is never
-// refused for its number of addresses. It cuts off the VTEP the subject was on
-// before any other, and says so when nothing tells which it is.
-func TestCentralsFenceTakesTheVTEPOfManyAddresses(t *testing.T) {
-	b, st, rec := newDelegating(t)
-	const vtep = "198.51.100.9"
-	addrs := []string{vtep}
-	for i := range 2 * maxFenceAddresses {
-		addrs = append(addrs, fmt.Sprintf("10.0.0.%d", i))
-	}
-	must(t, commit(b, "a1", 1, active, vtep))
-	must(t, lost(b, subj, 1, addrs...))
-	expectRoutes(t, rec)
-	s := stored(t, st)
-	if _, ok := s.fencedAt(vtep); !ok || len(s.AddressFences) != maxFenceAddresses {
-		t.Fatalf("%d address fences, its VTEP's %v; want %d with it", len(s.AddressFences), ok, maxFenceAddresses)
-	}
-	if why := notCutOff(t, b, &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}, 1, addrs...); !strings.Contains(why, "129 addresses") {
-		t.Fatalf("a Fence that may miss the VTEP says %q", why)
 	}
 }

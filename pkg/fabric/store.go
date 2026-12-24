@@ -4,7 +4,6 @@
 package fabric
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -36,49 +35,10 @@ type Subject struct {
 	// included; nil before its first acquire, delegation or fence.
 	Tracker *subject.SubjectState
 	// Attachments are by id.
-	Attachments   map[string]evpnv1alpha1.FabricAttachment
-	AddressFences map[fenceKey]evpnv1alpha1.FabricAddressFence
+	Attachments map[string]evpnv1alpha1.FabricAttachment
 	// version is the stored object's resourceVersion, "" before it is
 	// stored.
 	version string
-}
-
-// fenceKey is an address fence's node, and who set it: the base epoch of the
-// cell's delegation, 0 for central.
-type fenceKey struct {
-	node string
-	base int64
-}
-
-func keyOfFence(f evpnv1alpha1.FabricAddressFence) fenceKey { return fenceKey{f.Node, f.BaseEpoch} }
-
-// sortedFences returns s's address fences by node, then by who set them.
-func (s *Subject) sortedFences() []evpnv1alpha1.FabricAddressFence {
-	return slices.SortedFunc(maps.Values(s.AddressFences), func(a, b evpnv1alpha1.FabricAddressFence) int {
-		return cmp.Or(cmp.Compare(a.Node, b.Node), cmp.Compare(a.BaseEpoch, b.BaseEpoch))
-	})
-}
-
-// cutOff returns the nodes an address fence of s stands for, sorted.
-func (s *Subject) cutOff() []string {
-	var nodes []string
-	for _, f := range s.sortedFences() {
-		if !f.Ended {
-			nodes = append(nodes, f.Node)
-		}
-	}
-	return slices.Compact(nodes)
-}
-
-// fencedAt returns the highest epoch a Fence of s with node's address
-// covered, ended or not, and false if there was none.
-func (s *Subject) fencedAt(node string) (upTo int64, ok bool) {
-	for k, f := range s.AddressFences {
-		if k.node == node {
-			upTo, ok = max(upTo, f.UpTo), true
-		}
-	}
-	return upTo, ok
 }
 
 // Key is the subject's name in its record, machine_id/interface.
@@ -86,7 +46,7 @@ func (s *Subject) Key() string { return s.MachineID + "/" + s.Interface }
 
 // empty reports whether s holds nothing worth storing.
 func (s *Subject) empty() bool {
-	return s.Tracker == nil && len(s.Attachments) == 0 && len(s.AddressFences) == 0
+	return s.Tracker == nil && len(s.Attachments) == 0
 }
 
 func (s *Subject) clone() *Subject {
@@ -99,10 +59,6 @@ func (s *Subject) clone() *Subject {
 	out.Attachments = make(map[string]evpnv1alpha1.FabricAttachment, len(s.Attachments))
 	for id, a := range s.Attachments {
 		out.Attachments[id] = *a.DeepCopy()
-	}
-	out.AddressFences = make(map[fenceKey]evpnv1alpha1.FabricAddressFence, len(s.AddressFences))
-	for n, f := range s.AddressFences {
-		out.AddressFences[n] = *f.DeepCopy()
 	}
 	return &out
 }
@@ -129,14 +85,6 @@ func same(a, b *Subject) bool {
 		y, ok := b.Attachments[id]
 		if !ok || x.Epoch != y.Epoch || x.Node != y.Node || x.MAC != y.MAC || x.IP != y.IP || x.VNI != y.VNI ||
 			string(x.Context) != string(y.Context) || x.Released != y.Released || x.Fenced != y.Fenced {
-			return false
-		}
-	}
-	if len(a.AddressFences) != len(b.AddressFences) {
-		return false
-	}
-	for n, x := range a.AddressFences {
-		if y, ok := b.AddressFences[n]; !ok || x.UpTo != y.UpTo || !x.Since.Equal(&y.Since) || x.Unfenced != y.Unfenced || x.Ended != y.Ended {
 			return false
 		}
 	}
@@ -385,7 +333,6 @@ func toObject(s *Subject, namespace string) (*evpnv1alpha1.FabricSubject, error)
 	for _, id := range slices.Sorted(maps.Keys(s.Attachments)) {
 		obj.Spec.Attachments = append(obj.Spec.Attachments, s.Attachments[id])
 	}
-	obj.Spec.AddressFences = s.sortedFences()
 	return obj, nil
 }
 
@@ -402,12 +349,6 @@ func fromObject(obj *evpnv1alpha1.FabricSubject) (*Subject, error) {
 	}
 	for _, a := range obj.Spec.Attachments {
 		s.Attachments[a.ID] = a
-	}
-	if len(obj.Spec.AddressFences) > 0 {
-		s.AddressFences = map[fenceKey]evpnv1alpha1.FabricAddressFence{}
-	}
-	for _, f := range obj.Spec.AddressFences {
-		s.AddressFences[keyOfFence(f)] = f
 	}
 	return s, nil
 }

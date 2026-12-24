@@ -78,7 +78,7 @@ func (c *Central) Bind(ctx context.Context, na *runtimev1alpha1.NetworkAttachmen
 }
 
 // Readiness returns r's Ready condition as "True", or its status and reason
-// ("False/OutstandingHostFence"), "" while the controller assessed nothing.
+// ("False/ProviderUnavailable"), "" while the controller assessed nothing.
 func (c *Central) Readiness(ctx context.Context, r *runtimev1alpha1.HostProviderStatus) string {
 	if err := c.Client.Get(ctx, client.ObjectKeyFromObject(r), r); err != nil {
 		return err.Error()

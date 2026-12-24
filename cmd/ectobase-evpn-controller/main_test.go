@@ -70,13 +70,13 @@ func TestFlags(t *testing.T) {
 	if o.Speaker.ReceiveOnly {
 		t.Fatalf("speaker %+v: receive-only", o.Speaker)
 	}
-	if o.AddressFenceDuration != 3*time.Hour || o.CollectInterval != controller.DefaultCollectInterval {
-		t.Fatalf("address fence duration %v, collect interval %v; want 3h and the default", o.AddressFenceDuration, o.CollectInterval)
+	if o.CollectInterval != controller.DefaultCollectInterval {
+		t.Fatalf("collect interval %v, want the default", o.CollectInterval)
 	}
 	ok := []string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}
 	with := func(extra ...string) []string { return append(slices.Clone(ok), extra...) }
-	if c, err := parseFlags(with("--address-fence-duration=30m", "--collect-interval=10s")); err != nil || c.options.AddressFenceDuration != 30*time.Minute || c.options.CollectInterval != 10*time.Second {
-		t.Fatalf("--address-fence-duration, --collect-interval: %+v, %v", c, err)
+	if c, err := parseFlags(with("--collect-interval=10s")); err != nil || c.options.CollectInterval != 10*time.Second {
+		t.Fatalf("--collect-interval: %+v, %v", c, err)
 	}
 	if c, err := parseFlags(with("--provider-lease-namespace=central-system")); err != nil || c.options.ProviderLeaseNamespace != "central-system" {
 		t.Fatalf("--provider-lease-namespace: %+v, %v", c, err)
@@ -264,11 +264,10 @@ func TestRegisterKeepsThePlugin(t *testing.T) {
 // providers, under core's admission of provider Leases), leader election in --namespace,
 // and a reflector that wants passwords (the originators' for the
 // controller, the clients' for the host) and GTSM: a Network gets its VNI,
-// the NetworkPlugin's status shows address-fencing; a grant is prepared and,
+// the NetworkPlugin's status shows subject-fencing; a grant is prepared and,
 // once bound, its route reaches a host through the reflector; the host is
-// reported ready; a Fence with the host's address is enforced and leaves no
-// route, and the report says so until the fence ends; the deleted grant
-// releases its lease.
+// reported ready; a Fence is enforced and leaves no route, and the host stays
+// ready; the deleted grant releases its lease.
 func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	cen := startCentral(t)
 	c, ctx := cen.Client, context.Background()
@@ -303,7 +302,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	dir := shorttmp.Dir(t, "ctl") // unix socket paths are short
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
-		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s", "--address-fence-duration=3s",
+		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s",
 		"--health-probe-bind-address=" + probeAddr})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
@@ -384,10 +383,10 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	if gctx.IP != "10.10.0.2" || gctx.VNI < 2000 || gctx.VNI > 2099 || gctx.MTU != 1450 {
 		t.Fatalf("context %+v", gctx)
 	}
-	eventually(t, "the NetworkPlugin's status to show address-fencing", func() bool {
+	eventually(t, "the NetworkPlugin's status to show subject-fencing", func() bool {
 		running()
 		p := &networkingv1alpha1.NetworkPlugin{}
-		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilityAddressFencing)
+		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && slices.Contains(p.Status.Capabilities, "subject-fencing")
 	})
 	report, err := cen.Report(ctx, "h1", "192.0.2.1")
 	must(t, err)
@@ -404,7 +403,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		return reflect.DeepEqual(got, want)
 	})
 
-	// The host is lost: the Fence of epoch 1, with its address.
+	// The host is lost: the Fence of epoch 1.
 	f := &runtimev1alpha1.Fence{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1", Labels: map[string]string{
 			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelEpoch: "1"}},
@@ -412,7 +411,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 			MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: 1, Reason: runtimev1alpha1.FenceReasonHostLost,
 			Network: &runtimev1alpha1.FenceNetwork{MachineUID: "m-web", UpToEpoch: 1, Interfaces: []string{"eth0"},
 				Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
-			Enforcers: []string{"evpn.ectobase.dev"}, HostAddresses: []string{"192.0.2.1"},
+			Enforcers: []string{"evpn.ectobase.dev"},
 		},
 	}
 	must(t, c.Create(ctx, f))
@@ -428,10 +427,6 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		got, err := host.Routes(ctx)
 		return err == nil && len(got) == 0
 	})
-	eventually(t, "host h1 not ready while its address fence stands", func() bool {
-		running()
-		return cen.Readiness(ctx, report) == "False/"+runtimev1alpha1.ReasonOutstandingHostFence
-	})
 
 	must(t, c.Delete(ctx, na))
 	eventually(t, "the lease released", func() bool {
@@ -439,15 +434,14 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		var leases evpnv1alpha1.NetworkLeaseList
 		return c.List(ctx, &leases, client.InNamespace(ns)) == nil && len(leases.Items) == 0
 	})
-	// Its Machine is gone (it never existed), its attachment withdrawn, and
-	// its address fence expires after 3 s: the backend deletes its
-	// FabricSubject.
+	// Its Machine is gone (it never existed) and its attachment withdrawn: the
+	// backend deletes its FabricSubject.
 	eventually(t, "the FabricSubject of the gone Machine deleted", func() bool {
 		running()
 		var subjects evpnv1alpha1.FabricSubjectList
 		return c.List(ctx, &subjects, client.InNamespace(ns)) == nil && len(subjects.Items) == 0
 	})
-	eventually(t, "host h1 ready again", func() bool { running(); return cen.Readiness(ctx, report) == "True" })
+	eventually(t, "host h1 ready still", func() bool { running(); return cen.Readiness(ctx, report) == "True" })
 	// The leader held the Lease in --namespace.
 	lease := &coordinationv1.Lease{}
 	must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: controller.LeaderElectionID}, lease))

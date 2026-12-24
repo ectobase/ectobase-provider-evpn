@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,23 +21,20 @@ import (
 )
 
 // ReasonNoHostAddress is the reason of a host that is not ready because it
-// reports no IPv4 address: nothing says which VTEP is its, so a Fence could
-// not cut it off.
+// reports no IPv4 address: nothing says which VTEP is its, so no Commit there
+// could be accepted.
 const ReasonNoHostAddress = "NoHostAddress"
 
 // AssessHosts says of each host whether the fabric can serve it now:
-//   - an address fence cuts off one of its addresses: not ready
-//     (OutstandingHostFence). What is committed there is not originated;
 //   - no route reflector is connected: no host is (ProviderUnavailable).
 //     Nothing committed or withdrawn reaches the fabric; what the reflectors
 //     and agents hold stays, and so do the running attachments;
 //   - it has no IPv4 address (NoHostAddress).
 //
 // It says nothing of the host's own agent: core learns of that from the
-// host. The exclusion guarantee is that an address fence stands until its
-// Machines recovered elsewhere, the host is seen alive, or
-// Config.AddressFenceDuration ended it. It is in doubt while a stored
-// subject cannot be decoded: the fences in it are not enforced.
+// host. The exclusion guarantee is that a fenced attachment never gets a route
+// again. It is in doubt while a stored subject cannot be decoded: what that one
+// fences is unknown.
 //
 // The hosts it is asked about are those a Commit of the same caller may name
 // (checkHost). A cell learns nothing of what is not its own: which stored
@@ -68,35 +64,21 @@ func (b *Backend) AssessHosts(ctx context.Context, req *networkruntimev1alpha1.A
 		addrs := slices.Sorted(maps.Keys(canonical(h.GetAddresses())))
 		table.addresses[h.GetHost().GetUid()], table.uids[h.GetHost().GetName()] = addrs, h.GetHost().GetUid()
 		r := &corev1alpha1.HostReadiness{Host: h.GetHost(), ExclusionGuarantee: true, FenceIntegrityHealthy: len(incidents) == 0, Incidents: incidents}
-		r.Ready, r.ReadyReason, r.Message = b.assess(addrs, connected)
+		r.Ready, r.ReadyReason, r.Message = readiness(addrs, connected)
 		switch {
 		case len(incidents) == 0:
 		case cell:
-			r.Message = strings.TrimPrefix(r.Message+"; the provider cannot decode everything it stored, nor the address fences in it: central's operators see what", "; ")
+			r.Message = strings.TrimPrefix(r.Message+"; the provider cannot decode everything it stored, so what that fences is unknown: central's operators see what", "; ")
 		default:
-			r.Message = strings.TrimPrefix(fmt.Sprintf("%s; %d stored FabricSubject(s) cannot be decoded, nor the address fences in them: %s", r.Message, len(b.unreadable), strings.Join(b.unreadable, ", ")), "; ")
+			r.Message = strings.TrimPrefix(fmt.Sprintf("%s; %d stored FabricSubject(s) cannot be decoded, so what they fence is unknown: %s", r.Message, len(b.unreadable), strings.Join(b.unreadable, ", ")), "; ")
 		}
 		resp.Hosts = append(resp.Hosts, r)
 	}
 	return resp, nil
 }
 
-// assess is AssessHosts of one host, at addrs. Called with mu held.
-func (b *Backend) assess(addrs []string, connected bool) (ready bool, reason, message string) {
-	for _, a := range addrs {
-		if by := slices.Sorted(maps.Keys(b.x.fenced[a])); len(by) > 0 {
-			until := time.Time{}
-			for _, k := range by {
-				for _, f := range b.x.subjects[k].AddressFences {
-					if t := f.Since.Add(b.cfg.AddressFenceDuration); f.Node == a && !f.Ended && t.After(until) {
-						until = t
-					}
-				}
-			}
-			return false, runtimev1alpha1.ReasonOutstandingHostFence, fmt.Sprintf("an address fence cuts off %s, until the %d fenced interface(s) recovered on another host, %s at the latest",
-				a, len(by), until.UTC().Format(time.RFC3339))
-		}
-	}
+// readiness says whether the fabric can serve a host at addrs.
+func readiness(addrs []string, connected bool) (ready bool, reason, message string) {
 	switch {
 	case !connected:
 		return false, runtimev1alpha1.ReasonProviderUnavailable, "no route reflector is connected: no route is announced or withdrawn"
@@ -115,9 +97,9 @@ type hostTable struct {
 }
 
 // checkHost refuses a new attachment on a VTEP that is not its host's: an
-// address the host's computelet does not report (--storage-address) is
-// another host's, or one no Fence of this host would name. That holds only
-// as far as the host's own word does, which its addresses are. The host is
+// address the host's computelet does not report (--storage-address) may be
+// another host's. That holds only as far as the host's own word does, which its
+// addresses are. The host is
 // looked for among those assessed for the caller: of a cell those are its
 // own, and their addresses in its ranges (core), so a cell originates no
 // route from another's host. Central's Commit that names no host is not

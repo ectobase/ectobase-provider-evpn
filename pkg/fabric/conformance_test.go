@@ -73,7 +73,7 @@ func TestNetworkRuntimeConformance(t *testing.T) {
 				must(t, err)
 				return eritest.Serve(t, b.Register)
 			}
-			conn := start(t)
+			conn := &endpoint{start(t)}
 			conformance.NetworkRuntime(t, conformance.NetworkRuntimeFixture{
 				Dial:          func(*testing.T) grpc.ClientConnInterface { return conn },
 				NewContext:    func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return contextOf(s).Encode() },
@@ -84,11 +84,30 @@ func TestNetworkRuntimeConformance(t *testing.T) {
 				},
 				MaxEpoch: math.MaxUint32,
 				// The server outlives the row that restarts it.
-				Restart:     func(*testing.T) { conn = start(t) },
+				Restart:     func(*testing.T) { conn.ClientConnInterface = start(t) },
 				CallTimeout: 30 * time.Second,
 			})
 		})
 	}
+}
+
+// endpoint is the backend's address: a client dialled before a restart reaches the
+// new process. Core asks about every host, with its addresses, before central
+// commits there, and the suite about a cell's hosts only; so central's Commit goes
+// after that question, for a host at the VTEP its binding names.
+type endpoint struct{ grpc.ClientConnInterface }
+
+func (e *endpoint) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	if req, ok := args.(*networkruntimev1alpha1.CommitRequest); ok && req.GetDelegation() == nil && req.GetHost() != nil {
+		if at, err := evpncontext.DecodeBinding(req.GetBinding()); err == nil {
+			_, err := networkruntimev1alpha1.NewNetworkRuntimeClient(e.ClientConnInterface).AssessHosts(ctx, &networkruntimev1alpha1.AssessHostsRequest{
+				Hosts: []*corev1alpha1.HostTarget{{Host: req.GetHost(), Addresses: []string{at.VTEP.String()}}}})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return e.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
 }
 
 // contextOf is a grant context of s's own.

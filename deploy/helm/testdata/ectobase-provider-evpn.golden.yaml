@@ -432,7 +432,6 @@ spec:
           image: ghcr.io/ectobase/ectobase-evpn-controller:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - "--address-fence-duration=3h"
             - "--asn=65000"
             - "--bgp-graceful-restart-time=30"
             - "--bgp-hold-time=9"

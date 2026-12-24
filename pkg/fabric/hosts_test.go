@@ -54,46 +54,6 @@ func expectReason(t *testing.T, r *corev1alpha1.HostReadiness, reason string) {
 	}
 }
 
-// TestAssessHostsShowsAddressFences: a host an address fence cuts off is
-// not ready, whichever of its addresses the fence names and with a backend
-// that restarted too, until the fenced Machine recovered elsewhere; no
-// other host is touched.
-func TestAssessHostsShowsAddressFences(t *testing.T) {
-	b, st, rec := newBackend(t)
-	a, other := targetOf(hostA, "10.0.0.1", "::ffff:"+nodeA), targetOf(hostB, nodeB)
-	for _, r := range assess(t, b, a, other) {
-		expectReason(t, r, "")
-		if !r.GetFenceIntegrityHealthy() || len(r.GetIncidents()) != 0 {
-			t.Fatalf("%v, want healthy", r)
-		}
-	}
-	must(t, commit(b, "a1", 1, active, nodeA))
-	must(t, lost(b, subj, 1, "10.0.0.1", nodeA))
-	check := func(b *Backend) {
-		t.Helper()
-		got := assess(t, b, a, other)
-		expectReason(t, got[0], runtimev1alpha1.ReasonOutstandingHostFence)
-		expectReason(t, got[1], "")
-		if !got[0].GetFenceIntegrityHealthy() {
-			t.Fatalf("%v: a fence that stands is no incident", got[0])
-		}
-	}
-	check(b)
-	b, err := New(context.Background(), Config{Store: st, Originator: rec})
-	must(t, err)
-	check(b)
-	// The reflectors being gone does not hide it.
-	rec.down = true
-	expectReason(t, assess(t, b, a)[0], runtimev1alpha1.ReasonOutstandingHostFence)
-	rec.down = false
-
-	must(t, commit(b, "a2", 2, active, nodeB))
-	check(b)
-	_, err = b.Unfence(context.Background(), &networkruntimev1alpha1.UnfenceRequest{Subject: subj})
-	must(t, err)
-	expectReason(t, assess(t, b, a)[0], "")
-}
-
 // TestAssessHostsWithoutAReflector: with no reflector connected no host is
 // ready; the backend stays ready to be asked, and disturbs no route.
 func TestAssessHostsWithoutAReflector(t *testing.T) {
@@ -110,7 +70,7 @@ func TestAssessHostsWithoutAReflector(t *testing.T) {
 }
 
 // TestAssessHostsNeedsAnIPv4Address: a host with none has no VTEP evpn
-// could know of, or fence.
+// could know of.
 func TestAssessHostsNeedsAnIPv4Address(t *testing.T) {
 	b, _, _ := newBackend(t)
 	for _, addrs := range [][]string{nil, {"2001:db8::1"}, {"192.0.2.0/24"}} {
@@ -131,7 +91,7 @@ func TestAssessHostsOnlyWhileLeading(t *testing.T) {
 }
 
 // TestAssessHostsReportsUnreadableFences: a stored subject that cannot be
-// decoded may hold an address fence nobody enforces: the integrity of
+// decoded may hold a fence nobody enforces: the integrity of
 // every host's exclusion is in doubt, by an incident that names the object,
 // until it can be read or is gone. Readiness is another matter.
 func TestAssessHostsReportsUnreadableFences(t *testing.T) {
@@ -203,11 +163,11 @@ func TestAFenceNeedsAReflector(t *testing.T) {
 	b, _, rec := newBackend(t)
 	must(t, commit(b, "a1", 1, active, nodeA))
 	rec.down = true
-	if err := lost(b, subj, 1, nodeA); status.Code(err) != codes.Unavailable {
+	if err := lost(b, subj, 1); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Fence without a reflector: %v, want Unavailable", err)
 	}
 	expectRoutes(t, rec)
-	expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], runtimev1alpha1.ReasonOutstandingHostFence)
+	expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], runtimev1alpha1.ReasonProviderUnavailable)
 	rec.down = false
-	must(t, lost(b, subj, 1, nodeA))
+	must(t, lost(b, subj, 1))
 }
