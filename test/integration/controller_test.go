@@ -202,7 +202,7 @@ func (run *controllerRun) start(t *testing.T, leaderElection bool) {
 func TestControllerDrivesTheFabric(t *testing.T) {
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
 	run := runController(t, ns, false)
-	driveTheFabric(t, run)
+	releaseGrants(t, ns, driveTheFabric(t, run))
 	if err := statusOf(run); err != nil {
 		t.Fatalf("the controller: %v", err)
 	}
@@ -234,7 +234,9 @@ func TestControllerDrivesTheFabricAsLeader(t *testing.T) {
 	lease := previousLeader(t, ns)
 	must(t, c.Create(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: evpnv1alpha1.FabricEpochName}, Spec: evpnv1alpha1.FabricEpochSpec{Epoch: 9}}))
 	run := runController(t, ns, true)
-	driveTheFabric(t, run)
+	grants := driveTheFabric(t, run)
+	// Before the grants go: once they are released the controller deletes their
+	// FabricSubjects, as no Machine has them (Options.CollectInterval).
 	var subjects evpnv1alpha1.FabricSubjectList
 	must(t, c.List(ctx, &subjects, client.InNamespace(ns)))
 	if len(subjects.Items) == 0 {
@@ -245,6 +247,7 @@ func TestControllerDrivesTheFabricAsLeader(t *testing.T) {
 			t.Fatalf("FabricSubject %s has leader token %d, want 10", s.Name, s.Spec.LeaderToken)
 		}
 	}
+	releaseGrants(t, ns, grants)
 	if n, err := run.rr.Established(ctx); err != nil || n != 2 {
 		t.Fatalf("%d established sessions (%v), want the controller's and the host's", n, err)
 	}
@@ -285,8 +288,9 @@ func TestControllerDrivesTheFabricAsLeader(t *testing.T) {
 // lease, committed once bound (its route reaches the fabric), a migration
 // target is committed at the target preference and promoted at
 // switch-over, and a Fence of the old epoch with the lost host's address
-// leaves no route of that host once it is enforced.
-func driveTheFabric(t *testing.T, run *controllerRun) {
+// leaves no route of that host once it is enforced. It returns the grants,
+// which are still there.
+func driveTheFabric(t *testing.T, run *controllerRun) []*runtimev1alpha1.NetworkAttachment {
 	t.Helper()
 	c := central.Client
 	ctx := context.Background()
@@ -328,14 +332,21 @@ func driveTheFabric(t *testing.T, run *controllerRun) {
 
 	// The host at 192.0.2.2 is lost: the Fence of epoch 2, with its address.
 	fenceHost(t, nsObj, "web", 2, "192.0.2.2", host)
+	return []*runtimev1alpha1.NetworkAttachment{e1, e2}
+}
 
-	// The grants go: withdrawn, and the lease with the last.
-	for _, na := range []*runtimev1alpha1.NetworkAttachment{e1, e2} {
+// releaseGrants deletes the grants, all of namespace ns, and waits until their
+// leases are gone: withdrawn, and the lease with the last.
+func releaseGrants(t *testing.T, ns string, grants []*runtimev1alpha1.NetworkAttachment) {
+	t.Helper()
+	c := central.Client
+	ctx := context.Background()
+	for _, na := range grants {
 		must(t, c.Delete(ctx, na))
 	}
 	eventually(t, "the lease released", func() bool {
 		var leases evpnv1alpha1.NetworkLeaseList
-		return c.List(ctx, &leases, client.InNamespace(nsObj)) == nil && len(leases.Items) == 0
+		return c.List(ctx, &leases, client.InNamespace(ns)) == nil && len(leases.Items) == 0
 	})
 }
 
