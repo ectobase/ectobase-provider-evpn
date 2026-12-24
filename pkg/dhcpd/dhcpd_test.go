@@ -67,7 +67,9 @@ func TestReply(t *testing.T) {
 }
 
 // port makes br-t with the port d0 and its peer d1 (the guest's side, with
-// the lease's MAC), up.
+// the lease's MAC), up. It waits until both ends are: the kernel drops what is
+// sent on a new link before it has a queue, and on a loaded machine that takes a
+// moment.
 func port(t *testing.T) {
 	t.Helper()
 	must(t, netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-t"}}))
@@ -86,6 +88,20 @@ func port(t *testing.T) {
 	must(t, netlink.LinkSetHardwareAddr(d1, lease.MAC))
 	for _, l := range []netlink.Link{br, d0, d1} {
 		must(t, netlink.LinkSetUp(l))
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+		up := 0
+		for _, n := range []string{"d0", "d1"} {
+			if l, err := netlink.LinkByName(n); err == nil && l.Attrs().OperState == netlink.OperUp {
+				up++
+			}
+		}
+		if up == 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("d0 and d1 did not come up")
+		}
 	}
 }
 
