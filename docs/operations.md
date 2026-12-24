@@ -262,7 +262,12 @@ Upgrade in this order:
    connected: it re-adopts the taps, guards and bridges from `node.json`
    (and its nftables table with them) and reprograms the FDB once
    synced (the end-to-end test's `AgentRestart` stage). Keep the same
-   `--vtep-address`, `--state-dir` and `--tap-queues`.
+   `--vtep-address`, `--state-dir` and `--tap-queues`. Devices of an agent
+   without the [source check](#who-may-send) get it in place, after the
+   first FDB write from a synced fabric: no frame of a routed sender is
+   lost, and until then the host checks no sources. An older agent put back
+   makes the devices again, and its guests are off the fabric until it has
+   written the FDB.
 
 **Changing `--vni-range`.** A Network keeps the VNI it has
 (`status.vni`, set once), inside the range or not. New Networks get VNIs
@@ -275,6 +280,12 @@ range. Widening the range ends `VNIRangeExhausted` at the next retry
 
 ## Host requirements
 
+- **Linux 5.18 or later**, for locked bridge ports (see
+  [Who may send](#who-may-send)). On an older kernel every Attach of a new
+  VNI fails with a message that says so. Use a kernel that also drops VXLAN
+  frames with an invalid source MAC (6.9, or 6.1.90, 6.6.30 and 6.8.9 of the
+  stable series): without that a compromised host can make another host
+  learn the broadcast address, and so draw a VNI's broadcasts to itself.
 - **Kernel modules:**
   - `vxlan` and `bridge`: the fabric devices;
   - `tun`: the taps;
@@ -721,9 +732,16 @@ start time.
 other hosts drop their entries towards it: no guest elsewhere sends to it
 any more, and its MACs and addresses are free for the recovered Machines.
 It acts on the fabric, not on the host. A lost host that still runs can
-send VXLAN frames to the VTEPs and MACs it knows, and the other hosts
-deliver them, until underlay ACLs exist (see
-[Known gaps](#known-gaps)); its own guests keep reaching each other on it.
+send VXLAN frames to the VTEPs it knows, but the other hosts drop them, as
+their MACs have no route there any more (see [Who may send](#who-may-send));
+its own guests keep reaching each other on it.
+
+**What Fence OK means for the traffic.** The old holder's routes are
+withdrawn for good, and every host drops its frames as soon as it has
+applied that. OK does not wait for the hosts. A host that has lost its
+reflectors, or whose agent is down, keeps its last state until it is back:
+until then its guests may go on talking to the old holder, and do not hear
+the new one.
 
 **The computelet's `--storage-address` must list the host's
 `--vtep-address`.** The default does (every global unicast address of the
@@ -907,8 +925,9 @@ tenant roles.
 
 **It can** do everything its own kernel can:
 
-- send VXLAN frames into any VNI, towards MACs it knows (there are no
-  underlay ACLs yet);
+- send VXLAN frames into any VNI, towards MACs it knows, as a MAC that is
+  routed to it, or with the VTEP address of the host a MAC is routed to
+  forged as their outer source (there are no underlay ACLs yet);
 - answer for, or drop, the traffic of the attachments it hosts;
 - read every route;
 - have the backend originate routes for its own grants, with their leased
@@ -926,11 +945,33 @@ tenant roles.
 
 - announce routes, for itself or for other hosts;
 - learn the originators' password;
-- move another host's MAC (the other hosts have learning off, and their
-  entries are static and sticky);
-- stay on the fabric after a Fence with its address: its routes go, and
-  the other hosts drop their entries towards it. It is also never sent
-  unknown unicast, because the VXLAN ports do not flood it.
+- move another host's MAC (the other hosts' entries are static and sticky,
+  and what their VXLAN devices learn decides nothing);
+- stay on the fabric after a Fence with its address, unless it forges
+  another host's: its routes go, and the other hosts drop their entries
+  towards it and its frames. It is also never sent unknown unicast, because
+  the VXLAN ports do not flood it.
+
+### Who may send
+
+A host takes a frame from the fabric only from the VTEP that its source MAC
+is routed to. The present routes are the whole list: a Fence, a Withdraw or
+a promotion elsewhere takes a sender off it, and a new Commit puts it back,
+on a host that returned under a new generation too. There is no block that
+would have to be lifted. Two kernel settings on `vx-<vni>` do it, with the
+entries the agent writes anyway:
+
+- its bridge port is **locked**: a frame whose source MAC has no entry on
+  that port is dropped. Such a MAC has no route, or lives on this host;
+- the device **learns**: a frame whose source MAC has a static entry for
+  another VTEP is dropped. The MAC's holder is on a third host.
+
+`bridge fdb show dev vx-<vni>` may list learned entries (without
+`permanent`), of senders that were dropped. They decide nothing: no guest's
+frame follows them, a route replaces them, and they are gone after 300 s.
+`ip -d link show vx-<vni>` shows `locked on`, and no `nolearning`, while the
+check is on (the `learning off` it prints is the bridge port's own).
+The agent turns them on again within 10 s, if it is synced.
 
 ### Guest isolation
 
@@ -952,9 +993,10 @@ It drops:
 - every other ethertype, IPv6 included;
 - VLAN-tagged frames.
 
-Learning is off on every bridge port. The guest's MAC is a static, sticky
-entry on its tap, and every remote MAC a static, sticky entry on
-`vx-<vni>`, so a guest cannot take another guest's traffic.
+Learning is off on every bridge port (the VXLAN device's own learning is
+another setting, see [Who may send](#who-may-send)). The guest's MAC is a
+static, sticky entry on its tap, and every remote MAC a static, sticky
+entry on `vx-<vni>`, so a guest cannot take another guest's traffic.
 
 **Host isolation.** No agent device takes part in the host's IP stack:
 
@@ -993,10 +1035,10 @@ most that long.
   ARP but not the target fields.
 - **A zombie host's local guests.** The guard runs in the host's own
   kernel. A compromised host is not bound by it.
-- **A lost but still running host** can keep sending VXLAN frames to MACs
-  it knows until underlay ACLs exist. Its own local guests keep reaching
+- **A lost but still running host.** Its own local guests keep reaching
   each other on its bridges, since a Fence acts on the fabric, not on the
-  lost host.
+  lost host. A host that no longer follows the fabric still takes its frames
+  (see [Known gaps](#known-gaps)).
 - **No host firewall rule** (`nft` input drop on `br-*`) is installed,
   because the bridge's tc drop covers that. It was not verified rootless.
   The agent's nftables table only marks tenant frames untracked (see
@@ -1160,7 +1202,8 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
     `Enforced`, until a reflector is connected and takes them.
   - An agent programs only while synced: a session is established and its
     End-of-RIB has arrived. Changes therefore wait until a reflector is
-    back.
+    back. Until then a host hears a Machine that moved, or a new one, no
+    more than it reaches it, and still hears one that was fenced.
   - With two reflectors, one is enough.
   - A reflector exits without a NOTIFICATION, so its peers keep its routes
     for its graceful-restart time.
@@ -1232,6 +1275,12 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
     epoch) and the source's route is withdrawn.
   - The source host's guests follow the promoted route at once, even
     while the source attachment still exists.
+  - Each other host hears the source until it has applied the promotion,
+    and the target from then on. What the target sends before is dropped,
+    where it used to arrive; answers to it went to the source until then
+    all the same, so a round trip takes no longer to come back. In a
+    namespace test with one reflector on one machine, that was 1 to 10 ms
+    after the promotion.
   - MAC and IP are kept. The end-to-end test answered 148–150 of 150
     pings across a migration.
 
@@ -1278,9 +1327,12 @@ The CRD also enforces these rules:
   while its Machine exists. Both grow with churn; a Machine's
   FabricSubjects go once it is deleted. Those of an interface delegated to a
   cell are bounded instead, and stay.
-- **A lost host can still send** VXLAN frames to MACs it knows (no
-  underlay ACLs). See also the guard's
-  [not covered](#guest-isolation) list.
+- **A host that does not follow the fabric still hears a fenced holder.**
+  One without a session to a reflector, or whose agent is down, keeps its
+  entries, and with them the list of [who may send](#who-may-send), until it
+  is back. Fence does not wait for it, and does not name it. The other hosts
+  drop the fenced holder's frames as soon as they have applied the
+  withdrawal. See also the guard's [not covered](#guest-isolation) list.
 - **A stale route during a handover.** A Fence the new leader serves
   leaves the old leader's stale copy at the reflectors for up to 30 s
   (see [Leader election](#leader-election)).
