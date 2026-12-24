@@ -376,3 +376,32 @@ func TestNetlinkWritesSysctlsUnderSysctlDir(t *testing.T) {
 		}
 	}
 }
+
+// TestABridgeWithoutItsVXLANIsListed: a bridge that EnsureVNI made is the agent's
+// also if the VXLAN device could not be made, and one that it did not mark is not.
+func TestABridgeWithoutItsVXLANIsListed(t *testing.T) {
+	userns.Require(t)
+	h := netnsProc(t)
+	in(t, h, func() {
+		// Another device has the VNI and port, so the kernel refuses vx-46.
+		must(t, netlink.LinkAdd(&netlink.Vxlan{LinkAttrs: netlink.LinkAttrs{Name: "taken"}, VxlanId: 46, SrcAddr: vtep.AsSlice(), Port: VXLANPort}))
+		must(t, netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-47"}}))
+		if err := (Netlink{}).EnsureVNI(46, vtep, 1450); err == nil {
+			t.Fatal("two VXLAN devices with one VNI and port")
+		}
+		if vnis, err := (Netlink{}).VNIs(); err != nil || !reflect.DeepEqual(vnis, []uint32{46}) {
+			t.Errorf("VNIs %v (%v), want [46]", vnis, err)
+		}
+		for _, vni := range []uint32{46, 47} {
+			must(t, Netlink{}.DeleteVNI(vni))
+		}
+		if _, err := netlink.LinkByName("br-46"); err == nil {
+			t.Error("the agent's bridge br-46 is left")
+		}
+		for _, name := range []string{"br-47", "taken"} {
+			if _, err := netlink.LinkByName(name); err != nil {
+				t.Errorf("%s, not the agent's, was deleted", name)
+			}
+		}
+	})
+}

@@ -88,7 +88,16 @@ func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 	bn, vn := BridgeName(vni), VXLANName(vni)
 	br, err := ensureLink(bn, "bridge", func() error {
 		off := false
-		return netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: bn, MTU: int(mtu)}, MulticastSnooping: &off})
+		if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: bn, MTU: int(mtu)}, MulticastSnooping: &off}); err != nil {
+			return err
+		}
+		// Marked at once: if the VXLAN device cannot be made, or the agent
+		// ends here, the bridge is still known as the agent's.
+		br, err := netlink.LinkByName(bn)
+		if err != nil {
+			return err
+		}
+		return setAlias(br)
 	})
 	if err != nil {
 		return fmt.Errorf("bridge %s: %w", bn, err)
@@ -281,8 +290,18 @@ func (Netlink) VNIs() ([]uint32, error) {
 			out = append(out, vni)
 		}
 	}
+	// A bridge may have lost its VXLAN device, or never got one.
+	bridges, err := agentBridges()
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bridges {
+		if vni, ok := vniOf("vx-" + strings.TrimPrefix(b, "br-")); ok {
+			out = append(out, vni)
+		}
+	}
 	slices.Sort(out)
-	return out, nil
+	return slices.Compact(out), nil
 }
 
 func (Netlink) Taps() ([]string, error) {
@@ -512,10 +531,12 @@ func (Netlink) TapInUse(name string) (uint32, bool, error) {
 	}
 	var vni uint32
 	if idx := l.Attrs().MasterIndex; idx > 0 {
-		if br, err := netlink.LinkByIndex(idx); err == nil {
-			if s, ok := strings.CutPrefix(br.Attrs().Name, "br-"); ok {
-				vni, _ = vniOf("vx-" + s)
-			}
+		br, err := netlink.LinkByIndex(idx)
+		if err != nil {
+			return 0, false, fmt.Errorf("the bridge of %s: %w", name, err)
+		}
+		if s, ok := strings.CutPrefix(br.Attrs().Name, "br-"); ok {
+			vni, _ = vniOf("vx-" + s)
 		}
 	}
 	return vni, inUse(tap), nil

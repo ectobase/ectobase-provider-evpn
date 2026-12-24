@@ -28,8 +28,8 @@ type Dataplane interface {
 	EnsureTap(t Tap) error
 	// DeleteTap deletes it; gone (or not the agent's) is done.
 	DeleteTap(name string) error
-	// VNIs lists the VNIs whose devices the agent made; Taps the agent's
-	// taps.
+	// VNIs lists the VNIs of which the agent made a device, also if only
+	// one of the two is left; Taps the agent's taps.
 	VNIs() ([]uint32, error)
 	Taps() ([]string, error)
 	// TapInUse reports whether a VM has queues of the agent's tap open, and

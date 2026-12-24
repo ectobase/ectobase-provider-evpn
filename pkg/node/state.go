@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ectobase/ectobase/eri/subject"
 
@@ -77,6 +78,25 @@ func loadState(dir string) (*State, error) {
 	return st, nil
 }
 
+// temporary begins the name of the file that save renames to node.json.
+const temporary = ".node.json-"
+
+// removeTemporary removes the files that a save left which was cut off, as by a
+// crash. No save may run.
+func removeTemporary(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), temporary) && e.Type().IsRegular() {
+			errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // save writes st to dir/node.json atomically: a temporary file, synced,
 // renamed over it, and the directory synced.
 func (st *State) save(dir string) error {
@@ -84,7 +104,7 @@ func (st *State) save(dir string) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".node.json-")
+	tmp, err := os.CreateTemp(dir, temporary)
 	if err != nil {
 		return err
 	}

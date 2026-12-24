@@ -98,6 +98,9 @@ type Node struct {
 	mu    sync.Mutex
 	state *State
 	dhcp  map[string]io.Closer
+	// busy are the taps of no attachment that the last sweep left, as a VM
+	// has them open: each is logged once.
+	busy map[string]bool
 	// changed is called, without mu, after the local attachments changed;
 	// it is set and read under mu.
 	changed func()
@@ -141,6 +144,9 @@ func New(cfg Config) (*Node, error) {
 	st, err := loadState(cfg.StateDir)
 	if err != nil {
 		return nil, err
+	}
+	if err := removeTemporary(cfg.StateDir); err != nil {
+		cfg.Log.Error("removing what an interrupted write of node.json left", "error", err)
 	}
 	n := &Node{
 		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
@@ -196,7 +202,9 @@ func (n *Node) notify() {
 // clsact qdisc or isolating sysctl someone removed while the agent ran is
 // back (EnsureVNI and EnsureTap are idempotent, and the guard's filter is
 // replaced atomically). Each VNI's devices are ensured once per Repair. A
-// DHCP server that died is started again. It returns what still fails.
+// DHCP server that died is started again. Then it sweeps, so that a tap a VM
+// still had open at the last sweep goes once it is closed. It returns what
+// still fails.
 //
 // Each pass is a few netlink requests and sysctl writes per attachment and
 // per VNI: reading the state to compare it first would cost about as much.
@@ -210,6 +218,7 @@ func (n *Node) Repair() error {
 			errs = append(errs, fmt.Errorf("attachment %s: %w", id, err))
 		}
 	}
+	errs = append(errs, n.sweep())
 	return errors.Join(errs...)
 }
 
@@ -319,8 +328,11 @@ func (n *Node) plumb(a Attachment, ensured map[uint32]bool) error {
 }
 
 // sweep removes taps and VNI devices no attachment has. A tap a VM still
-// has open is left, with its VNI's devices, and logged as an error:
-// deleting it would cut a running guest off. It goes once it is closed.
+// has open is left, with its VNI's devices, and logged as an error, once:
+// deleting it would cut a running guest off. It goes with the first sweep
+// after it is closed. While a tap cannot be read, no VNI's devices go, as it
+// may be open and in any of them. Called with mu held (New: before the node
+// serves), so an Attach is either not begun, or recorded and plumbed.
 func (n *Node) sweep() error {
 	dp := n.cfg.Dataplane
 	taps, err := dp.Taps()
@@ -331,7 +343,7 @@ func (n *Node) sweep() error {
 	if err != nil {
 		return err
 	}
-	usedTaps, usedVNIs := map[string]bool{}, map[uint32]bool{}
+	usedTaps, usedVNIs, busyTaps, unread := map[string]bool{}, map[uint32]bool{}, map[string]bool{}, false
 	for _, a := range n.state.Attachments {
 		usedTaps[a.Tap], usedVNIs[a.Context.VNI] = true, true
 	}
@@ -343,10 +355,14 @@ func (n *Node) sweep() error {
 		vni, busy, err := dp.TapInUse(t)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("tap %s: %w", t, err))
+			unread = true
 			continue
 		}
 		if busy {
-			n.cfg.Log.Error("a tap of no attachment is in use by a VM: leaving it and its VNI's devices; its guest may be one this host no longer knows (node.json lost or replaced): stop that VM, or Attach its interface again", "tap", t, "vni", vni)
+			if !n.busy[t] {
+				n.cfg.Log.Error("a tap of no attachment is in use by a VM: leaving it and its VNI's devices; its guest may be one this host no longer knows (node.json lost or replaced): stop that VM, or Attach its interface again", "tap", t, "vni", vni)
+			}
+			busyTaps[t] = true
 			if vni != 0 {
 				usedVNIs[vni] = true
 			}
@@ -355,8 +371,9 @@ func (n *Node) sweep() error {
 		n.cfg.Log.Info("removing a tap of no attachment", "tap", t)
 		errs = append(errs, dp.DeleteTap(t))
 	}
+	n.busy = busyTaps
 	for _, v := range vnis {
-		if !usedVNIs[v] {
+		if !usedVNIs[v] && !unread {
 			n.cfg.Log.Info("removing the devices of a VNI with no attachment", "vni", v)
 			errs = append(errs, dp.DeleteVNI(v))
 		}

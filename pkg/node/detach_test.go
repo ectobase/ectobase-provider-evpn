@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -50,16 +51,19 @@ func expectDevices(t *testing.T, dp dataplane.Dataplane, when string, taps []str
 	}
 }
 
-// openTap opens a queue of the tap, as a VM does, until the test ends.
-func openTap(t *testing.T, name string) {
+// openTap opens a queue of the tap, as a VM does, until the returned function is
+// called or the test ends.
+func openTap(t *testing.T, name string) (closeTap func()) {
 	t.Helper()
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	must(t, err)
-	t.Cleanup(func() { _ = unix.Close(fd) })
+	closeTap = sync.OnceFunc(func() { _ = unix.Close(fd) })
+	t.Cleanup(closeTap)
 	ifr, err := unix.NewIfreq(name)
 	must(t, err)
 	ifr.SetUint16(unix.IFF_TAP | unix.IFF_NO_PI | unix.IFF_VNET_HDR | unix.IFF_MULTI_QUEUE)
 	must(t, unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr))
+	return closeTap
 }
 
 // TestDetachRemovesATapThatNodeJSONLost: the agent lost node.json while a VM

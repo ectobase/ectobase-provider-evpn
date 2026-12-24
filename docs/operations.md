@@ -1170,12 +1170,14 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   running VMs keep their connectivity. The agent:
   - re-adopts its devices from `node.json`;
   - restarts the DHCP servers;
-  - sweeps marked devices of no attachment, but for a tap a VM still has
-    open (a queue attached): that one stays, with its VNI's devices, and
-    is logged as an error (`a tap of no attachment is in use by a VM`).
+  - removes temporary files (`.node.json-*`) of a write that was cut off;
+  - sweeps marked devices of no attachment, a bridge that lost its VXLAN
+    device included, and does so again every 10 s. A tap a VM still has
+    open (a queue attached) stays until it is closed, with its VNI's
+    devices, and is logged as an error once (`a tap of no attachment is in use by a VM`).
     Its guest is one the host no longer knows (a lost or replaced
     `node.json`): stop that VM, or attach its interface again. A Detach
-    of its attachment, which comes once the VM is gone, removes it;
+    of its attachment, which comes once the VM is gone, removes it too;
   - reprograms the FDB once it is synced.
 
   An attachment it cannot plumb is logged and retried every 10 s, and it
