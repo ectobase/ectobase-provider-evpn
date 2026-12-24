@@ -168,7 +168,11 @@ Two deployment models are supported. Either one is valid for each part:
    deletes it: every grant names its UID, so it must stay the same object
    through upgrades and reinstalls. After an uninstall for good, delete it
    by hand once no NetworkAttachment names it.
-3. **Reflectors.** Run two.
+3. **Reflectors.** Production needs two, on two nodes: then one can restart or
+   fail, and no VM loses a connection. With one, its failure together with the
+   controller's is an outage (see [Known gaps](#known-gaps)). The chart's default
+   is one: set `rr.replicas: 2`, an `rr.nodeSelector` that matches the two nodes,
+   and both addresses in `controller.flags.rr` and `node.flags.rr`.
    - `--router-id`: an IPv4 address; it is also the cluster id.
    - `--clients`: the prefixes the hosts connect from.
    - `--originator`: one per controller replica, each replica's
@@ -482,7 +486,7 @@ through, and no NAT rule may rewrite it.
     every originator has sent its End-of-RIB, or until `--deferral-time`
     (default 30 s) runs out.
   - This keeps a restarted reflector from making a host believe the
-    fabric is empty.
+    fabric is empty, for as long as it waits.
 
 ### Passwords (TCP-MD5) and GTSM
 
@@ -1152,7 +1156,8 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   - A reflector exits without a NOTIFICATION, so its peers keep its routes
     for its graceful-restart time.
   - A restarted reflector sends its End-of-RIB only after its originators
-    have sent their routes.
+    have sent their routes, or after `--deferral-time`. It does not wait for a
+    controller that restarts too (see [Known gaps](#known-gaps)).
 - **A backend (controller) restart or leader change: no blackhole.**
   1. The new leader rebuilds every route from the FabricSubjects.
   2. It syncs them into its speaker.
@@ -1283,6 +1288,17 @@ The CRD also enforces these rules:
 - **A Fence can take 30 s right after a leader change**, 39 s if the old
   leader's host died, and as long as a restarted reflector holds back its
   updates (see [Leader election](#leader-election)).
+- **All reflectors start again while no controller is there.** If none comes for
+  longer than `--deferral-time` (30 s), the reflectors call the fabric empty, and
+  the hosts drop their entries until the controller is back: VMs on different
+  hosts do not reach each other in that time. If it is back sooner, they lose them
+  for the moment that the routes take to arrive. With
+  [two reflectors on two nodes](#steps) that takes an outage of both, or a restart
+  of both in turn: restart the second one only when a controller is there.
+- **No controller for longer than its graceful-restart time**, while reflectors
+  run: they drop its routes after `--bgp-graceful-restart-time` (30 s), and the
+  hosts drop their entries until a controller is back. A second reflector does not
+  help; a second controller replica does, as it takes over sooner.
 - **One queue count.** A tap's queue count is the agent's
   `--tap-queues`, not per interface.
 - **A host's addresses are its own word.** A compromised computelet can

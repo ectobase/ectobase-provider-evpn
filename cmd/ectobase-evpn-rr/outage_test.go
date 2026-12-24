@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/netip"
 	"os/exec"
 	"reflect"
@@ -73,6 +74,11 @@ func (d *remembering) WriteFDB(vni uint32, have, want dataplane.FDB) error {
 	return d.Fake.WriteFDB(vni, have, want)
 }
 
+// freeAddr returns an address for a reflector: GoBGP tells its peers apart by the IP.
+func freeAddr(t *testing.T) string {
+	return fmt.Sprintf("%s:%d", bgptest.Loopback(t), bgptest.FreePort(t))
+}
+
 type noDHCP struct{}
 
 func (noDHCP) Close() error { return nil }
@@ -128,11 +134,17 @@ func (h *host) wait(t *testing.T, synced bool) {
 // reaches waits until the host is synced and has exactly the entries of rs.
 func (h *host) reaches(t *testing.T, rs []routes.Route) {
 	t.Helper()
+	h.wait(t, true)
+	h.has(t, rs)
+}
+
+// has waits until the host has exactly the entries of rs.
+func (h *host) has(t *testing.T, rs []routes.Route) {
+	t.Helper()
 	want := map[string]string{}
 	for _, r := range rs {
 		want[r.MAC] = r.Node
 	}
-	h.wait(t, true)
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		got, err := h.dp.ReadFDB(vni)
 		if err == nil && maps.Equal(got.Unicast, want) {
@@ -180,9 +192,8 @@ func stopRR(t *testing.T, rr *exec.Cmd) {
 // as synced, and none of them is gone.
 func TestTheEndOfASessionRemovesNoEntry(t *testing.T) {
 	t.Parallel()
-	port, local := bgptest.FreePort(t), bgptest.Loopback(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	rr := startRR(t, port, local)
+	addr, local := freeAddr(t), bgptest.Loopback(t)
+	rr := startRR(t, addr, local)
 	startController(t, local, []string{addr}, everyMAC())
 	h := startHost(t, time.Millisecond, addr)
 	h.reaches(t, everyMAC())
@@ -191,7 +202,7 @@ func TestTheEndOfASessionRemovesNoEntry(t *testing.T) {
 		h.wait(t, false)
 		time.Sleep(100 * time.Millisecond)
 		h.keptAll(t, fmt.Sprintf("when the reflector went for the %d. time", i+1))
-		rr = startRR(t, port, local)
+		rr = startRR(t, addr, local)
 		h.reaches(t, everyMAC())
 	}
 	h.keptAll(t, "when the reflector was back")
@@ -201,9 +212,8 @@ func TestTheEndOfASessionRemovesNoEntry(t *testing.T) {
 // route, or it fails, at whatever moment of the session's end it is asked for.
 func TestAViewIsWholeOrFails(t *testing.T) {
 	t.Parallel()
-	port, local, hostAddr := bgptest.FreePort(t), bgptest.Loopback(t), bgptest.Loopback(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	rr := startRR(t, port, local)
+	addr, local, hostAddr := freeAddr(t), bgptest.Loopback(t), bgptest.Loopback(t)
+	rr := startRR(t, addr, local)
 	startController(t, local, []string{addr}, everyMAC())
 	sp := bgptest.Speaker(t, speaker.Config{RouterID: hostAddr, LocalAddress: hostAddr, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, ReceiveOnly: true})
 	want := routes.Fabric(everyMAC())
@@ -232,6 +242,128 @@ func TestAViewIsWholeOrFails(t *testing.T) {
 			}
 		}
 		_ = rr.Wait()
-		rr = startRR(t, port, local)
+		rr = startRR(t, addr, local)
 	}
+}
+
+// link is a TCP proxy between a host and one reflector: cut ends the session on
+// both sides, as a broken connection does, and the host may connect again. It
+// connects from the host's address, by which the reflector knows it.
+type link struct {
+	addr string
+
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func startLink(t *testing.T, to string) *link {
+	t.Helper()
+	l := &link{addr: freeAddr(t)}
+	ln, err := net.Listen("tcp", l.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close(); l.cut() })
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			d := net.Dialer{LocalAddr: &net.TCPAddr{IP: in.RemoteAddr().(*net.TCPAddr).IP}}
+			out, err := d.Dial("tcp", to)
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			l.mu.Lock()
+			l.conns = append(l.conns, in, out)
+			l.mu.Unlock()
+			for _, p := range [][2]net.Conn{{in, out}, {out, in}} {
+				go func() { _, _ = io.Copy(p[0], p[1]); _ = p[0].Close(); _ = p[1].Close() }()
+			}
+		}
+	}()
+	return l
+}
+
+func (l *link) cut() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.conns {
+		_ = c.Close()
+	}
+	l.conns = nil
+}
+
+// TestTwoReflectorsLoseNothing: a host with two reflectors never removes an entry
+// while one of them restarts, its session with one ends, both restart in turn, or
+// the controller restarts.
+//
+// Not covered, as it does lose entries (docs/operations.md, Known gaps): every
+// reflector has started again since a controller last sent its routes. So "both
+// restart in turn" is there with a controller only.
+func TestTwoReflectorsLoseNothing(t *testing.T) {
+	restart := func(i int) func(*testing.T, *twoReflectors) {
+		return func(t *testing.T, f *twoReflectors) { stopRR(t, f.procs[i]); f.start(t, i) }
+	}
+	cut := func(_ *testing.T, f *twoReflectors) { f.links[0].cut() }
+	for name, steps := range map[string][]func(*testing.T, *twoReflectors){
+		"one restarts":         {restart(0)},
+		"one session ends":     {cut, cut, cut},
+		"both restart in turn": {restart(0), restart(1)},
+		"nothing else goes":    {},
+	} {
+		for _, away := range []bool{false, true} {
+			if away && name == "both restart in turn" || !away && len(steps) == 0 {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, controller away %v", name, away), func(t *testing.T) {
+				t.Parallel()
+				f := &twoReflectors{controller: bgptest.Loopback(t)}
+				var viaLinks []string
+				for i := range 2 {
+					f.addrs, f.procs = append(f.addrs, freeAddr(t)), append(f.procs, nil)
+					f.start(t, i)
+					f.links = append(f.links, startLink(t, f.addrs[i]))
+					viaLinks = append(viaLinks, f.links[i].addr)
+				}
+				all := everyMAC()
+				controller := startController(t, f.controller, f.addrs, all)
+				h := startHost(t, time.Millisecond, viaLinks...)
+				h.reaches(t, all)
+				time.Sleep(4 * time.Second) // the sessions with both are up
+				h.keptAll(t, "before anything went")
+				if away {
+					controller.Abandon()
+				}
+				gone := time.Now()
+				for i, step := range steps {
+					step(t, f)
+					time.Sleep(4 * time.Second)
+					h.keptAll(t, fmt.Sprintf("after step %d", i+1))
+				}
+				if away {
+					time.Sleep(time.Until(gone.Add(12 * time.Second)))
+					h.keptAll(t, "before the controller was back")
+					startController(t, f.controller, f.addrs, all)
+				}
+				time.Sleep(8 * time.Second)
+				h.keptAll(t, "at the end")
+				h.reaches(t, all)
+			})
+		}
+	}
+}
+
+type twoReflectors struct {
+	controller string
+	addrs      []string
+	procs      []*exec.Cmd
+	links      []*link
+}
+
+func (f *twoReflectors) start(t *testing.T, i int) {
+	t.Helper()
+	f.procs[i] = startRR(t, f.addrs[i], f.controller)
 }

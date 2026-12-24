@@ -56,7 +56,14 @@ type Config struct {
 	GracefulRestartTime uint32
 	// Restarting: it comes back from a restart (the backend after a
 	// restart or a leader change); it marks its sessions restarting, so the
-	// reflectors keep its routes until its End-of-RIB.
+	// reflectors keep its routes until its End-of-RIB. GoBGP sets the
+	// Forwarding State bit with the Restart State bit only, and without it a
+	// reflector drops the previous process's routes as soon as the session is
+	// up (RFC 4724, 4.2), before the new ones are there.
+	//
+	// The bit has a price: a reflector that has just started itself does not
+	// wait for a peer that has it set (RFC 4724, 4.1), and sends its End-of-RIB
+	// before it has the routes.
 	Restarting bool
 	// OriginateOnly: it imports nothing its peers send (an import policy
 	// that rejects every route), so its RIB holds only its own routes: the
@@ -342,7 +349,8 @@ func (sp *Speaker) Routes(ctx context.Context) ([]routes.Route, error) {
 // Synced reports whether the speaker holds a full view of the fabric: a
 // session to some route reflector is established and has delivered its
 // End-of-RIB. A reflector sends its End-of-RIB only once its originators
-// (the backends) sent theirs, or its deferral time ran out (rr.Config).
+// (the backends) sent theirs, or its deferral time ran out (rr.Config). It does
+// not wait for one that restarts itself (Config.Restarting).
 func (sp *Speaker) Synced(ctx context.Context) (bool, error) {
 	s, err := sp.synced(ctx)
 	return len(s) > 0, err
