@@ -704,9 +704,9 @@ other.
 **While central is away**, and the state API is another one that answers, the
 leader goes on, and one can start and take over. The Network controller waits and
 starts again, and nothing is collected. No new Network, lease or delegation is
-made. **If the state API is away**, which by default is central's own, there is no
-leader, and after about 40 s the hosts lose their entries (see
-[Known gaps](#known-gaps)).
+made. **If the state API is away**, which by default is central's own, nobody leads
+and nothing changes in the fabric, but it stays as it is (see
+[Leader election](#leader-election)).
 
 **What a cell cannot do.** Its Commit must name a host, by name and UID, that
 was assessed for that cell, and one of that host's addresses as the VTEP.
@@ -741,8 +741,8 @@ the new one.
 
 OK does say that the controller has withdrawn the route at every reflector it is
 connected to, and that none of them still has a previous leader's. They keep a lost
-leader's routes for a while, so **within 30 s after a leader change (39 s if the
-old leader's host died) a Fence can wait for the rest of that time** (see
+leader's routes for a while, so **within 30 s after a leader change (about 40 s if
+the old leader's host died, or that leader was frozen) a Fence can wait for the rest of that time** (see
 [Leader election](#leader-election)). At any other time it costs nothing more.
 
 **On the old host itself** the fabric cuts nothing off: its guests reach the
@@ -1039,7 +1039,22 @@ leader runs, in this order:
 
 Followers only stand by: no controller, no speaker. The Lease, the token and
 the stored state are all in the state API ([Cells](#cells)), so losing
-central ends no leader unless the two are the same, as they are by default.
+central stops no leader unless the two are the same, as they are by default.
+
+**A leader that cannot renew its Lease freezes.** It logs reason `Frozen`, stops
+steps 2 to 4 and refuses every verb, but its speaker keeps its sessions and the
+routes it has sent. So the hosts keep the fabric as it was, for as long as the
+state API is away. The process goes on, `/healthz` answers, and it campaigns again:
+
+- If it gets the Lease back, it leads again as after a restart, with a new speaker
+  at the same address.
+- If another replica leads, it lets go: it logs reason `Deposed`, abandons its
+  speaker and exits. It learns of the other one from the Lease or, if only this
+  replica is cut off from the state API, from the other one's routes at a
+  reflector. It looks at those only once it had led for the hold time and the
+  graceful-restart time (39 s), when the leader before it has none left.
+- A session that comes back while it is frozen gets no routes, only an
+  End-of-RIB: the replica may have missed a Fence.
 
 **The token and Deposed.**
 
@@ -1060,7 +1075,7 @@ central ends no leader unless the two are the same, as they are by default.
   had of it, its verbs are `Unavailable`, and every other subject is
   served.
 - **Deposed.** A replica whose write a newer token refused logs reason
-  `Deposed`, abandons its speaker and exits non-zero. systemd or
+  `Deposed`, abandons its speaker (it does not freeze) and exits non-zero. systemd or
   Kubernetes restarts it as a follower.
 - **Deleting is harmless.** Deleting the Lease or the `FabricEpoch` does
   no harm: the next leader (with `--state-kubeconfig`, once central
@@ -1081,25 +1096,26 @@ clocks:
 
 Another candidate can take the Lease only 15 s after it observed this
 leader's last renewal, so the two leaders never overlap, without needing
-synchronised clocks. A failed check cancels the leader's part: the
-speaker is abandoned without a NOTIFICATION, and the process exits.
+synchronised clocks. A failed check cancels the leader's part, and the speaker
+freezes (above): two replicas may have routes at the reflectors, but only one of
+them can change any.
 
 **Residual windows:**
 
 - **Stale routes after a leader loss.** The reflectors keep a lost
   leader's routes for the graceful-restart time, **at most 30 s** after
   its sessions drop. The sessions drop:
-  - at once when the process exits or loses the Lease;
+  - at once when the process exits, or a frozen leader lets go;
   - after the 9 s hold time when its host dies, so **at most 39 s** in
     all.
 
   The new leader originates the very same NLRIs (the RD is the VTEP's,
   not the backend's), so in the common case nothing changes for the
   hosts.
-- **A Fence during the handover waits.** The new leader records it and
-  withdraws its own routes at once. The old leader's copy then takes their
-  place at the reflectors until those 30 s end, and the hosts go on reaching and
-  hearing the fenced holder. So until then the Fence is `Unavailable`, with a
+- **A Fence during the handover waits**, also while a frozen leader still has its
+  sessions. The new leader records it and withdraws its own routes at once. The
+  old leader's copy then takes their place at the reflectors until those 30 s
+  end, and the hosts go on reaching and hearing the fenced holder. So until then the Fence is `Unavailable`, with a
   message that names the previous leader's route, and is not `Enforced`; core
   asks again, which writes nothing.
   - The reflectors send every originator the others' copies of each route
@@ -1289,8 +1305,8 @@ The CRD also enforces these rules:
   is back. Fence does not wait for it, and does not name it. The other hosts
   drop the fenced holder's frames as soon as they have applied the
   withdrawal. See also the guard's [not covered](#guest-isolation) list.
-- **A Fence can take 30 s right after a leader change**, 39 s if the old
-  leader's host died, and as long as a restarted reflector holds back its
+- **A Fence can take 30 s right after a leader change**, about 40 s if the old
+  leader's host died or that leader was frozen, and as long as a restarted reflector holds back its
   updates (see [Leader election](#leader-election)).
 - **All reflectors start again while no controller is there.** If none comes for
   longer than `--deferral-time` (30 s), the reflectors call the fabric empty, and
@@ -1303,15 +1319,13 @@ The CRD also enforces these rules:
   run: they drop its routes after `--bgp-graceful-restart-time` (30 s), and the
   hosts drop their entries until a controller is back. A second reflector does not
   help. A second controller replica helps when the leader's process or node is gone,
-  as it takes over sooner. It does not help when the Lease's API is away (next).
-- **The state API is away for longer than about 40 s.** It has the leader-election
-  Lease, and by default it is central's kube-apiserver. The leader stops 10 s after
-  its last renewal, no replica can take the Lease, and 30 s later the reflectors
-  drop the routes, and every host its entries: VMs on different hosts do not reach
-  each other until the API is back and a controller leads again, although every host
-  and reflector is healthy. In a test the entries went 38 to 39 s after the API,
-  and were back 1 to 21 s after it. A state API of its own (`--state-kubeconfig`) moves this
-  from central's outages to its own.
+  as it takes over sooner, but not while the state API is away (next).
+- **The state API is away, and more goes wrong.** The leader keeps the fabric as it
+  was (see [Leader election](#leader-election)). If its process or node goes as
+  well, the hosts lose their entries after 30 s, and if its session with a
+  reflector breaks, that reflector drops the routes. If only the leader is cut
+  off from the state API and shares no reflector with its successor, a fenced route
+  stays at the old one's reflector until a connection is back.
 - **One queue count.** A tap's queue count is the agent's
   `--tap-queues`, not per interface.
 - **A host's addresses are its own word.** A compromised computelet can

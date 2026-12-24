@@ -235,8 +235,8 @@ func register(c *config, log *slog.Logger) error {
 	return nil
 }
 
-// run runs the controller against central until ctx ends or it loses its
-// leadership.
+// run runs the controller against central until ctx ends or another
+// replica leads after it.
 func run(ctx context.Context, c *config, log *slog.Logger) error {
 	cfg, err := restConfig(c.kubeconfig)
 	if err != nil {

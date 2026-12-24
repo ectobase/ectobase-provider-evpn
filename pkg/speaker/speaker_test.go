@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -262,6 +263,44 @@ func TestAbandonKeepsTheRoutes(t *testing.T) {
 	eventually(t, host2, want)
 	backend2.Close()
 	eventually(t, host2, nil)
+}
+
+// TestAFrozenSpeaker: Freeze leaves what the reflectors were sent, and a session
+// that comes back gives no route: a frozen leader whose connections broke may have
+// missed that another one withdrew them.
+func TestAFrozenSpeaker(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b := bgptest.Loopback(t)
+	addr := net.JoinHostPort(bgptest.Loopback(t), strconv.Itoa(int(bgptest.FreePort(t))))
+	r := bgptest.RRAt(t, 0, addr, b)
+	want := routes.Fabric([]routes.Route{macip("192.0.2.1", 1, routes.PrefActive)})
+	backend := bgptest.Speaker(t, speaker.Config{RouterID: b, LocalAddress: b, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3, OriginateOnly: true, Restarting: true}, want...)
+	host := start(t, addr, bgptest.Loopback(t))
+	eventually(t, host, want)
+	must(t, backend.Freeze(ctx))
+	for frozen := time.Now(); time.Since(frozen) < 4*time.Second; time.Sleep(50 * time.Millisecond) {
+		if got, err := host.Routes(ctx); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%v after Freeze the fabric has %+v (%v), want %+v", time.Since(frozen), got, err, want)
+		}
+	}
+
+	r.Stop()
+	bgptest.RRAt(t, 0, addr, b)
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		up, err := backend.Connected(ctx)
+		synced, herr := host.Synced(ctx)
+		if err == nil && herr == nil && up && synced {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the sessions did not come back")
+		}
+	}
+	time.Sleep(time.Second)
+	if got, err := host.Routes(ctx); err != nil || len(got) > 0 {
+		t.Fatalf("a frozen speaker gave a new session %+v (%v)", got, err)
+	}
 }
 
 // TestARestartedBackendNeverEmptiesTheFabric: a backend restarts (the

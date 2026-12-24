@@ -41,6 +41,7 @@ import (
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -75,7 +76,7 @@ const (
 	DefaultRuntimeEndpoint = "unix:///run/ectobase/evpn-runtime.sock"
 	// The backend speaker's timers (seconds). A lost leader's routes stay at
 	// the reflectors for at most the hold time (when its host dies; a
-	// process exit or a lost lease closes the sessions at once) and then the
+	// process exit closes the sessions at once) and then the
 	// graceful-restart time: about the leader-election lease duration (15 s)
 	// and a new leader's start.
 	DefaultGracefulRestartTime = 30
@@ -133,6 +134,9 @@ type Options struct {
 	// looks at their Machines again, and how often the backend deletes the
 	// FabricSubjects of gone Machines. Default DefaultCollectInterval.
 	CollectInterval time.Duration
+	// LeaseDuration is how long the leader-election Lease holds without a
+	// renewal. Default LeaseDuration (tests: shorter).
+	LeaseDuration time.Duration
 	// DisableLeaderElection turns leader election off (tests).
 	DisableLeaderElection bool
 	// MetricsBindAddress; "0" or empty disables metrics.
@@ -177,6 +181,9 @@ func (o *Options) complete() error {
 	if o.CollectInterval <= 0 {
 		o.CollectInterval = DefaultCollectInterval
 	}
+	if o.LeaseDuration <= 0 {
+		o.LeaseDuration = LeaseDuration
+	}
 	if o.MetricsBindAddress == "" {
 		o.MetricsBindAddress = "0"
 	}
@@ -216,11 +223,11 @@ func Scheme() *runtime.Scheme {
 // LeaderElectionID is the name of the leader-election Lease in Namespace.
 const LeaderElectionID = "ectobase-evpn-controller.evpn.ectobase.dev"
 
-// Run runs the controller until ctx is done or it loses its leadership.
-// When the leader's part stops (ctx done, or the Lease lost) it abandons
-// its speaker before Run returns: the BGP sessions drop without a
-// NOTIFICATION, and the reflectors keep its routes for the
-// graceful-restart time until the next leader originates them again.
+// Run runs the controller until ctx is done or another replica leads after it.
+// Before it returns it abandons its speaker: the BGP sessions drop without a
+// NOTIFICATION, and the reflectors keep its routes for the graceful-restart time
+// until the next leader originates them again. A leader that only cannot renew
+// its Lease freezes instead, and campaigns again (leader.Start).
 func Run(ctx context.Context, o Options) error {
 	if err := o.complete(); err != nil {
 		return err
@@ -246,9 +253,7 @@ func Run(ctx context.Context, o Options) error {
 		if err != nil {
 			return err
 		}
-		l.lock = newRenewLock(lock)
-		mo.LeaderElection, mo.LeaderElectionResourceLockInterface = true, l.lock
-		mo.LeaseDuration, mo.RenewDeadline, mo.RetryPeriod = ptr.To(LeaseDuration), ptr.To(RenewDeadline), ptr.To(RetryPeriod)
+		l.lock = newRenewLock(lock, renewDeadline(o.LeaseDuration))
 	}
 	mgr, err := ctrl.NewManager(o.StateConfig, mo)
 	if err != nil {
@@ -276,8 +281,8 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	err = mgr.Start(ctx)
-	// A lost Lease stops the manager without waiting for its runnables:
-	// wait for the leader's part, so its speaker is gone when Run returns.
+	// The manager waits for its runnables only so long: wait for the leader's
+	// part, so its speaker is gone when Run returns.
 	if l.started.Load() {
 		<-l.done
 	}
@@ -285,7 +290,7 @@ func Run(ctx context.Context, o Options) error {
 }
 
 // leaseLock is the leader-election Lease, with an identity of this
-// process that leader.Start can compare with the Lease's holder.
+// process that renewLock compares with the Lease's holder.
 func leaseLock(o Options) (resourcelock.Interface, error) {
 	host, err := os.Hostname()
 	if err != nil {
@@ -318,9 +323,14 @@ type leader struct {
 	// started is set when Start begins; done is closed when it returned.
 	started atomic.Bool
 	done    chan struct{}
+	// frozen is the speaker of a leader that could not renew its Lease, which
+	// had led since frozenSince. Only Start's goroutine uses them.
+	frozen      *speaker.Speaker
+	frozenSince time.Time
 }
 
-func (l *leader) NeedLeaderElection() bool { return true }
+// NeedLeaderElection: no, it campaigns itself.
+func (l *leader) NeedLeaderElection() bool { return false }
 
 // leading reports whether this process may act as the leader: its last
 // renewal of the Lease is recent enough (renewLock). Always, without
@@ -332,12 +342,106 @@ func (l *leader) leading() error {
 	return l.lock.leading()
 }
 
-// errDeposed ends the leader's part when it may not lead any more.
-var errDeposed = errors.New("controller: deposed")
+// Why the leader's part ends: another replica leads after it, or it could not
+// renew its Lease, and nobody is known to lead.
+var (
+	errDeposed = errors.New("controller: deposed")
+	errFrozen  = errors.New("controller: frozen")
+)
 
+// Start campaigns for the Lease and leads, until ctx is done or it is deposed. A
+// leader that cannot renew its Lease, as the API server is away, freezes: every
+// verb is refused, but its speaker keeps its sessions, so that the hosts keep the
+// fabric as it was. Nobody can change that state meanwhile, unless another replica
+// reaches the API server: then this one lets go (superseded). Else it campaigns
+// until it leads again, with a new speaker.
 func (l *leader) Start(ctx context.Context) error {
 	l.started.Store(true)
 	defer close(l.done)
+	if l.lock == nil {
+		return l.lead(ctx)
+	}
+	defer l.letGo()
+	for {
+		err := l.campaign(ctx)
+		if ctx.Err() != nil || l.frozen == nil {
+			return err
+		}
+		l.o.Log.Error("not leading; the speaker keeps its sessions and routes, and this replica campaigns again", "reason", "Frozen", "error", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(retryPeriod(l.o.LeaseDuration)):
+		}
+	}
+}
+
+// campaign waits for the Lease and leads with it.
+func (l *leader) campaign(ctx context.Context) error {
+	won, ended := make(chan struct{}), make(chan struct{})
+	e, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+		Lock: l.lock, Name: LeaderElectionID,
+		LeaseDuration: l.o.LeaseDuration, RenewDeadline: renewDeadline(l.o.LeaseDuration), RetryPeriod: retryPeriod(l.o.LeaseDuration),
+		// Nothing to do when it stops: the leader's part watches leading itself.
+		Callbacks: leaderelection.LeaderCallbacks{OnStartedLeading: func(context.Context) { close(won) }, OnStoppedLeading: func() {}},
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer close(ended)
+		e.Run(logr.NewContext(ctx, logr.FromSlogHandler(l.o.Log.Handler()).WithName("leaderelection")))
+	}()
+	defer func() { cancel(); <-ended }()
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-won:
+			return l.lead(ctx)
+		case <-t.C:
+			if err := l.superseded(ctx); err != nil {
+				l.o.Log.Error("letting go of the sessions", "reason", "Deposed", "error", err)
+				l.letGo()
+				return err
+			}
+		}
+	}
+}
+
+// superseded reports, while the speaker is frozen, that another replica leads:
+// it has the Lease, or, if only this process cannot reach the API server, a
+// reflector has its routes. The routes of the leader before this one do not
+// count: they are gone once the reflectors' time to keep them is over.
+func (l *leader) superseded(ctx context.Context) error {
+	if l.frozen == nil {
+		return nil
+	}
+	if h := l.lock.holder(); h != "" {
+		return fmt.Errorf("%w: %s has the leader-election Lease", errDeposed, h)
+	}
+	if kept := l.o.Speaker.HoldTime + uint64(l.o.Speaker.GracefulRestartTime); time.Since(l.frozenSince) < time.Duration(kept)*time.Second {
+		return nil
+	}
+	if others, err := l.frozen.FromOthers(ctx); err == nil && len(others) > 0 {
+		return fmt.Errorf("%w: a route reflector has the routes of another controller", errDeposed)
+	}
+	return nil
+}
+
+// letGo abandons the frozen speaker, if there is one.
+func (l *leader) letGo() {
+	if l.frozen != nil {
+		l.frozen.Abandon()
+		l.frozen = nil
+	}
+}
+
+// lead is the leader's part, until ctx is done or the process may not lead.
+func (l *leader) lead(ctx context.Context) error {
 	o := l.o
 	if err := l.leading(); err != nil {
 		return err
@@ -364,9 +468,16 @@ func (l *leader) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// However the leader's part ends, the speaker goes without a
+	var since time.Time
+	// The speaker stays if the leader's part froze. Else it goes without a
 	// NOTIFICATION: the reflectors keep its routes for the next leader.
-	defer sp.Abandon()
+	defer func() {
+		if errors.Is(context.Cause(ctx), errFrozen) {
+			l.frozen, l.frozenSince = sp, since
+			return
+		}
+		sp.Abandon()
+	}()
 	// The resync reads the FabricSubjects from this informer, and the
 	// apiserver only for those it shows changed (Store.Changed).
 	subjects, err := subjectCache(ctx, o)
@@ -387,14 +498,17 @@ func (l *leader) Start(ctx context.Context) error {
 		return err
 	}
 	// Only now, with every route in, the sessions: the End-of-RIB that
-	// ends the reflectors' wait for this backend follows its routes.
+	// ends the reflectors' wait for this backend follows its routes. It takes
+	// the place of the frozen one, at the same address.
+	l.letGo()
+	since = time.Now()
 	if err := sp.Connect(ctx); err != nil {
 		return err
 	}
 	go b.Run(ctx)
 	// Deposed (a newer leader's token refused a write) or no recent
-	// renewal: the leader's part stops, and its speaker goes, without
-	// waiting for the elector.
+	// renewal: the leader's part stops, and its speaker goes or freezes,
+	// without waiting for the elector.
 	go func() {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
@@ -407,7 +521,11 @@ func (l *leader) Start(ctx context.Context) error {
 				return
 			case <-t.C:
 				if err := l.leading(); err != nil {
-					cancel(fmt.Errorf("%w: %w", errDeposed, err))
+					reason := errFrozen
+					if ferr := sp.Freeze(context.WithoutCancel(ctx)); ferr != nil {
+						reason, err = errDeposed, errors.Join(err, ferr)
+					}
+					cancel(fmt.Errorf("%w: %w", reason, err))
 					return
 				}
 			}
@@ -431,8 +549,11 @@ func (l *leader) Start(ctx context.Context) error {
 		MetricsBindAddress:     "0",
 		Cells:                  o.Cells,
 	})
-	if cause := context.Cause(ctx); errors.Is(cause, errDeposed) {
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, errDeposed):
 		o.Log.Error("stopping the leader's part", "reason", "Deposed", "error", cause)
+		return cause
+	case errors.Is(cause, errFrozen):
 		return cause
 	}
 	return err

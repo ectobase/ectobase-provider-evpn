@@ -10,14 +10,17 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
@@ -130,107 +133,228 @@ func startAgent(t *testing.T, vni uint32, rrs []string) *dataplane.Fake {
 	return dp
 }
 
-// TestAnAPIOutage states a known gap (docs/operations.md, Known gaps): the API with
-// the leader-election Lease is away for 65 s, while every reflector, host and
-// controller process is healthy, and the hosts lose every entry until it is back.
-// With a second replica too: no one can take the Lease. Once a change closes the
-// gap, turn the test around: the host must keep every entry throughout.
+// Shorter times than an installation's, in the same order: the reflectors drop a
+// lost leader's routes about 10 s after its API went.
+const (
+	outageLease   = 6 * time.Second // the leader stops 4 s after its last renewal
+	outageRestart = 5               // seconds
+	outageAway    = 20 * time.Second
+)
+
+// logBuffer keeps a replica's log.
+type logBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) has(s string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Contains(l.b.String(), s)
+}
+
+// outage is a fabric of two reflectors, controller replicas and one host.
+type outage struct {
+	ns, health string
+	locals     []string
+	rrs        []string
+	grants     []*runtimev1alpha1.NetworkAttachment
+	// want are the host's entries, macs those of the grants.
+	want map[string]string
+	macs []string
+	vni  uint32
+	dp   *dataplane.Fake
+}
+
+func newOutage(t *testing.T, replicas int) *outage {
+	t.Helper()
+	o := &outage{ns: newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"}), want: map[string]string{},
+		health: net.JoinHostPort("127.0.0.1", fmt.Sprint(bgptest.FreePort(t)))}
+	for range replicas {
+		o.locals = append(o.locals, bgptest.Loopback(t))
+	}
+	for range 2 {
+		addr := net.JoinHostPort(bgptest.Loopback(t), fmt.Sprint(bgptest.FreePort(t)))
+		bgptest.RRAt(t, 0, addr, o.locals...)
+		o.rrs = append(o.rrs, addr)
+	}
+	must(t, central.Client.Create(t.Context(), &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: o.ns, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
+	return o
+}
+
+// controller runs replica i, and starts it again when it ends, as Kubernetes does.
+// Replica 0 serves its probes at o.health.
+func (o *outage) controller(t *testing.T, i int, cfg *rest.Config) *logBuffer {
+	t.Helper()
+	log, dir := &logBuffer{}, t.TempDir()
+	opts := controller.Options{
+		Config: cfg, VNIs: controller.VNIRange{First: 1000, Last: 1099}, Namespace: o.ns, RuntimeEndpoint: "unix://" + dir + "/rt.sock",
+		Speaker:       speaker.Config{RouterID: o.locals[i], LocalAddress: o.locals[i], RRs: o.rrs, GracefulRestartTime: outageRestart},
+		LeaseDuration: outageLease, ResyncInterval: time.Second, Log: slog.New(slog.NewTextHandler(log, nil)),
+	}
+	if i == 0 {
+		opts.HealthProbeBindAddress = o.health
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			_, _ = fmt.Fprintf(log, "ended: %v\n", controller.Run(ctx, opts))
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		if t.Failed() {
+			t.Logf("replica %d:\n%s", i, log.b.String())
+		}
+	})
+	return log
+}
+
+// add gives the fabric another VM.
+func (o *outage) add(t *testing.T, name string) {
+	t.Helper()
+	na := grant(t, o.ns, name, 1, runtimev1alpha1.GrantModeActive)
+	o.grants = append(o.grants, na)
+	x := readyContext(t, na)
+	bind(t, na, "192.0.2.1", x.MAC)
+	o.want[x.MAC], o.vni, o.macs = "192.0.2.1", x.VNI, append(o.macs, x.MAC)
+}
+
+func (o *outage) have() map[string]string {
+	f, _ := o.dp.ReadFDB(o.vni)
+	return f.Unicast
+}
+
+// reaches waits until the host has every entry, and no other.
+func (o *outage) reaches(t *testing.T) {
+	t.Helper()
+	eventually(t, "every entry", func() bool { return maps.Equal(o.have(), o.want) })
+}
+
+// keepsUntil waits for done, while the host must have every entry all the time.
+func (o *outage) keepsUntil(t *testing.T, what string, within time.Duration, done func() bool) {
+	t.Helper()
+	for start := time.Now(); !done(); time.Sleep(20 * time.Millisecond) {
+		have := o.have()
+		for mac, node := range o.want {
+			if have[mac] != node {
+				t.Fatalf("%v into waiting for %s the host has %v, want %v", time.Since(start), what, have, o.want)
+			}
+		}
+		if time.Since(start) > within {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// TestAnAPIOutage: the API server with the leader-election Lease is away for much
+// longer than the Lease and the graceful-restart time, while every reflector, host
+// and controller process is healthy. The hosts lose no entry, and once the API is
+// back the fabric changes again: with one replica, the frozen leader leads again.
 func TestAnAPIOutage(t *testing.T) {
-	const away = 65 * time.Second
 	for _, replicas := range []int{1, 2} {
 		t.Run(fmt.Sprintf("replicas=%d", replicas), func(t *testing.T) {
-			ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
+			o := newOutage(t, replicas)
 			api, cfg := startAPILink(t, provider)
-			var locals, rrs []string
-			for range replicas {
-				locals = append(locals, bgptest.Loopback(t))
-			}
-			for range 2 {
-				addr := net.JoinHostPort(bgptest.Loopback(t), fmt.Sprint(bgptest.FreePort(t)))
-				bgptest.RRAt(t, 0, addr, locals...)
-				rrs = append(rrs, addr)
-			}
-			start := time.Now()
-			var mu sync.Mutex
-			say := func(format string, args ...any) {
-				mu.Lock()
-				defer mu.Unlock()
-				t.Logf("%7.1f s  %s", time.Since(start).Seconds(), fmt.Sprintf(format, args...))
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			var wg sync.WaitGroup
-			t.Cleanup(func() { cancel(); wg.Wait() })
-			for i, local := range locals {
-				wg.Go(func() {
-					for ctx.Err() == nil { // Kubernetes starts it again
-						began := time.Now()
-						err := controller.Run(ctx, controller.Options{
-							Config: cfg, VNIs: controller.VNIRange{First: 1000, Last: 1099}, Namespace: ns,
-							RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
-							Speaker:         speaker.Config{RouterID: local, LocalAddress: local, RRs: rrs},
-						})
-						if ctx.Err() == nil && time.Since(began) > 3*time.Second {
-							say("replica %d exits: %.150v", i, err)
-						}
-						select {
-						case <-ctx.Done():
-						case <-time.After(time.Second):
-						}
-					}
-				})
-			}
-
-			c := central.Client
-			must(t, c.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "blue"}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
-			want, vni := map[string]string{}, uint32(0)
-			var grants []*runtimev1alpha1.NetworkAttachment
+			first := o.controller(t, 0, cfg)
 			for i := range 5 {
-				na := grant(t, ns, fmt.Sprintf("out%d-%d", replicas, i), 1, runtimev1alpha1.GrantModeActive)
-				grants = append(grants, na)
-				x := readyContext(t, na)
-				bind(t, na, "192.0.2.1", x.MAC)
-				want[x.MAC], vni = "192.0.2.1", x.VNI
+				o.add(t, fmt.Sprintf("out%d-%d", replicas, i))
 			}
-			dp := startAgent(t, vni, rrs)
-			have := func() map[string]string { f, _ := dp.ReadFDB(vni); return f.Unicast }
-			defer func() {
-				if t.Failed() {
-					t.Logf("the host has %v, want %v", have(), want)
-				}
-			}()
-			eventually(t, "every entry", func() bool { return maps.Equal(have(), want) })
-			time.Sleep(12 * time.Second) // a Lease renewal and a repair
+			logs := []*logBuffer{first}
+			for i := 1; i < replicas; i++ {
+				logs = append(logs, o.controller(t, i, cfg))
+			}
+			o.dp = startAgent(t, o.vni, o.rrs)
+			o.reaches(t)
 
-			mu.Lock()
-			start = time.Now()
-			mu.Unlock()
-			say("the API goes; the host has %d entries", len(have()))
+			gone := time.Now()
 			api.down()
-			watch := func(until time.Duration, done func(int) bool) {
-				last := len(want)
-				for time.Since(start) < until {
-					if n := len(have()); n != last {
-						say("the host has %d of %d entries", n, len(want))
-						last = n
-					}
-					if done(last) {
-						return
-					}
-					time.Sleep(20 * time.Millisecond)
+			o.keepsUntil(t, "the end of the outage", 2*outageAway, func() bool {
+				res, err := http.Get("http://" + o.health + "/healthz")
+				must(t, err)
+				_ = res.Body.Close()
+				if res.StatusCode != http.StatusOK {
+					t.Fatalf("/healthz: %s: the kubelet restarts the leader", res.Status)
 				}
+				return time.Since(gone) > outageAway
+			})
+			if !first.has("reason=Frozen") {
+				t.Fatal("the leader did not freeze")
 			}
-			watch(away, func(int) bool { return false })
-			lost := len(have()) == 0
-			say("the API is back")
 			api.up(t)
-			watch(away+90*time.Second, func(int) bool { return maps.Equal(have(), want) })
-			if !maps.Equal(have(), want) {
-				t.Fatalf("the host has %v, want %v", have(), want)
-			}
-			if !lost {
-				t.Fatal("the host kept entries: is the known gap closed? Then this test and docs/operations.md must say so")
-			}
-			releaseGrants(t, ns, grants)
+			back := time.Now()
+			o.keepsUntil(t, "a leader", 60*time.Second, func() bool {
+				for _, l := range logs {
+					if l.has("leaderToken=2") {
+						return true
+					}
+				}
+				return false
+			})
+			// Longer than anything of the frozen leader stays at a reflector.
+			led := time.Now()
+			t.Logf("a leader %v after the API is back", led.Sub(back))
+			o.keepsUntil(t, "the old copies' end", time.Minute, func() bool { return time.Since(led) > (outageRestart+3)*time.Second })
+			o.add(t, fmt.Sprintf("out%d-new", replicas))
+			o.reaches(t)
+			releaseGrants(t, o.ns, o.grants)
 		})
 	}
+}
+
+// TestATakeoverFromAFrozenLeader: only the leader is cut off from the API server.
+// It freezes, another replica takes over and fences a VM. While the frozen one's
+// routes are at the reflectors, the Fence is not enforced; the frozen one sees the
+// new leader's routes and lets go. The other VMs' entries stay throughout.
+func TestATakeoverFromAFrozenLeader(t *testing.T) {
+	o := newOutage(t, 2)
+	api, cfg := startAPILink(t, provider)
+	old := o.controller(t, 0, cfg)
+	for i := range 3 {
+		o.add(t, fmt.Sprintf("over-%d", i))
+	}
+	o.dp = startAgent(t, o.vni, o.rrs)
+	o.reaches(t)
+	next := o.controller(t, 1, provider)
+
+	api.down()
+	o.keepsUntil(t, "the takeover", 60*time.Second, func() bool { return next.has("leaderToken=2") })
+	if !old.has("reason=Frozen") || old.has("ended:") {
+		t.Fatal("the old leader is not frozen while the new one takes over")
+	}
+	fenced := o.macs[0]
+	delete(o.want, fenced)
+	f := createFence(t, o.ns, "over-0", 1, runtimev1alpha1.FenceReasonHostLost, "192.0.2.1")
+	started := time.Now()
+	o.keepsUntil(t, "the Fence", 60*time.Second, func() bool {
+		must(t, central.Client.Get(t.Context(), client.ObjectKeyFromObject(f), f))
+		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
+		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
+	})
+	if !old.has("a route reflector has the routes of another controller") {
+		t.Fatal("the Fence was enforced before the frozen leader let go")
+	}
+	t.Logf("the Fence was enforced after %v", time.Since(started))
+	for deadline := time.Now().Add(2 * time.Second); o.have()[fenced] != ""; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("2 s after the Fence was enforced the host still has the fenced VM's entry")
+		}
+	}
+	end := time.Now()
+	o.keepsUntil(t, "the old copies' end", time.Minute, func() bool { return time.Since(end) > (outageRestart+3)*time.Second })
+	o.reaches(t)
+	releaseGrants(t, o.ns, o.grants)
 }

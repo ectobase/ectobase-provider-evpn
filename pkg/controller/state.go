@@ -147,15 +147,16 @@ func (standby) NeedLeaderElection() bool { return false }
 func (s standby) Start(ctx context.Context) error {
 	t := time.NewTicker(standbyInterval)
 	defer t.Stop()
-	for !s.l.started.Load() {
-		s.compare(ctx)
+	for {
+		if s.l.leading() != nil {
+			s.compare(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-t.C:
 		}
 	}
-	return nil
 }
 
 // compare reports whether the leader serves this replica's cells, or cannot

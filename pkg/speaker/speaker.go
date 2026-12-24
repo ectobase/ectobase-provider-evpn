@@ -494,11 +494,26 @@ func (sp *Speaker) Watch(ctx context.Context, fn func()) error {
 // Abandon stops the speaker as a process exit would: its sessions drop
 // without a NOTIFICATION, and its peers keep its routes for the
 // graceful-restart time it advertised (until a restarted speaker sends its
-// End-of-RIB). The controller abandons its speaker when it loses its
-// leadership.
+// End-of-RIB). The controller abandons its speaker when it ends, or
+// when another replica leads after it.
 func (sp *Speaker) Abandon() {
 	_ = sp.s.StopBgp(context.Background(), &api.StopBgpRequest{AllowGracefulRestart: true})
 	sp.s.Stop()
+}
+
+// Freeze leaves the sessions as they are, with every route they were sent, and
+// gives no route to a new one: whoever comes back after a break may have missed
+// that another leader withdrew them. The End-of-RIB of the new session ends what
+// the reflector kept of the old one.
+func (sp *Speaker) Freeze(ctx context.Context) error {
+	for _, p := range sp.peers {
+		if err := sp.s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: &api.PolicyAssignment{
+			Name: p.GetConf().GetNeighborAddress(), Direction: api.PolicyDirection_POLICY_DIRECTION_EXPORT, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+		}}); err != nil {
+			return fmt.Errorf("speaker: freezing the session with route reflector %s: %w", p.GetConf().GetNeighborAddress(), err)
+		}
+	}
+	return nil
 }
 
 // Close stops the speaker. It sends its peers a NOTIFICATION: they drop

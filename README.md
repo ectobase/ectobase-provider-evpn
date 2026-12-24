@@ -7,6 +7,10 @@ DHCP. Machines on one Network reach each other across hosts, keep their
 MAC and IPv4 address through a live migration, and are cut off the fabric
 by a Fence without the lost host's help.
 
+This is a simple reference dataplane. While its state API is away, the hosts
+keep the fabric as it was. A production dataplane would keep a state of its own
+at the edge, as OVN does, and reconcile a proper diff once central is back.
+
 ## Binaries
 
 - **`ectobase-evpn-controller`** runs against central's kube-apiserver.

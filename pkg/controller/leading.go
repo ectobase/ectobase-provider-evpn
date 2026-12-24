@@ -13,19 +13,19 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 )
 
-// Leader-election timings, as controller-runtime's defaults, set
-// explicitly: leading compares with RenewDeadline.
-const (
-	LeaseDuration = 15 * time.Second
-	RenewDeadline = 10 * time.Second
-	RetryPeriod   = 2 * time.Second
-)
+// LeaseDuration is the default of Options.LeaseDuration. The renew deadline and
+// the retry period follow from it (10 s and 2 s): these are controller-runtime's
+// defaults.
+const LeaseDuration = 15 * time.Second
+
+func renewDeadline(lease time.Duration) time.Duration { return lease * 2 / 3 }
+func retryPeriod(lease time.Duration) time.Duration   { return lease * 2 / 15 }
 
 // renewLock is the elector's lock, which notes when the last successful
 // write of the Lease with this process as holder began. Another candidate
-// takes the Lease over only LeaseDuration after it observed that write,
+// takes the Lease over only the lease duration after it observed that write,
 // which it cannot observe before the write began: so while less than
-// RenewDeadline (< LeaseDuration) has passed since then, no one else
+// the renew deadline (< the lease duration) has passed since then, no one else
 // leads, whatever happened meanwhile (a pause included).
 //
 // "Passed" is measured on two clocks, and both must be under the
@@ -48,10 +48,31 @@ type renewLock struct {
 	mu            sync.Mutex
 	lastRenew     time.Time
 	lastRenewWall time.Time
+	// other is the holder the Lease was last read with, if not this process.
+	other string
 }
 
-func newRenewLock(inner resourcelock.Interface) *renewLock {
-	return &renewLock{Interface: inner, renewDeadline: RenewDeadline, now: time.Now, wall: func() time.Time { return time.Now().Round(0) }}
+func newRenewLock(inner resourcelock.Interface, deadline time.Duration) *renewLock {
+	return &renewLock{Interface: inner, renewDeadline: deadline, now: time.Now, wall: func() time.Time { return time.Now().Round(0) }}
+}
+
+func (l *renewLock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
+	r, raw, err := l.Interface.Get(ctx)
+	if err == nil {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.other = r.HolderIdentity; l.other == l.Identity() {
+			l.other = ""
+		}
+	}
+	return r, raw, err
+}
+
+// holder is who took the Lease after this process, "" if nobody is known to have.
+func (l *renewLock) holder() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.other
 }
 
 func (l *renewLock) Create(ctx context.Context, ler resourcelock.LeaderElectionRecord) error {
@@ -71,7 +92,7 @@ func (l *renewLock) note(ler resourcelock.LeaderElectionRecord, write func() err
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if ler.HolderIdentity == l.Identity() {
-		l.lastRenew, l.lastRenewWall = began, beganWall
+		l.lastRenew, l.lastRenewWall, l.other = began, beganWall, ""
 	} else {
 		l.lastRenew, l.lastRenewWall = time.Time{}, time.Time{} // released
 	}
