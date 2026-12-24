@@ -90,7 +90,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.StringVar(&v.cellsConfig, "cells-config", "", "File that lists the cells to serve directly (cells: [{name, uid, kubeconfig, hostRanges}]), read once at the start. Every replica needs the same one. Empty: none.")
 	fs.BoolVar(&o.EnableDelegation, "enable-delegation", false, "Let central delegate the network of a Machine to the cell it runs in (eri.ectobase.dev/delegation), which --cells-config needs. Never turn it off again while delegations exist.")
 	fs.StringVar(&c.register, "register", "", "Register this ServiceAccount of central's namespace "+runtimev1alpha1.ProviderNamespace+" as the provider's identity, on the NetworkPlugin "+controller.DefaultPlugin+", and exit. Needs no other flag but --kubeconfig.")
-	fs.StringVar(&v.vnis, "vni-range", "10000-19999", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
+	fs.StringVar(&v.vnis, "vni-range", "10000-65535", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
 	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the ComputeCells whose hosts run the agent.")
 	fs.IntVar(&v.fabricMTU, "fabric-mtu", controller.DefaultFabricMTU, "The underlay's MTU; a Network's MTU is at most 50 less.")
 	fs.StringVar(&o.Namespace, "namespace", controller.DefaultNamespace, "Namespace of the FabricSubjects, the FabricEpoch and the leader-election Lease, in the API server of --state-kubeconfig.")
@@ -186,7 +186,7 @@ func main() { os.Exit(runMain(os.Args[1:])) }
 func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-19999] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--state-kubeconfig=PATH] [--cells-config=PATH] [--enable-delegation] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …\n       ectobase-evpn-controller --register=SERVICEACCOUNT [--kubeconfig=PATH]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-65535] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--state-kubeconfig=PATH] [--cells-config=PATH] [--enable-delegation] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …\n       ectobase-evpn-controller --register=SERVICEACCOUNT [--kubeconfig=PATH]")
 		return 0
 	}
 	if err != nil {

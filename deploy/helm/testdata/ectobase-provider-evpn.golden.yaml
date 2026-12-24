@@ -452,7 +452,7 @@ spec:
             - "--rr=172.18.0.2"
             - "--runtime-endpoint=unix:///run/ectobase/evpn-runtime.sock"
             - "--ttl-security-hops=0"
-            - "--vni-range=10000-19999"
+            - "--vni-range=10000-65535"
           env:
             - name: HOST_IP
               valueFrom:

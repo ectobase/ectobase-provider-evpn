@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -183,8 +184,20 @@ func equalStatus(a, b evpnv1alpha1.NetworkStatus) bool {
 	return true
 }
 
+// startVNI is where the search for the Network's VNI starts: a VNI of the
+// range drawn from its UID, and so the same after a restart and for every
+// replica. Were it the lowest free one, the next new Network would get the VNI
+// that was freed last, and with it the bridge on a host that was cut off and
+// still runs a Machine of the Network before it.
+func (r *NetworkReconciler) startVNI(n *evpnv1alpha1.Network) int32 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(n.UID))
+	return r.VNIs.First + int32(h.Sum64()%uint64(r.VNIs.Last-r.VNIs.First+1))
+}
+
 // allocate returns the VNI the Network holds a claim of, or claims the
-// lowest VNI of the range no Network claims; 0 when every one is claimed.
+// first VNI from startVNI on, round the range, that no Network claims; 0 when
+// every one is claimed.
 // The claims (uncached) make the VNIs unique however many controller
 // replicas allocate at once: a claim another Network holds is skipped for
 // the next VNI. When none is free, the claims whose Network is gone are
@@ -202,12 +215,15 @@ func (r *NetworkReconciler) allocate(ctx context.Context, n *evpnv1alpha1.Networ
 			}
 			taken[c.Spec.VNI] = true
 		}
-		for v := r.VNIs.First; v <= r.VNIs.Last; v++ {
-			if taken[v] {
-				continue
+		v := r.startVNI(n)
+		for range r.VNIs.Last - r.VNIs.First + 1 {
+			if !taken[v] {
+				if held, err := r.claim(ctx, n, v); err != nil || held {
+					return v, err
+				}
 			}
-			if held, err := r.claim(ctx, n, v); err != nil || held {
-				return v, err
+			if v++; v > r.VNIs.Last {
+				v = r.VNIs.First
 			}
 		}
 		if attempt > 0 {

@@ -475,8 +475,22 @@ through, and no NAT rule may rewrite it.
   - up to 65535, the route target is two-octet-AS-specific;
   - above 65535, it is four-octet-AS-specific (the 16-bit VNI still fits).
 - **VNI range.** The controller's `--vni-range FIRST-LAST` (default
-  10000–19999) must be within 1–65535. A type-1 route distinguisher
-  carries the VNI in 16 bits.
+  10000–65535) must be within 1–65535. A type-1 route distinguisher
+  carries the VNI in 16 bits, so VXLAN's 16 million are not to be had.
+  - Give the fabric as many VNIs as you can. A large range costs nothing.
+    Leave out those that something else on the underlay uses.
+  - The VNI of a deleted Network is free at once. The search for a new
+    Network's VNI starts at a place drawn from the Network's UID, so the
+    next Network hardly ever gets the VNI freed last: about once in as many
+    Networks as the range has VNIs, more often the fuller the range is.
+    Nothing forbids it. It matters while a host that was cut off still runs
+    a fenced Machine of the deleted Network: a Network with the same VNI
+    then shares the bridge with it on that host. The old Machine can learn
+    the new Network's addresses there by ARP, though its frames still reach
+    no other host.
+  - In a small range VNIs come back soon: with 10 VNIs, the next Network
+    gets the one freed last at least one time in ten, and always if no
+    other is free.
 - **Reflectors.** Set `--rr IP[:port]` on the controller and on every
   agent, once per reflector.
 - **Originators.** Set the reflector's `--originator IP`, which is

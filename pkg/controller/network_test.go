@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -189,7 +190,7 @@ func TestAVNIIsClaimedAndFreedWithItsNetwork(t *testing.T) {
 // whatever the Networks' status shows: the claims are the apiserver's
 // record, which two controller replicas share.
 func TestAClaimedVNIIsSkipped(t *testing.T) {
-	c := runNetworks(t, VNIRange{First: 600, Last: 699})
+	c := runNetworks(t, VNIRange{First: 600, Last: 601})
 	ns := kubetest.Namespace(t, c)
 	taken := &evpnv1alpha1.NetworkVNIClaim{ObjectMeta: metav1.ObjectMeta{Name: evpnv1alpha1.VNIClaimName(600)},
 		Spec: evpnv1alpha1.NetworkVNIClaimSpec{VNI: 600, Network: evpnv1alpha1.NetworkReference{Namespace: "elsewhere", Name: "red", UID: "red-uid"}}}
@@ -199,6 +200,65 @@ func TestAClaimedVNIIsSkipped(t *testing.T) {
 	newNetwork(t, c, ns, "blue", "10.10.0.0/24")
 	if n := waitNetwork(t, c, ns, "blue", "Ready", ready); n.Status.VNI != 601 {
 		t.Fatalf("VNI %d, want 601: 600 is claimed", n.Status.VNI)
+	}
+}
+
+// TestAFreedVNIIsNotTheNextOne: the VNI that a deleted Network frees is not the
+// one the next Network gets, neither from the same controller nor after a
+// restart, which starts with nothing but the claims; and a Network that lost its
+// answer finds its claim again. The UIDs are fixed, as they decide.
+func TestAFreedVNIIsNotTheNextOne(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	ctx := context.Background()
+	start := func() *NetworkReconciler {
+		return &NetworkReconciler{Client: c, Reader: c, VNIs: VNIRange{First: 10000, Last: 65535}}
+	}
+	network := func(i int) *evpnv1alpha1.Network {
+		uid := fmt.Sprintf("5a0c1f5e-3d0b-4c55-9d3a-%012x", i)
+		return &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "tenants", Name: fmt.Sprintf("n%d", i), UID: types.UID(uid)}}
+	}
+	r := start()
+	freed := map[int32]int{}
+	for i := range 100 {
+		if i%10 == 9 {
+			r = start()
+		}
+		n := network(i)
+		vni, err := r.allocate(ctx, n)
+		if err != nil || vni < r.VNIs.First || vni > r.VNIs.Last {
+			t.Fatalf("network %d: VNI %d, %v", i, vni, err)
+		}
+		if before, ok := freed[vni]; ok {
+			t.Fatalf("network %d got VNI %d, which network %d freed", i, vni, before)
+		}
+		if again, err := start().allocate(ctx, n); err != nil || again != vni {
+			t.Fatalf("network %d: VNI %d after a restart (%v), want its %d", i, again, err, vni)
+		}
+		if err := c.Delete(ctx, vniClaim(t, c, vni)); err != nil {
+			t.Fatal(err)
+		}
+		freed[vni] = i
+	}
+}
+
+// TestTheSearchForAVNIGoesRoundTheRange: from any start every free VNI of the
+// range is found, and none outside of it.
+func TestTheSearchForAVNIGoesRoundTheRange(t *testing.T) {
+	c, _ := kubetest.Start(t)
+	r := &NetworkReconciler{Client: c, Reader: c, VNIs: VNIRange{First: 1100, Last: 1106}}
+	got, starts := map[int32]bool{}, map[int32]bool{}
+	for i := range 7 {
+		n := &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "tenants", Name: fmt.Sprintf("r%d", i), UID: types.UID(fmt.Sprintf("round-%d", i))}}
+		starts[r.startVNI(n)] = true
+		// Kept: a claim of a Network that is gone would be reaped.
+		vni, err := r.allocate(context.Background(), n)
+		if err != nil || vni < 1100 || vni > 1106 || got[vni] {
+			t.Fatalf("network %d: VNI %d (%v), after %v", i, vni, err, got)
+		}
+		got[vni] = true
+	}
+	if len(starts) == 1 || len(starts) == 7 {
+		t.Fatalf("the starts are %v: want some that are taken", starts)
 	}
 }
 

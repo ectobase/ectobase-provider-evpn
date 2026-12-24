@@ -110,7 +110,7 @@ controller:
     rr: []  # required: the reflectors, IP or IP:port
     runtime-endpoint: unix:///run/ectobase/evpn-runtime.sock
     ttl-security-hops: 0
-    vni-range: 10000-19999
+    vni-range: 10000-65535
   extraArgs: []
   resources:
     requests: {cpu: 100m, memory: 128Mi}
