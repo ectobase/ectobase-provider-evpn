@@ -219,6 +219,68 @@ func TestOnlyRoutedSendersAreTaken(t *testing.T) {
 	wantReaches(t, here, peer, true, "the holder on the peer's host")
 }
 
+// TestAFencedSenderLeavesItsNeighbours: two guests ran on a host that is lost. Once
+// the route of one is withdrawn, its frames are dropped, while the other, at the
+// same VTEP, is heard and sent to as before, until its own route goes.
+func TestAFencedSenderLeavesItsNeighbours(t *testing.T) {
+	userns.Require(t)
+	hosts := fabricOf(t, 2)
+	lostHost, peerHost := hosts[0], hosts[1]
+	fenced := addGuest(t, lostHost.pid, 100, "fenced", "02:ec:00:00:00:01", "10.1.0.5", true)
+	stays := addGuest(t, lostHost.pid, 100, "stays", "02:ec:00:00:00:03", "10.1.0.7", true)
+	peer := addGuest(t, peerHost.pid, 100, "peer", "02:ec:00:00:00:02", "10.1.0.6", true)
+	locals := []Local{{MAC: peer.mac, Tap: "peer", Active: true, Epoch: 1}}
+	all := []routes.Route{floods(lostHost), floods(peerHost), macip(peer, peerHost, 1), macip(stays, lostHost, 1)}
+	// The lost host never hears of anything after this.
+	lostHost.program(t, []Local{{MAC: fenced.mac, Tap: "fenced", Active: true, Epoch: 1}, {MAC: stays.mac, Tap: "stays", Active: true, Epoch: 1}}, all...)
+	peerHost.program(t, locals, append(all, macip(fenced, lostHost, 1))...)
+	wantReaches(t, fenced, peer, true, "before the Fence")
+
+	peerHost.program(t, locals, all...)
+	wantReaches(t, fenced, peer, false, "fenced")
+	wantReaches(t, stays, peer, true, "its neighbour fenced")
+	if unicast, _ := reaches(t, peer, stays); !unicast {
+		t.Error("the fenced guest's neighbour is not sent to any more")
+	}
+
+	peerHost.program(t, locals, floods(peerHost), macip(peer, peerHost, 1))
+	wantReaches(t, stays, peer, false, "fenced too")
+}
+
+// TestAReturnedHostBeforeItsDetach: a host is back and follows the fabric, with an
+// attachment that ended while it was away and is not detached yet; its MAC has a
+// new holder elsewhere, at a lower epoch. Until the Detach the host's own guests
+// go on with the old one and do not hear the new (a known gap); the other hosts
+// never hear the old one. Once its tap is gone, nothing of it is left.
+func TestAReturnedHostBeforeItsDetach(t *testing.T) {
+	userns.Require(t)
+	hosts := fabricOf(t, 2)
+	back, newHost := hosts[0], hosts[1]
+	const mac, ip = "02:ec:00:00:00:01", "10.1.0.5"
+	old := addGuest(t, back.pid, 100, "old", mac, ip, true)
+	beside := addGuest(t, back.pid, 100, "beside", "02:ec:00:00:00:03", "10.1.0.7", true)
+	next := addGuest(t, newHost.pid, 100, "new", mac, ip, true)
+	peer := addGuest(t, newHost.pid, 100, "peer", "02:ec:00:00:00:02", "10.1.0.6", true)
+	all := []routes.Route{floods(back), floods(newHost), macip(beside, back, 1), macip(next, newHost, 1), macip(peer, newHost, 1)}
+	here := []Local{{MAC: beside.mac, Tap: "beside", Active: true, Epoch: 1}}
+	newHost.program(t, []Local{{MAC: mac, Tap: "new", Active: true, Epoch: 1}, {MAC: peer.mac, Tap: "peer", Active: true, Epoch: 1}}, all...)
+	back.program(t, append(here, Local{MAC: mac, Tap: "old", Active: true, Epoch: 5}), all...)
+	wantReaches(t, old, beside, true, "not detached")
+	wantReaches(t, next, beside, false, "the old one not detached")
+	wantReaches(t, old, peer, false, "not detached, to another host")
+
+	in(t, back.pid, func() {
+		tap, err := netlink.LinkByName("old")
+		must(t, err)
+		must(t, netlink.LinkDel(tap))
+	})
+	back.program(t, here, all...)
+	wantReaches(t, next, beside, true, "the old one detached")
+	if unicast, _ := reaches(t, beside, next); !unicast {
+		t.Error("the returned host's guests do not reach the MAC's new holder after the Detach")
+	}
+}
+
 // TestLearnedEntriesDecideNothing: what the VXLAN device learned from a
 // sender without a route (the check needs its learning) is not reported as
 // the agent's, takes none of a guest's frames, and gives way to the static

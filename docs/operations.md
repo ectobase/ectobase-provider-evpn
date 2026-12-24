@@ -197,8 +197,8 @@ Two deployment models are supported. Either one is valid for each part:
      socket belongs in that directory (the controller's
      `--runtime-endpoint` is elsewhere);
    - make the computelet's `--storage-address` include the
-     `--vtep-address` (see [Address fencing](#address-fencing)): the
-     backend refuses the host's interfaces otherwise. By default the
+     `--vtep-address` (see [Fencing a lost host](#fencing-a-lost-host)):
+     the backend refuses the host's interfaces otherwise. By default the
      computelet reports every global unicast address of the host, which
      includes it;
    - keep the host's DHCP client and network manager away from `ecto*`,
@@ -227,11 +227,11 @@ Two deployment models are supported. Either one is valid for each part:
    ```
 
    The class needs nothing said about fencing: central requires of a
-   class's plugin, by default, that it cuts off a lost host by its
-   addresses, and evpn declares that it does. The backend's Identity has
-   the capability `eri.ectobase.dev/address-fencing`, and the
-   NetworkPlugin's `status.capabilities` shows `address-fencing` (see
-   [Address fencing](#address-fencing) for what it covers).
+   class's plugin, by default, that its Fence cuts off a lost host, and evpn
+   declares that it does. The backend's Identity has the capability
+   `eri.ectobase.dev/subject-fencing`, and the NetworkPlugin's
+   `status.capabilities` shows `subject-fencing` (see
+   [Fencing a lost host](#fencing-a-lost-host) for what it covers).
 
    Every agent advertises the plugin `evpn.ectobase.dev` through its
    Identity, with the attribute `evpn.ectobase.dev/fabric=<its --fabric>`
@@ -244,9 +244,8 @@ Two deployment models are supported. Either one is valid for each part:
 Upgrade in this order:
 
 1. **CRDs** (`config/crd/bases`), first: newer controllers write fields
-   older CRDs would prune (a lease's `spec.machine`, a FabricSubject's
-   `addressFences` and their `baseEpoch`, a `FabricEpoch`'s `cells`). With
-   `--state-kubeconfig`, in both API servers.
+   older CRDs would prune (a lease's `spec.machine`, a `FabricEpoch`'s
+   `cells`). With `--state-kubeconfig`, in both API servers.
 2. **RBAC** (`deploy/rbac`), with the CRDs: a newer controller may need
    more.
 3. **Controllers.** Replace the replicas one at a time. Every new leader
@@ -255,6 +254,12 @@ Upgrade in this order:
    keep the old leader's routes for its graceful-restart time meanwhile.
    Once a Machine is delegated to a cell, never go back to a version
    without delegation: it would take calls that the record refuses.
+   Before the first controller that declares `subject-fencing`, upgrade every
+   agent to one with the [source check](#who-may-send): a host without it goes
+   on taking a fenced holder's frames. Core has to know the capability too, or
+   it reports every host not ready. That controller has no
+   `--address-fence-duration`: remove the flag. The address fences a
+   FabricSubject has are dropped, and what they held back is routed again.
 4. **Reflectors, one at a time.** Wait until the restarted one has its
    sessions back (its clients are synced through the other meanwhile;
    with followers it may withhold updates for `--deferral-time`).
@@ -507,7 +512,6 @@ The binaries default to none; the Helm chart sets both by default
 | `--deferral-time` | reflector | 30 s | The longest the reflector waits for its originators after a start. |
 | `--resync-interval` | controller | 10 s | How often grants are committed again, the subjects looked at again (through the informer) and the routes synced. The hosts are assessed at least every 10 s too. |
 | `--collect-interval` | controller | 1 min | How often leases without grants are checked against their Machines, and the FabricSubjects of gone Machines deleted. |
-| `--address-fence-duration` | controller | 3 h | The longest an address fence cuts off other Machines' attachments (see [Address fencing](#address-fencing)). |
 
 The leader-election timings are controller-runtime's defaults, set
 explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
@@ -545,8 +549,8 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
   - the next hop of the host's routes;
   - the VTEP of every binding (below).
 
-  It also has to be among the addresses the host's computelet reports,
-  for address fencing (below).
+  It also has to be among the addresses the host's computelet reports: a
+  Commit that names another VTEP is refused.
 
   An attachment keeps its node for its whole life, so the agent refuses
   to start with another `--vtep-address` while `node.json` has
@@ -592,7 +596,6 @@ ready (the HostProviderStatus objects, condition `Ready`):
 
 | Reason | Meaning |
 |---|---|
-| `OutstandingHostFence` | An address fence cuts off one of the host's addresses (below). The message names it, and when it ends at the latest. |
 | `ProviderUnavailable` | No route reflector is connected to the controller: no host is ready. Running attachments go on (see [Failure behaviour](#failure-behaviour)). |
 | `NoHostAddress` | The host reports no IPv4 address, so nothing says which VTEP is its. |
 
@@ -600,10 +603,13 @@ A report does not say whether the host's own agent runs or has its
 sessions: core learns from the host whether the agent answers, and the
 agent logs the rest.
 
-Every report declares the exclusion guarantee, whose extent is the next
-section's. Its fence integrity is unhealthy, with an incident
-`undecodable-<name>`, while a stored FabricSubject cannot be decoded: the
-address fences in it are not enforced.
+A lost host that is back is ready at once: a Fence leaves nothing on the host
+that would have to end.
+
+Every report declares the exclusion guarantee, whose extent is the section
+[Fencing a lost host](#fencing-a-lost-host). Its fence integrity is
+unhealthy, with an incident `undecodable-<name>`, while a stored FabricSubject
+cannot be decoded: what that one fences is unknown.
 
 A cell that is served directly gets reports of its own hosts only, and its
 incident is `undecodable-subject`: which one is central's to know.
@@ -662,9 +668,11 @@ only `get` on `fabricepochs`.
     and logs `not serving yet`.
 - **Back it up, and never restore an old copy while Machines are
   delegated**, nor delete a FabricSubject: the record is what keeps a
-  fenced epoch out. A subject whose record is gone refuses its cell
-  (`NOT_DELEGATED`). For the same reason a FabricSubject that was ever
-  delegated is never collected: it stays, small, after its Machine is gone.
+  fenced epoch out. An old copy also brings back the routes of holders fenced
+  since then, each until core commits a later epoch of its Machine. A subject
+  whose record is gone refuses its cell (`NOT_DELEGATED`). For the same reason a
+  FabricSubject that was ever delegated is never collected: it stays, small,
+  after its Machine is gone.
 - **One state API per fabric.** Two installations with different ones on the
   same fabric do not know each other's fences.
 
@@ -683,65 +691,46 @@ collected. No new Network, lease or delegation is made.
 
 **What a cell cannot do.** Its Commit must name a host, by name and UID, that
 was assessed for that cell, and one of that host's addresses as the VTEP.
-Its Unfence ends only address fences its own Fences set. Errors to a cell
-name no other subject. A subject is one object of the state API, so a cell's
-calls stop growing it early, and central's Fence always fits: a Commit is
-refused (`RESOURCE_EXHAUSTED`) once the subject has 256 KiB, a Fence with
-host addresses and the Withdraw of an attachment that was never committed at
-512 KiB. A Fence without addresses, or the Withdraw of a committed
-attachment, is never refused for its size. One Fence takes at most 64 host
-addresses; of central's with more, 64 are cut off, the subject's own VTEPs
-first.
+Errors to a cell name no other subject. A subject is one object of the state
+API, so a cell's calls stop growing it early, and central's Fence always fits:
+a Commit is refused (`RESOURCE_EXHAUSTED`) once the subject has 256 KiB, and
+the Withdraw of an attachment that was never committed at 512 KiB. A Fence, or
+the Withdraw of a committed attachment, is never refused for its size.
 
-### Address fencing
+### Fencing a lost host
 
-A Fence for a lost host carries core's Host addresses (`host_addresses`).
-These come from the computelet's `--storage-address`. The backend records an
-address fence of each address in the fenced Machine's FabricSubject
-(`spec.addressFences`: the node, the fenced epoch, the time of its first
-Fence). While one stands for a node, every attachment on that node, of
-every Machine, not only the fenced one, is cut off: its routes are not
-originated.
+Core fences a lost host's Machines one by one. A Fence withdraws the routes of
+its Machine's interface up to the fenced epoch, for good, on whatever host they
+lead to. It needs no address of the host, and nothing the lost host would have
+to do: hosts never originate routes, and the others take a frame only from the
+VTEP its MAC is routed to (see [Who may send](#who-may-send)). So the fenced
+holder is neither sent to nor heard any more, and its MAC and address are free
+for the Machine's next epoch, or for another Machine.
 
-**A Commit on a cut-off node is accepted and held.** It is stored, and
-core shows the grant `Ready` and committed (`status.committedEpoch`), but
-its route goes out only when the node's last address fence ends, at once
-and without core's help. The alternatives were rejected: `FENCED` would
-hold the grant as `Superseded` for good, and `Unavailable` would leave
-the comeback to core's backoff (up to about 16 min). So a grant that core
-shows committed may be unrouted while its host is fenced: check the
-FabricSubjects' `spec.addressFences` (an entry without `ended`) for the
-host's VTEP.
-
-**Held after a switch-over.** Only a fenced Machine's own next epoch on
-the host ends its address fences. A live migration's target, or a new
-Machine, of a subject that was not fenced, placed on a cut-off host that
-core does not quarantine, is accepted and held like any other attachment
-there: after the switch-over it stays unrouted until the fence ends.
-This can happen after a `CellLost` (its hosts get no `LostAt`, so no
-quarantine) or for a `HostLost` host between the end of core's
-quarantine (3 h from `LostAt`) and the end of the fence (3 h from the
-later Fence). A grant condition that shows the held state (rather than a
-plain `Ready`) is a possible follow-up.
-
-A host loss costs one write per Fence, whatever the number of attachments
-on the host, and a repeated Fence writes nothing and keeps the fence's
-start time.
-
-**How far the cut-off goes.** The lost host's routes are withdrawn, so the
-other hosts drop their entries towards it: no guest elsewhere sends to it
-any more, and its MACs and addresses are free for the recovered Machines.
-It acts on the fabric, not on the host. A lost host that still runs can
-send VXLAN frames to the VTEPs it knows, but the other hosts drop them, as
-their MACs have no route there any more (see [Who may send](#who-may-send));
-its own guests keep reaching each other on it.
+**A Fence touches no other Machine.** The lost host's others keep their routes
+until their own Fence, and if that host still runs, they stay reachable and can
+send. A Machine that core does not fence (its recovery policy is `Manual`, say)
+therefore stays on the fabric for as long as its host has it there. The VTEP
+gets a VNI's flooded frames until its last Machine in that VNI is fenced.
 
 **What Fence OK means for the traffic.** The old holder's routes are
 withdrawn for good, and every host drops its frames as soon as it has
 applied that. OK does not wait for the hosts. A host that has lost its
 reflectors, or whose agent is down, keeps its last state until it is back:
 until then its guests may go on talking to the old holder, and do not hear
-the new one.
+the new one. Within the 30 s after a leader change the old leader's copy of the
+route may outlast OK (see [Leader election](#leader-election)).
+
+**On the old host itself** the fabric cuts nothing off: its guests reach the
+old holder, and each other, over the host's own bridge until the holder is
+detached. The Detach removes the tap, its DHCP server and its entries, and the
+VNI's devices with the last attachment. From then on the host follows the
+MAC's route like any other.
+
+**A host that is back needs no cleanup in the fabric.** It is ready, new epochs
+are committed there at once, and an attachment that was fenced stays fenced: its
+late Commit is refused (`FENCED`). There is no Unfence to wait for and no time
+to run out.
 
 **The computelet's `--storage-address` must list the host's
 `--vtep-address`.** The default does (every global unicast address of the
@@ -749,96 +738,8 @@ host). When it is set, give it once per address, the storage network's and
 the VTEP, for example
 `--storage-address=10.0.1.11 --storage-address=192.0.2.11`, or use one
 address for both. A host that does not list it gets no evpn interface: the
-Commit is refused with a message that names the VTEP and the addresses.
-
-**A Fence that does not name the host.** When none of a Fence's addresses
-is a VTEP the fenced interface may still run on (or none is an IP address),
-the backend withdraws the fenced epochs' own routes, and answers that the
-host was not cut off, and why: `the lost host's addresses (…) do not
-include the VTEP address its interface was committed on (…)`. The entry of
-`evpn.ectobase.dev` in the Fence's status shows it. What follows is
-central's decision:
-
-- the Fence of a lost host (`HostLost`) whose class requires host fencing
-  (the default) is `Failed`, and the Machine's recovery waits;
-- any other is `Enforced`, with the message: a `Manual` one (the operator's
-  order), a `CellLost` one (the operator confirmed the exclusion of the
-  cell), or one of a class with `hostFencing: NotRequired`.
-
-A Fence's addresses (`spec.hostAddresses`) cannot be changed. After a wrong
-`--storage-address`, correcting it helps the next loss, not the Fence that
-waits: the way out of that one is to recover the Machine by hand, once you
-made sure that the host is off. The Fence's message says how (annotate the
-Machine for recovery, then delete the Fence).
-
-The one thing the backend cannot check is an interface it never committed:
-it knows no VTEP of it, and answers as if the host was cut off.
-
-**An address fence is bounded.** It ends:
-
-- **when the host proves alive:** a fenced Machine's next epoch (above its
-  fenced epoch) is committed on the fenced node for the first time (the
-  same Commit repeated, as every resync does, tells nothing). Its binding came from
-  that host's computelet after the Fence, so the host runs (a Commit that
-  names no host tells nothing of one, and ends no fence), and **every**
-  address fence of that node ends at once (log: `a host cut off by an
-  address fence is alive`). This is what happens after a `CellLost`,
-  whose hosts are not quarantined and whose Machines recover back onto
-  them, and after a `HostLost` whose host returns before
-  `--address-fence-duration`; or
-- once that Machine was unfenced **and** has a live attachment above the
-  fenced epoch elsewhere: it recovered to another host and core let its
-  Fence go. Whichever comes last, the Unfence or the next epoch's Commit,
-  ends that Machine's fence; or
-- `--address-fence-duration` (default 3 h, as long as provider-ceph's
-  blocklist entries) after the Fence; a Fence of a later epoch starts the
-  time anew, the same one repeated does not.
-
-An ended fence is kept (marked `ended`), so the same Fence repeated, by a
-retry or by core's re-fencing, cuts nothing off again; a Fence of a later
-epoch starts a new one. It goes with its FabricSubject. A cell's address
-fences are kept apart from central's of the same node (`baseEpoch`, the
-delegation they were set under; 0 is central's): the node is cut off while
-either stands.
-
-**Trust.** The host-alive rule trusts the binding's node: a compromised
-computelet that writes a forged node into a fenced Machine's new-epoch
-binding, and claims that address as its own, can end the address fence of
-another host (see
-[What a compromised host can and cannot do](#what-a-compromised-host-can-and-cannot-do)).
-
-**While the fence stands the host is not ready** (`OutstandingHostFence`),
-so central places nothing with an evpn interface on it. The host-alive
-rule therefore acts only on what was placed there before the report, and
-a fence normally ends by recovery elsewhere or by its duration. In a cell
-with no other host that can take the fenced Machines, the lost host stays
-unusable for evpn, once it is back, until `--address-fence-duration` ends:
-choose it with that in mind.
-
-The node is cut off while any Machine's address fence of it stands. An
-Unfence without a recovery ends nothing: core also unfences when a Fence
-goes because its Machine was deleted, and then the host is no less lost,
-so that Machine's address fence lasts the full duration. The fenced
-Machine's own fenced epochs stay fenced for good. Its FabricSubject is
-kept until its address fences end.
-
-**Machines core does not fence.** A Machine on the lost host whose
-recovery policy is `Manual`, or one whose Fence is still to come, gets no
-Fence of its own, but the address fence of another Machine of that host
-cuts it off all the same: its guest is unreachable over the fabric while
-the fence stands. A `Wait` Machine is fenced, and core holds its Fence
-until an operator acts: its address fence holds every other Machine of
-the host too, up to `--address-fence-duration`. When the host was not
-really lost (a partition that healed), an operator brings such a Machine
-back by:
-
-- recovering such a Machine elsewhere: its next epoch is a new attachment
-  on another host; or
-- recovering the fenced Machines elsewhere and letting their Fences go;
-  or
-- waiting for `--address-fence-duration`.
-
-Meanwhile its grant stays `Ready` and committed, held unrouted.
+Commit is refused with a message that names the VTEP and the addresses. A
+Fence does not use them.
 
 ## RBAC
 
@@ -936,10 +837,8 @@ tenant roles.
   refused (see [Bindings and repeated Attaches](#bindings-and-repeated-attaches));
 - through a compromised computelet, which reports both the bindings and
   the host's addresses: claim another host's VTEP as its own. Its grants'
-  routes then lead to that host, and a fenced Machine's new epoch bound
-  there ends the address fence of that (lost) host (see
-  [Address fencing](#address-fencing)). Nothing but the host's own word
-  says which addresses it has.
+  routes then lead to that host. Nothing but the host's own word says which
+  addresses it has.
 
 **It cannot:**
 
@@ -947,10 +846,10 @@ tenant roles.
 - learn the originators' password;
 - move another host's MAC (the other hosts' entries are static and sticky,
   and what their VXLAN devices learn decides nothing);
-- stay on the fabric after a Fence with its address, unless it forges
-  another host's: its routes go, and the other hosts drop their entries
-  towards it and its frames. It is also never sent unknown unicast, because
-  the VXLAN ports do not flood it.
+- keep a fenced Machine on the fabric, unless it forges the VTEP of the host
+  that has the Machine now: the Machine's route goes, and the other hosts drop
+  their entries for it and its frames. A compromised host is also never sent
+  unknown unicast, because the VXLAN ports do not flood it.
 
 ### Who may send
 
@@ -1175,8 +1074,10 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   hosts.
 - **A Fence during the handover.** A Fence the new leader serves
   withdraws its own routes at once. The stale copy the old leader
-  announced (from another address) stays at the reflectors until those
-  30 s end.
+  announced (from another address) then takes their place at the reflectors
+  until those 30 s end: the hosts go on reaching and hearing the fenced
+  holder. The Machine's next epoch, once it is committed, wins over that copy
+  at every host.
 - **A hypervisor pause that stops both clocks** (until NTP steps the wall
   clock). On waking, the process believes it leads for **less than 10 s**.
   - Its writes in that window are refused once the new leader has
@@ -1226,24 +1127,11 @@ speaker is abandoned without a NOTIFICATION, and the process exits.
   with all its routes, and the reflectors keep the old leader's routes
   until then. The end-to-end test's reflector restart answered 100 of 100
   pings.
-- **A lost host: the address fence.** Core's lifecycle controller issues
-  a Fence with reason `HostLost` and the host's addresses. The backend:
-  - withdraws the fenced epochs' routes for good (an Unfence lets new
-    holders in, never the fenced ones back);
-  - marks every attachment whose node is one of the addresses as
-    cut off, of every Machine: it is not originated (a Commit there is
-    accepted and held), until a fenced Machine's next epoch is committed
-    on the host (it lives), every Machine whose Fence carried the address
-    recovered elsewhere and was unfenced, or `--address-fence-duration`
-    (see [Address fencing](#address-fencing)).
-
-  The other hosts drop their entries towards the lost host within moments
-  (275 ms in the end-to-end test, which keeps a Machine on the lost host
-  that only the address fence cuts off; when the fenced Machine recovered
-  back onto that host, it was back 2.5 s later, its Fence still
-  standing). A host that comes back serves new grants at once: they are
-  held until its address fences end, and the first fenced Machine that
-  recovers there ends them.
+- **A lost host.** Core's lifecycle controller issues a Fence with reason
+  `HostLost` for each of its Machines. The backend withdraws the fenced epochs'
+  routes for good, and the other hosts drop their entries for them within
+  moments (see [Fencing a lost host](#fencing-a-lost-host)). A host that comes
+  back serves new grants at once.
 - **The stale-route filter.** A reflector that dies without a
   NOTIFICATION leaves its routes at the hosts as stale. While another
   session keeps the agent synced, the agent ignores stale paths, so a
@@ -1349,12 +1237,14 @@ The CRD also enforces these rules:
 - **A host's addresses are its own word.** A compromised computelet can
   claim another host's VTEP (see
   [What a compromised host can and cannot do](#what-a-compromised-host-can-and-cannot-do)).
-- **An address fence ends by its duration at the latest**, evidence or
-  not. A host still partitioned and running after it is announced again,
-  if its Machines' grants still stand.
-- **An address fence also cuts off Machines core did not fence** on the
-  lost host, for as long as it lasts (see
-  [Address fencing](#address-fencing)).
+- **Guests on the old host hear a fenced holder until its Detach.** That is
+  so also when the host is back and follows the fabric. If the holder's MAC
+  meanwhile went to another Machine elsewhere, at a lower epoch, that host's
+  guests go on reaching the old one and do not hear the new one: a local
+  attachment at a higher epoch wins over the route. Core has a returned host
+  let go of all it had before it takes new work, which ends this.
+- **Two live hosts with one VTEP address** look the same to every receiver: a
+  fenced holder on one is heard as long as its MAC is routed to the other.
 - **A fixed VTEP.** `--vtep-address` may change only on a host without
   attachments.
 - **Old devices.** Devices made before the ifalias mark existed are not

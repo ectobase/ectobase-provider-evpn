@@ -108,17 +108,16 @@ stored state, and only the leader originates:
   - the epoch as the MAC Mobility sequence number.
 - **Per (VNI, host), a type-3 IMET route.**
 
-A Fence therefore takes effect centrally. It withdraws the fenced epochs'
-routes, and with the host's address it withdraws every route of that host.
-The agents then drop their entries for those routes, and with them whatever
-the old holder still sends: a host takes a frame only from the VTEP its
-source MAC is routed to. OK does not wait for the hosts, and one that has lost
-its reflectors keeps its last state until it is back. A Fence whose addresses
-do not name the host it is about says so rather than pretend.
+A Fence therefore takes effect centrally, and needs no host to be named. It
+withdraws the fenced epochs' routes, of its Machine alone. The agents then drop
+their entries for those routes, and with them whatever the old holder still
+sends: a host takes a frame only from the VTEP its source MAC is routed to. OK
+does not wait for the hosts, and one that has lost its reflectors keeps its
+last state until it is back.
 
 The provider registers itself (the chart's Job names its ServiceAccount on
 the NetworkPlugin `evpn.ectobase.dev`), and tells central which hosts it
-can serve: none without a route reflector, nor one under an address fence.
+can serve: none without a route reflector.
 
 With `--enable-delegation` and `--cells-config` the controller also serves
 cells directly: a cell recovers its Machines on another of its hosts while

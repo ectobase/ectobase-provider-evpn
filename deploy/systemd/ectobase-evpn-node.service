@@ -15,7 +15,7 @@
 # (the evpn.ectobase.dev/fabric attribute network classes select by;
 # default "default"). The computelet's --storage-address (core's Host
 # addresses) must include the --vtep-address: the backend refuses this
-# host's attachments otherwise, and a Fence that does not name it.
+# host's attachments otherwise.
 #
 # Its speaker is receive-only: it originates nothing. When the reflectors
 # authenticate their sessions, give it the same TCP-MD5 password file

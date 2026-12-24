@@ -13,6 +13,7 @@ import (
 	"time"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
@@ -233,5 +234,48 @@ func TestProgramsSoonAfterTheReflectorsEndOfRIB(t *testing.T) {
 		if time.Now().After(end) {
 			t.Fatal("the FDB was not programmed within 1 s of the speaker's sync")
 		}
+	}
+}
+
+// TestDetachLetsGoOfTheMAC: an attachment that ended while its host was away
+// keeps its MAC there until its Detach, also when the MAC has a new holder
+// elsewhere at a lower epoch (a known gap). The Detach leaves nothing of it: no
+// tap, DHCP server or entry, and the MAC is where its route says, after a restart
+// of the agent too.
+func TestDetachLetsGoOfTheMAC(t *testing.T) {
+	ctx, dir, dp := context.Background(), t.TempDir(), dataplane.NewFake()
+	n, d := newNode(t, dir, dp)
+	_, err := n.Attach(ctx, attachReq("old", 5, corev1alpha1.GrantMode_GRANT_MODE_ACTIVE))
+	must(t, err)
+	beside := attachVNI("beside", 7, "m2")
+	withMAC(beside, "02:ec:00:00:00:02")
+	_, err = n.Attach(ctx, beside)
+	must(t, err)
+	next := routes.Route{Kind: routes.MACIP, VNI: 7, Node: "192.0.2.2", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}
+	f := &fabric{synced: true, rs: []routes.Route{next, {Kind: routes.IMET, VNI: 7, Node: next.Node}}}
+	a := &Agent{Node: n, Fabric: f, Dataplane: dp, VTEP: vtep}
+	must(t, a.Reconcile(ctx))
+	if got, _ := dp.ReadFDB(7); got.Ports[gctx.MAC] != TapName("old") || got.Unicast[gctx.MAC] != "" {
+		t.Fatalf("before the Detach: %+v; did the known gap close? Say so in docs/operations.md", got)
+	}
+
+	_, err = n.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: "old", Subject: subj, Epoch: 5})
+	must(t, err)
+	want := dataplane.FDB{
+		Flood: []string{next.Node}, Unicast: map[string]string{gctx.MAC: next.Node},
+		Ports: map[string]string{gctx.MAC: "vx-7", "02:ec:00:00:00:02": TapName("beside")}, Neigh: map[string]string{gctx.IP: gctx.MAC},
+		Checked: true,
+	}
+	for range 2 {
+		must(t, a.Reconcile(ctx))
+		if got, _ := dp.ReadFDB(7); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after the Detach: %+v, want %+v", got, want)
+		}
+		if taps, _ := dp.Taps(); !reflect.DeepEqual(taps, []string{TapName("beside")}) || !reflect.DeepEqual(d.taps(), taps) {
+			t.Fatalf("after the Detach: taps %v, DHCP on %v", taps, d.taps())
+		}
+		n.Close()
+		n, d = newNode(t, dir, dp)
+		a.Node = n
 	}
 }
