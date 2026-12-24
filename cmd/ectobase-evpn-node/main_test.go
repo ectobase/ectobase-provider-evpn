@@ -164,7 +164,7 @@ func TestRunServesAndProgramsTheFabric(t *testing.T) {
 	}
 
 	want := dataplane.FDB{Flood: []string{"192.0.2.2"}, Unicast: map[string]string{remote.MAC: "192.0.2.2"}, Neigh: map[string]string{remote.IP: remote.MAC},
-		Ports: map[string]string{remote.MAC: "vx-7", gctx.MAC: node.TapName("att-1")}}
+		Ports: map[string]string{remote.MAC: "vx-7", gctx.MAC: node.TapName("att-1")}, Checked: true}
 	var got dataplane.FDB
 	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		if got, err = (dataplane.Netlink{}).ReadFDB(7); err == nil && got.Equal(want) {

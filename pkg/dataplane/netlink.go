@@ -61,10 +61,10 @@ func apply(steps []change) error {
 }
 
 // vxlanFits reports whether an adopted VXLAN device is the one EnsureVNI
-// makes.
+// makes, but for its learning, which changes in place (checkSources).
 func vxlanFits(l netlink.Link, vni uint32, local netip.Addr) bool {
 	v, ok := l.(*netlink.Vxlan)
-	return ok && v.VxlanId == int(vni) && v.SrcAddr.Equal(local.AsSlice()) && v.Port == VXLANPort && !v.Learning
+	return ok && v.VxlanId == int(vni) && v.SrcAddr.Equal(local.AsSlice()) && v.Port == VXLANPort
 }
 
 // ensureLink returns the link named name, made by add when it is missing.
@@ -93,16 +93,18 @@ func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 	if err != nil {
 		return fmt.Errorf("bridge %s: %w", bn, err)
 	}
+	made := false
 	addVX := func() error {
+		made = true
 		return netlink.LinkAdd(&netlink.Vxlan{
 			LinkAttrs: netlink.LinkAttrs{Name: vn, MTU: int(mtu)},
-			VxlanId:   int(vni), SrcAddr: net.IP(local.AsSlice()), Port: VXLANPort, Learning: false,
+			VxlanId:   int(vni), SrcAddr: net.IP(local.AsSlice()), Port: VXLANPort, Learning: true,
 		})
 	}
 	vx, err := ensureLink(vn, "vxlan", addVX)
 	if err == nil && !vxlanFits(vx, vni, local) {
-		// Adopted with another id, source, port or learning: made again
-		// (its FDB goes with it; the next reconcile writes it).
+		// Adopted with another id, source or port: made again (its FDB goes
+		// with it; the next reconcile writes it).
 		if err = netlink.LinkDel(vx); err == nil {
 			vx, err = ensureLink(vn, "vxlan", addVX)
 		}
@@ -120,6 +122,14 @@ func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 		{"mtu of " + vn, func() error { return setMTU(vx, mtu) }},
 		{"master of " + vn, func() error { return netlink.LinkSetMaster(vx, br) }},
 		{"learning off on " + vn, func() error { return netlink.LinkSetLearning(vx, false) }},
+		{"checking the sources of " + vn, func() error {
+			if !made {
+				// An adopted one may still lack entries of routed senders:
+				// WriteFDB turns the check on once they are written.
+				return nil
+			}
+			return checkSources(vx)
+		}},
 		{"unknown-unicast flooding off on " + vn, func() error { return netlink.LinkSetFlood(vx, false) }},
 		{"neigh_suppress on " + vn, func() error { return netlink.LinkSetBrNeighSuppress(vx, true) }},
 		{"up " + bn, func() error { return netlink.LinkSetUp(br) }},
@@ -292,16 +302,21 @@ func (Netlink) Taps() ([]string, error) {
 
 var zeroMAC = net.HardwareAddr{0, 0, 0, 0, 0, 0}
 
-// ReadFDB reads the VXLAN device's FDB: its self entries with a dst
-// (all-zero: flood; any other MAC: unicast); the bridge's static, sticky
-// entries on any of its ports (Ports); and the bridge's permanent
-// neighbour entries (the agent's: the kernel's own are not permanent).
+// ReadFDB reads the VXLAN device's FDB: its permanent self entries with a
+// dst (all-zero: flood; any other MAC: unicast), not those it learned, which
+// age out and are none of the agent's; whether it checks the sources
+// (checkSources); the bridge's static, sticky entries on any of its ports
+// (Ports); and the bridge's permanent neighbour entries (the agent's: the
+// kernel's own are not permanent).
 func (Netlink) ReadFDB(vni uint32) (FDB, error) {
 	vx, br, err := devices(vni)
 	if err != nil {
 		return FDB{}, err
 	}
 	fdb := FDB{Unicast: map[string]string{}, Ports: map[string]string{}, Neigh: map[string]string{}}
+	if fdb.Checked, err = sourcesChecked(vx); err != nil {
+		return FDB{}, fmt.Errorf("%s's source check: %w", VXLANName(vni), err)
+	}
 	links, err := netlink.LinkList()
 	if err != nil {
 		return FDB{}, err
@@ -317,7 +332,7 @@ func (Netlink) ReadFDB(vni uint32) (FDB, error) {
 		for _, e := range entries {
 			switch {
 			case e.Flags&netlink.NTF_SELF != 0:
-				if port.Attrs().Index != vx.Attrs().Index || e.IP == nil {
+				if port.Attrs().Index != vx.Attrs().Index || e.IP == nil || e.State&netlink.NUD_PERMANENT == 0 {
 					continue
 				}
 				if e.HardwareAddr.String() == zeroMAC.String() {
@@ -360,6 +375,12 @@ func devices(vni uint32) (vx, br netlink.Link, err error) {
 // entry with dst), the bridge's entries replaced static and sticky on their
 // port (which moves a MAC between ports), neighbour entries replaced
 // permanent (the kernel collects NOARP ones).
+//
+// The order: a MAC gets its VTEP before the bridge's entry that leads to it,
+// and loses it after, so the bridge never sends the VXLAN device a frame for a
+// MAC it has no static entry of, which could follow a learned one. The
+// sources are checked (checkSources) once every entry is written, so that
+// turning it on under running guests drops no frame of a routed sender.
 func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 	vx, br, err := devices(vni)
 	if err != nil {
@@ -381,6 +402,7 @@ func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 		return l.Attrs().Index, nil
 	}
 	var errs []error
+	unset := map[string]bool{} // MACs whose VTEP could not be written
 	for _, dst := range want.Flood {
 		if !slices.Contains(have.Flood, dst) {
 			errs = append(errs, netlink.NeighAppend(self(zeroMAC, dst)))
@@ -394,17 +416,14 @@ func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 	for _, m := range slices.Sorted(maps.Keys(want.Unicast)) {
 		if have.Unicast[m] != want.Unicast[m] {
 			mac, _ := net.ParseMAC(m)
-			errs = append(errs, netlink.NeighSet(self(mac, want.Unicast[m])))
-		}
-	}
-	for m, dst := range have.Unicast {
-		if _, ok := want.Unicast[m]; !ok {
-			mac, _ := net.ParseMAC(m)
-			errs = append(errs, ignoreMissing(netlink.NeighDel(self(mac, dst))))
+			if err := netlink.NeighSet(self(mac, want.Unicast[m])); err != nil {
+				errs = append(errs, err)
+				unset[m] = true
+			}
 		}
 	}
 	for _, m := range slices.Sorted(maps.Keys(want.Ports)) {
-		if have.Ports[m] == want.Ports[m] {
+		if have.Ports[m] == want.Ports[m] || unset[m] {
 			continue
 		}
 		mac, _ := net.ParseMAC(m)
@@ -423,6 +442,12 @@ func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 			errs = append(errs, ignoreMissing(netlink.NeighDel(&netlink.Neigh{LinkIndex: port, Family: unix.AF_BRIDGE, Flags: netlink.NTF_MASTER, HardwareAddr: mac})))
 		}
 	}
+	for m, dst := range have.Unicast {
+		if _, ok := want.Unicast[m]; !ok {
+			mac, _ := net.ParseMAC(m)
+			errs = append(errs, ignoreMissing(netlink.NeighDel(self(mac, dst))))
+		}
+	}
 	for ip, m := range want.Neigh {
 		if have.Neigh[ip] == m {
 			continue
@@ -435,7 +460,10 @@ func (Netlink) WriteFDB(vni uint32, have, want FDB) error {
 			errs = append(errs, ignoreMissing(netlink.NeighDel(&netlink.Neigh{LinkIndex: br.Attrs().Index, Family: unix.AF_INET, IP: net.ParseIP(ip)})))
 		}
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil || have.Checked || !want.Checked {
+		return err
+	}
+	return checkSources(vx)
 }
 
 func ignoreMissing(err error) error {

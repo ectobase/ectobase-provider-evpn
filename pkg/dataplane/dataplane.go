@@ -16,8 +16,9 @@ type Dataplane interface {
 	// VXLAN source and mtu, enslaved and up, out of the host's IP stack,
 	// with the bridge's frames untracked by the host's netfilter (the
 	// agent's nftables table: no conntrack, no NAT).
-	// An adopted vx-<vni> of another VXLAN id, source, port or learning is
-	// made again.
+	// An adopted vx-<vni> of another VXLAN id, source or port is made again.
+	// A new one checks its senders (FDB.Checked) from the start; an adopted
+	// one stays as it is until WriteFDB.
 	EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error
 	// DeleteVNI deletes both, and the bridge from the nftables table (the
 	// table with the last); gone (or not the agent's) is done.

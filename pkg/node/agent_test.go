@@ -61,6 +61,7 @@ func TestReconcileProgramsTheFDBOnceSynced(t *testing.T) {
 	want := dataplane.FDB{
 		Flood: []string{"192.0.2.2"}, Unicast: map[string]string{remote.MAC: "192.0.2.2"},
 		Ports: map[string]string{remote.MAC: "vx-7", gctx.MAC: TapName("att-1")}, Neigh: map[string]string{"10.1.0.6": remote.MAC},
+		Checked: true,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("FDB %+v, want %+v", got, want)

@@ -44,6 +44,9 @@ func (f *Fake) EnsureVNI(vni uint32, _ netip.Addr, mtu uint32) error {
 	if err := f.fail("EnsureVNI %d", vni); err != nil {
 		return err
 	}
+	if _, ok := f.vnis[vni]; !ok {
+		f.fdb[vni] = FDB{Checked: true} // as Netlink makes a new one
+	}
 	f.vnis[vni] = mtu
 	return nil
 }
@@ -153,7 +156,7 @@ func (f *Fake) WriteFDB(vni uint32, _, want FDB) error {
 }
 
 func clone(f FDB) FDB {
-	return FDB{Flood: slices.Clone(f.Flood), Unicast: orEmpty(maps.Clone(f.Unicast)), Ports: orEmpty(maps.Clone(f.Ports)), Neigh: orEmpty(maps.Clone(f.Neigh))}
+	return FDB{Flood: slices.Clone(f.Flood), Unicast: orEmpty(maps.Clone(f.Unicast)), Ports: orEmpty(maps.Clone(f.Ports)), Neigh: orEmpty(maps.Clone(f.Neigh)), Checked: f.Checked}
 }
 
 func orEmpty(m map[string]string) map[string]string {

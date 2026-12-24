@@ -53,7 +53,7 @@ func TestNetlinkVNIAndTaps(t *testing.T) {
 	}
 	v := vx.(*netlink.Vxlan)
 	br, _ := netlink.LinkByName("br-41")
-	if v.VxlanId != 41 || v.Port != VXLANPort || v.Learning || !v.SrcAddr.Equal(vtep.AsSlice()) || v.MTU != 1450 || v.MasterIndex != br.Attrs().Index {
+	if v.VxlanId != 41 || v.Port != VXLANPort || !v.Learning || !v.SrcAddr.Equal(vtep.AsSlice()) || v.MTU != 1450 || v.MasterIndex != br.Attrs().Index {
 		t.Fatalf("vx-41: %+v", v)
 	}
 	if p, err := netlink.LinkGetProtinfo(v); err != nil || p.Learning || p.Flood || !p.NeighSuppress {
@@ -148,9 +148,10 @@ func TestNetlinkFDB(t *testing.T) {
 		Unicast: map[string]string{"02:ec:00:00:00:02": "192.0.2.2", "02:ec:00:00:00:03": "192.0.2.3"},
 		Ports:   map[string]string{"02:ec:00:00:00:01": "ectofdb", "02:ec:00:00:00:02": "vx-42", "02:ec:00:00:00:03": "vx-42"},
 		Neigh:   map[string]string{"10.0.0.3": "02:ec:00:00:00:02"},
+		Checked: true,
 	}
 	have, err := dp.ReadFDB(42)
-	if err != nil || !have.Equal(FDB{Ports: map[string]string{"02:ec:00:00:00:01": "ectofdb"}}) {
+	if err != nil || !have.Equal(FDB{Ports: map[string]string{"02:ec:00:00:00:01": "ectofdb"}, Checked: true}) {
 		t.Fatalf("a new VNI's FDB: %+v, %v", have, err)
 	}
 	if err := dp.WriteFDB(42, have, want); err != nil {
@@ -180,7 +181,7 @@ func TestNetlinkFDB(t *testing.T) {
 	}
 	// A MAC moves from the VXLAN port to a tap (a promotion here).
 	next := FDB{Flood: []string{"192.0.2.3"}, Unicast: map[string]string{"02:ec:00:00:00:03": "192.0.2.3"},
-		Ports: map[string]string{"02:ec:00:00:00:02": "ectofdb", "02:ec:00:00:00:03": "vx-42"}, Neigh: map[string]string{}}
+		Ports: map[string]string{"02:ec:00:00:00:02": "ectofdb", "02:ec:00:00:00:03": "vx-42"}, Neigh: map[string]string{}, Checked: true}
 	cur, _ = dp.ReadFDB(42)
 	if err := dp.WriteFDB(42, cur, next); err != nil {
 		t.Fatal(err)
@@ -252,8 +253,8 @@ func TestSweepListsOnlyTheAgentsDevices(t *testing.T) {
 	})
 }
 
-// TestAdoptedVXLANIsMadeAgain: an adopted vx-<vni> of another id, port,
-// source or learning is made again.
+// TestAdoptedVXLANIsMadeAgain: an adopted vx-<vni> of another id, port
+// or source is made again.
 func TestAdoptedVXLANIsMadeAgain(t *testing.T) {
 	userns.Require(t)
 	h := netnsProc(t)
@@ -263,7 +264,7 @@ func TestAdoptedVXLANIsMadeAgain(t *testing.T) {
 		l, _ := netlink.LinkByName("vx-44")
 		v := l.(*netlink.Vxlan)
 		br, _ := netlink.LinkByName("br-44")
-		if v.VxlanId != 44 || v.Port != VXLANPort || v.Learning || !v.SrcAddr.Equal(vtep.AsSlice()) || v.MasterIndex != br.Attrs().Index {
+		if v.VxlanId != 44 || v.Port != VXLANPort || !v.Learning || !v.SrcAddr.Equal(vtep.AsSlice()) || v.MasterIndex != br.Attrs().Index {
 			t.Errorf("adopted vx-44: id %d port %d learning %v local %v master %d", v.VxlanId, v.Port, v.Learning, v.SrcAddr, v.MasterIndex)
 		}
 		must(t, netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "vx-49"}}))

@@ -40,6 +40,7 @@ func TestDesired(t *testing.T) {
 		Unicast: map[string]string{m2: "192.0.2.2", m3: "192.0.2.3"},
 		Ports:   map[string]string{m1: "ectoa", m2: "vx-7", m3: "vx-7"},
 		Neigh:   map[string]string{"10.0.0.3": m2},
+		Checked: true,
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Desired =\n %+v\nwant\n %+v", got, want)
@@ -76,7 +77,7 @@ func TestDesiredOnTheMigrationSource(t *testing.T) {
 		t.Fatalf("before the promotion: %+v, want the MAC on the local tap", before[7])
 	}
 	after := Desired(self, src, []routes.Route{mac("192.0.2.2", m, "10.0.0.2", routes.PrefActive, 2)})
-	want := FDB{Unicast: map[string]string{m: "192.0.2.2"}, Ports: map[string]string{m: "vx-7"}, Neigh: map[string]string{"10.0.0.2": m}}
+	want := FDB{Unicast: map[string]string{m: "192.0.2.2"}, Ports: map[string]string{m: "vx-7"}, Neigh: map[string]string{"10.0.0.2": m}, Checked: true}
 	if !after[7].Equal(want) {
 		t.Fatalf("after the promotion: %+v, want %+v", after[7], want)
 	}
@@ -107,6 +108,9 @@ func TestFDBEqual(t *testing.T) {
 	}
 	if (FDB{Flood: []string{"a"}}).Equal(FDB{}) {
 		t.Fatal("a flood entry is no difference")
+	}
+	if (FDB{Checked: true}).Equal(FDB{}) {
+		t.Fatal("an FDB with the source check equals one without")
 	}
 	if (FDB{Ports: map[string]string{"02:ec:00:00:00:01": "vx-7"}}).Equal(FDB{}) {
 		t.Fatal("a static bridge entry is no difference")
