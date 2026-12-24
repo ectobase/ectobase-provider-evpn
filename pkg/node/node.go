@@ -597,18 +597,22 @@ func (n *Node) Promote(_ context.Context, req *networkpluginv1alpha1.PromoteRequ
 	return &networkpluginv1alpha1.PromoteResponse{}, nil
 }
 
-// Detach removes the attachment's tap and DHCP server, and its VNI's
-// devices with the VNI's last attachment, and then forgets it: a Detach
-// that fails keeps the attachment, and its retry deletes again. Of an id
-// node.json does not have it removes what the kernel still has (clearUnknown), and
-// tombstones it: an Attach the Detach overtook is refused, after a restart
-// too. So OK means that its tap is gone. Like every cleanup verb it never
-// fails, but for the kernel refusing or the state not being saved.
+// Detach removes the attachment's tap and DHCP server, and then forgets it: a
+// Detach that fails keeps the attachment, and its retry deletes again. Of an id
+// node.json does not have it removes the tap the kernel may still have
+// (clearUnknown), and tombstones it: an Attach the Detach overtook is refused,
+// after a restart too. So OK means that its tap is gone. Like every cleanup verb
+// it never fails, but for the kernel refusing or the state not being saved.
+//
+// Its VNI's devices go with the VNI's last tap, by a sweep, which knows a tap
+// that node.json lost too. An error of the sweep is logged only: it may be
+// another attachment's device, which must not hold up this one's VM, and Repair
+// sweeps again.
 func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachRequest) (*networkpluginv1alpha1.DetachResponse, error) {
 	id := req.GetAttachmentId()
 	n.mu.Lock()
 	if a, ok := n.state.Attachments[id]; ok {
-		if err := n.unplumb(id, a); err != nil {
+		if err := n.unplumb(a); err != nil {
 			n.mu.Unlock()
 			return nil, status.Errorf(codes.Unavailable, "unplumbing attachment %s: %v", id, err)
 		}
@@ -626,6 +630,11 @@ func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachReques
 		}
 		return nil
 	})
+	if err == nil {
+		if err := n.sweep(); err != nil {
+			n.cfg.Log.Error("removing devices of no attachment after a Detach; it is retried", "attachment", id, "error", err)
+		}
+	}
 	n.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -634,32 +643,20 @@ func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachReques
 	return &networkpluginv1alpha1.DetachResponse{}, nil
 }
 
-// unplumb removes attachment id's DHCP server and tap, and its VNI's
-// devices when no other attachment has the VNI. Called with mu held.
-func (n *Node) unplumb(id string, a Attachment) error {
+// unplumb removes an attachment's DHCP server and tap. Called with mu held.
+func (n *Node) unplumb(a Attachment) error {
 	if c, ok := n.dhcp[a.Tap]; ok {
 		_ = c.Close()
 		delete(n.dhcp, a.Tap)
 	}
-	if err := n.cfg.Dataplane.DeleteTap(a.Tap); err != nil {
-		return err
-	}
-	for other, o := range n.state.Attachments {
-		if other != id && o.Context.VNI == a.Context.VNI {
-			return nil
-		}
-	}
-	return n.cfg.Dataplane.DeleteVNI(a.Context.VNI)
+	return n.cfg.Dataplane.DeleteTap(a.Tap)
 }
 
-// clearUnknown removes what the kernel has of attachment id, which node.json does
-// not have: the file may have been lost while a VM had the tap open, and New
-// left it then. The tap goes even if it is open, as a Detach comes once the
-// VM is gone; then what no attachment needs, by a sweep. An error of the sweep
-// is logged only: it may be another attachment's device, which must not hold up
-// this one's VM, and Repair sweeps again. A tap that node.json has under another
-// id is that attachment's, and stays: the two ids hash alike, and id has none.
-// Called with mu held.
+// clearUnknown removes the tap of attachment id, which node.json does not have:
+// the file may have been lost while a VM had the tap open, and New left it then.
+// It goes even if it is open, as a Detach comes once the VM is gone. A tap that
+// node.json has under another id is that attachment's, and stays: the two ids hash
+// alike, and id has none. Called with mu held.
 func (n *Node) clearUnknown(id string) error {
 	tap := TapName(id)
 	for other, a := range n.state.Attachments {
@@ -668,11 +665,5 @@ func (n *Node) clearUnknown(id string) error {
 			return nil
 		}
 	}
-	if err := n.cfg.Dataplane.DeleteTap(tap); err != nil {
-		return err
-	}
-	if err := n.sweep(); err != nil {
-		n.cfg.Log.Error("removing devices of no attachment after a Detach; it is retried", "attachment", id, "error", err)
-	}
-	return nil
+	return n.cfg.Dataplane.DeleteTap(tap)
 }

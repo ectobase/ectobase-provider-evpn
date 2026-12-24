@@ -132,10 +132,10 @@ func TestDetachRemovesATapThatNodeJSONLost(t *testing.T) {
 	expectDevices(t, dp, "after the Detach", []string{lost2, known, other}, 7, 8)
 	kept("after the Detach", known, lost2)
 
-	// The tap of the VNI's last attachment that node.json has goes with its
-	// VNI's devices, so the other lost tap is attached again first.
-	attach("lost2", 7, "m2", "02:ec:00:00:07:02")
+	// The last attachment of the VNI that node.json has: its devices stay under
+	// the other lost tap, which a VM still has open.
 	detach("known", "m4")
+	expectDevices(t, dp, "after the Detach of the known one", []string{lost2, other}, 7, 8)
 	kept("after the Detach of the known one", lost2)
 
 	// A lost tap alone in its VNI goes with the VNI's devices.
@@ -198,6 +198,27 @@ func TestDetachOfAnUnknownAttachmentNeedsItsOwnTapGone(t *testing.T) {
 		t.Fatal("an attachment that was detached was attached again")
 	}
 
+	dp.Fail = nil
+	must(t, n.Repair())
+	expectDevices(t, dp, "after a repair", nil)
+}
+
+// TestDetachIsNotHeldUpByItsVNI: a VNI's devices that the kernel does not let go do
+// not fail the Detach of the VNI's last attachment; a later repair removes them.
+func TestDetachIsNotHeldUpByItsVNI(t *testing.T) {
+	ctx, dp := context.Background(), dataplane.NewFake()
+	n, _ := newNode(t, t.TempDir(), dp)
+	_, err := n.Attach(ctx, attachVNI("last", 7, "m1"))
+	must(t, err)
+	dp.Fail = func(call string) error {
+		if call == "DeleteVNI 7" {
+			return errors.New("the kernel refuses")
+		}
+		return nil
+	}
+	_, err = n.Detach(ctx, detachOf("last", "m1"))
+	must(t, err)
+	expectDevices(t, dp, "after the Detach", nil, 7)
 	dp.Fail = nil
 	must(t, n.Repair())
 	expectDevices(t, dp, "after a repair", nil)

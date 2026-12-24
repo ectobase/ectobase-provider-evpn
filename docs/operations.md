@@ -595,9 +595,10 @@ attachment gets the same bytes at every Attach, after an agent restart too.
 The agent declares its Attach safe to repeat: a repeated one answers as
 the first did, and one that arrives after its Detach is refused
 (`node.json` keeps a tombstone). A Detach is answered OK only once the
-attachment's tap is gone, also if `node.json` was lost and does not have it. In
-that case the devices of its VNI, if nothing else needs them, go with it or, if
-the kernel refuses, with a later repair (every 10 s).
+attachment's tap is gone, also if `node.json` was lost and does not have it. The
+devices of its VNI go with the VNI's last tap or, if the kernel refuses, with a
+later repair (every 10 s). A tap that a VM has open keeps them, also one that
+`node.json` lost.
 
 ### What the hosts' reports say
 
