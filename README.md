@@ -123,9 +123,10 @@ The provider registers itself (the chart's Job names its ServiceAccount on
 the NetworkPlugin `evpn.ectobase.dev`), and tells central which hosts it
 can serve: none without a route reflector.
 
-With `--enable-delegation` and `--cell-certificate-dir` the controller also serves
-the cells directly: a cell recovers its Machines on another of its hosts while
-central is away. Both are off by default.
+The controller serves every cell directly, besides central: a cell recovers its Machines on
+another of its hosts while central's ectobase apiserver is away. By default the fabric's
+records are in the Kubernetes cluster under central, which has to answer for that; [another
+API server](docs/operations.md#steps) can hold them, chosen before the first VM.
 
 [`docs/operations.md`](docs/operations.md) covers deployment, host
 requirements, configuration, cells, RBAC, the trust model, leader election,

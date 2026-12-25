@@ -1,9 +1,9 @@
 {{- if and .Values.controller.enabled .Values.controller.state.kubeconfigSecret }}
 {{- $ns := .Values.controller.flags.namespace }}
 # What the API server that holds the controller's state needs
-# (controller.state): the operator applies it there, not in central. The
-# kubeconfig in the Secret authenticates as the ServiceAccount below, or as an
-# identity the operator binds to the same Role.
+# (controller.state): the operator applies it there, not in the Kubernetes
+# cluster under central. The kubeconfig in the Secret authenticates as the
+# ServiceAccount below, or as an identity the operator binds to the same Role.
 apiVersion: v1
 kind: ConfigMap
 metadata:

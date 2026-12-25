@@ -60,7 +60,7 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 	serving, broker, provider := filepath.Join(dir, "serving"), filepath.Join(dir, "broker"), filepath.Join(dir, "provider")
 	own.issue(t, serving, pkix.Name{CommonName: "ectobase-cell-apiserver"}, x509.ExtKeyUsageServerAuth)
 	own.issue(t, broker, pkix.Name{CommonName: "ectobase:cell-broker", Organization: []string{"ectobase:cell-broker"}}, x509.ExtKeyUsageClientAuth)
-	providers.issue(t, provider, pkix.Name{CommonName: "system:provider:" + enforcer, Organization: []string{"ectobase:cell-providers"}}, x509.ExtKeyUsageClientAuth)
+	providers.issue(t, provider, providerSubject(enforcer), x509.ExtKeyUsageClientAuth)
 	for name, ca := range map[string]*authority{"ca.crt": own, "provider-ca.crt": providers} {
 		if err := os.WriteFile(filepath.Join(dir, name), ca.pem, 0o600); err != nil {
 			t.Fatal(err)
@@ -169,6 +169,17 @@ func newAuthority(t *testing.T, name string) *authority {
 	}
 	a.pem = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	return a
+}
+
+// ProviderCertificate puts a certificate of the provider enforcer for the cells into dir. It
+// is of a CA that no cell knows.
+func ProviderCertificate(t *testing.T, dir, enforcer string) {
+	t.Helper()
+	newAuthority(t, "providers").issue(t, dir, providerSubject(enforcer), x509.ExtKeyUsageClientAuth)
+}
+
+func providerSubject(enforcer string) pkix.Name {
+	return pkix.Name{CommonName: "system:provider:" + enforcer, Organization: []string{"ectobase:cell-providers"}}
 }
 
 // issue puts a certificate for subject, valid at 127.0.0.1, into dir as a Secret has it.

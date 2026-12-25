@@ -46,8 +46,8 @@ readinessProbe:
 
 {{/* The controller's rights on its state, in --namespace, for its
 ServiceAccount in <namespace>: (list $ "<namespace>" <moved>). With <moved>
-the state is in another API server and this is central, where the controller
-only looks whether a FabricEpoch says that the state is still here. */}}
+the state is in another API server and this is the Kubernetes cluster under
+central, where the controller only looks whether a FabricEpoch says that the state is still here. */}}
 {{- define "evpn.stateRole" -}}
 {{- $root := index . 0 -}}
 {{- $ns := $root.Values.controller.flags.namespace -}}

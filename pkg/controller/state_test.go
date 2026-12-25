@@ -194,37 +194,3 @@ func TestKeep(t *testing.T) {
 		})
 	}
 }
-
-// TestServiceReady: a networkprovider that ends again and again is never ready,
-// also not during the 2 minutes it takes to end when it may not list something.
-func TestServiceReady(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var s service
-		is := func(when string, want bool) {
-			t.Helper()
-			if err := s.ready(nil); (err == nil) != want {
-				t.Errorf("%s: %v, want ready %v", when, err, want)
-			}
-		}
-		is("a standby", true)
-		s.begins()
-		is("the first run", true)
-		for range 3 {
-			s.ended(t.Context(), errors.New("forbidden"))
-			is("ended", false)
-			time.Sleep(retryInterval)
-			s.begins()
-			time.Sleep(2 * time.Minute)
-			is("a run that waits for an informer", false)
-		}
-		time.Sleep(time.Minute)
-		is("a run that has settled", true)
-		s.ended(t.Context(), nil)
-		is("ended without an error", false)
-		s.begins()
-		over, cancel := context.WithCancel(t.Context())
-		cancel()
-		s.ended(over, over.Err())
-		is("the end of the leader's part", true)
-	})
-}

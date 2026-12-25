@@ -106,10 +106,6 @@ type Config struct {
 	// a record is accepted, and before a cell is told NOT_DELEGATED (mutate).
 	Machines   func(ctx context.Context) (map[string]bool, error)
 	GCInterval time.Duration
-	// Delegation lets central delegate subjects to cells, and says so
-	// (eri.ectobase.dev/delegation). Without it Delegate is Unimplemented; a
-	// delegation on record is judged all the same.
-	Delegation bool
 }
 
 // Backend is the NetworkRuntime server.
@@ -171,12 +167,9 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		identity: identity.Server{
 			Services: []string{networkruntimev1alpha1.NetworkRuntime_ServiceDesc.ServiceName},
 			// Core recovers no Machine of a class that needs a lost host cut
-			// off without this.
-			Capabilities: map[string]string{capability.SubjectFencing: "true"},
+			// off without the first.
+			Capabilities: map[string]string{capability.SubjectFencing: "true", capability.Delegation: "true"},
 		},
-	}
-	if cfg.Delegation {
-		b.identity.Capabilities[capability.Delegation] = "true"
 	}
 	if err := b.leading(); err != nil {
 		return nil, fmt.Errorf("fabric: %w", err)
@@ -571,9 +564,6 @@ func (b *Backend) update(ctx context.Context, keys []string) error {
 // Delegate gives a cell a range of the subject's epochs: recorded with the
 // subject's epochs, before it is answered.
 func (b *Backend) Delegate(ctx context.Context, req *networkruntimev1alpha1.DelegateRequest) (*networkruntimev1alpha1.DelegateResponse, error) {
-	if !b.cfg.Delegation {
-		return b.UnimplementedNetworkRuntimeServer.Delegate(ctx, req)
-	}
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
 		return nil, err

@@ -133,6 +133,19 @@ Two deployment models are supported. Either one is valid for each part:
 
 ### Steps
 
+**Decide before the first VM where the fabric's records live.** The records (the
+FabricSubjects, the `FabricEpoch` and the leader-election Lease) say who holds which
+address, and they cannot be moved later. There are two places:
+
+- **The Kubernetes cluster under central**, the default. While its kube-apiserver is away,
+  no cell recovers a Machine with an evpn interface. Central's ectobase apiserver may be
+  away: the cells do not need it.
+- **An API server of the fabric's own** (`--state-kubeconfig`; in the chart
+  `controller.state.kubeconfigSecret`). The cells then recover while the Kubernetes cluster
+  under central is away too, and you run and back up one more API server.
+
+[Cells](#cells) has what the second one needs.
+
 1. **CRDs.** Apply `config/crd/bases` to central's kube-apiserver. There
    are six:
    - `networks`
@@ -178,11 +191,18 @@ Two deployment models are supported. Either one is valid for each part:
    - `--originator`: one per controller replica, each replica's
      `--bgp-local-address`.
    - Optionally the passwords and GTSM (see [Configuration](#configuration)).
-4. **Controller.** Set:
+4. **Controller.** Make its certificate for the cells first (see [Cells](#cells)): it
+   does not start without. With the chart, that is `certManager.enabled`, or a Secret
+   `<release>-controller-cells` in `ectobase-providers` that you fill; the install fails
+   and names what is missing. Set:
    - `--router-id` and `--bgp-local-address`;
    - `--rr`, once per reflector;
    - `--vni-range`, `--fabric` and `--fabric-mtu`;
    - `--namespace` (default `ectobase-evpn-system`);
+   - `--cell-certificate-dir`, `--known-cells` and `--known-cells-configmap` (the
+     chart sets them);
+   - `--state-kubeconfig`, if the records do not go into the Kubernetes cluster under
+     central;
    - `--provider-lease-namespace` (default `ectobase-system`): the core
      controller manager's `--provider-lease-namespace`.
 
@@ -261,8 +281,6 @@ Upgrade in this order:
    draws a higher token and stamps every FabricSubject before it serves,
    so an old leader still running cannot write after it; the reflectors
    keep the old leader's routes for its graceful-restart time meanwhile.
-   Once a Machine is delegated to a cell, never go back to a version
-   without delegation: it would take calls that the record refuses.
    Before the first controller that declares `subject-fencing`, upgrade every
    agent to one with the [source check](#who-may-send): a host without it goes
    on taking a fenced holder's frames. Core has to know the capability too, or
@@ -548,10 +566,11 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--fabric`** (default `default`) is the ComputeCell label value.
 - **`--namespace`** (default `ectobase-evpn-system`) holds the
   FabricSubjects, the `FabricEpoch` and the Lease.
-- **`--state-kubeconfig`** (default: central) is the API server these three
-  are in, **`--enable-delegation`** (default false) lets central delegate to
-  cells, and **`--cell-certificate-dir`** (default: none) has the controller serve
-  them, with **`--known-cells`** and **`--known-cells-configmap`**. See [Cells](#cells).
+- **`--state-kubeconfig`** (default: the Kubernetes cluster under central) is the
+  API server these three are in. Choose it before the first VM.
+- **`--cell-certificate-dir`**, **`--known-cells`** and **`--known-cells-configmap`**
+  (all required) are how the controller reaches the cells and remembers them. See
+  [Cells](#cells).
 - **`--provider-lease-namespace`** (default `ectobase-system`) holds the
   networkprovider's provider Lease, `network-plugin.evpn.ectobase.dev`. It
   must equal the core controller manager's `--provider-lease-namespace`,
@@ -559,8 +578,8 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--leader-elect`** (default true) should stay on.
 - **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
 - **`--health-probe-bind-address`** (default `:8091`; `0` is off) serves
-  `/healthz` and `/readyz` (which fails while the networkprovider does not serve,
-  see [Leader election](#leader-election)). A bare IPv6 address with a port (such as
+  `/healthz` and `/readyz`. Both say that the process runs, and nothing about central:
+  see [When central is not served](#when-central-is-not-served). A bare IPv6 address with a port (such as
   `$(HOST_IP):8091` on an IPv6 node) is split at the last colon.
 
 ### Agent
@@ -646,7 +665,7 @@ incident is `undecodable-subject`: which one is central's to know.
 
 ### Cells
 
-Central may delegate a Machine's interface to the cell it runs in, for a
+Central delegates a Machine's interface to the cell it runs in, for a
 range of epochs. The cell then commits, withdraws and fences those epochs
 itself, and central no longer does, until it ends the delegation by fencing
 or releasing the whole range. The backend judges every call by what it
@@ -654,63 +673,58 @@ stored with the subject. This is about **network authority**: whose word
 decides which host an address is announced from. It says nothing about who
 may write a disk.
 
-Two switches, both off by default:
+The backend tells central that it takes delegations (the capability
+`eri.ectobase.dev/delegation`), and the controller serves every cell directly, over the
+cell's own API, with one client certificate for all of them. `--cell-certificate-dir=DIR`
+holds it, `tls.crt` and `tls.key`: `system:provider:evpn.ectobase.dev` in the group
+`ectobase:cell-providers`, of the providers' CA. The controller does not start without it.
+A renewed one needs no restart.
 
-- `--enable-delegation` offers this to central (the capability
-  `eri.ectobase.dev/delegation`). Without it central delegates nothing.
-  Do not turn it off while delegations exist: they stay on record and in
-  force, but the cells are not served any more and recover nothing, and no
-  delegated Machine can be deleted.
-- `--cell-certificate-dir=DIR` has the controller serve every cell directly, over the
-  cell's own API. DIR holds its client certificate for all of them, `tls.crt` and
-  `tls.key`: `system:provider:evpn.ectobase.dev` in the group `ectobase:cell-providers`,
-  of the providers' CA. A renewed one needs no restart.
-
-Which cells there are the controller reads in central, from the ComputeCells: a new one,
+Which cells there are the controller reads from the ComputeCells in central's ectobase
+apiserver: a new one,
 another address or another CA needs no change here and no restart. A host address outside
 a cell's `hostRanges` is refused before it reaches the backend. Core's
 `docs/deployment.md`, *A provider that serves cells directly*, says when a cell is served
 and when no more.
 
-The leader keeps the cells it knows in a ConfigMap of central's Kubernetes
+The leader keeps the cells it knows in a ConfigMap of the Kubernetes cluster under central
 (`--known-cells-configmap=NAMESPACE/NAME`), which is also mounted (`--known-cells=DIR`).
 A controller that starts, or a standby that takes over, while central is away reads them
 there and goes on.
 
-In the chart `controller.enableDelegation` sets all of these. The certificate is in the
-Secret `<release>-controller-cells` of `ectobase-providers`: with `certManager.enabled`
-cert-manager issues it, otherwise you fill it. `--state-kubeconfig` below is
+The chart sets all three flags. The certificate is in the Secret
+`<release>-controller-cells` of `ectobase-providers`: with `certManager.enabled`
+cert-manager issues it, with the Issuer `ectobase-provider-ca` that core's central chart
+makes; otherwise fill the Secret before the install. An install or upgrade into a cluster
+that lacks the Issuer or the Secret fails and says so. `--state-kubeconfig` below is
 `controller.state.kubeconfigSecret`: what that API server needs is then in the ConfigMap
 `<release>-controller-state`.
 
-Core's `docs/deployment.md`, *Turning on delegation*, has every step in order,
-what a forgotten one looks like, and how to turn delegation off again.
-
 **Where the state is.** A cell's recovery needs the cell's own API, a route
 reflector, and the *state API*: the one with the FabricSubjects, the
-`FabricEpoch` and the leader-election Lease. By default that is central's
-kube-apiserver, so the cells do without central's controllers, but not
-without its API server; the controller warns of it at its start. To go on
+`FabricEpoch` and the leader-election Lease. By default that is the
+kube-apiserver of the Kubernetes cluster under central. The cells then do
+without central's controllers and without central's ectobase apiserver, but not
+without that kube-apiserver; the controller warns of it at its start. To go on
 without that too, give `--state-kubeconfig` another API server, with the
 CRDs `fabricsubjects` and `fabricepochs`, the namespace `--namespace`, and
-the Role of that namespace ([RBAC](#rbac)). In central the Role then needs
-only `get` on `fabricepochs`.
+the Role of that namespace ([RBAC](#rbac)). In the Kubernetes cluster under
+central the Role then needs only `get` on `fabricepochs`.
 
-- **Choose it before the first start.** The state is not moved. A state API
-  without a `FabricEpoch` is taken for a new fabric only when central has
-  none either, so the first start needs central:
-  - central has one: the controller refuses to run and names it. Move
-    every FabricSubject and the `FabricEpoch` with every replica stopped,
-    or, if the fabric starts anew, delete the one in central;
-  - central does not answer, or forbids the question: the controller waits
+- **Choose it before the first VM.** The state is not moved. A state API
+  without a `FabricEpoch` is taken for a new fabric only when the Kubernetes
+  cluster under central has none either, so the first start needs that one:
+  - it has one: the controller refuses to run and names it. If the fabric
+    really starts anew, delete it there;
+  - it does not answer, or forbids the question: the controller waits
     and logs `not serving yet`.
 - **Back it up, and never restore an old copy while Machines are
   delegated**, nor delete a FabricSubject: the record is what keeps a
   fenced epoch out. An old copy also brings back the routes of holders fenced
   since then, each until core commits a later epoch of its Machine. A subject
   whose record is gone refuses its cell (`NOT_DELEGATED`) while its Machine
-  exists. That includes a Machine that was restored in central while the state
-  API was not: its cell stays refused until the Machine has a new delegation.
+  exists. That includes a Machine that was restored in central's ectobase apiserver
+  while the state API was not: its cell stays refused until the Machine has a new delegation.
 - **One state API per fabric.** Two installations with different ones on the
   same fabric do not know each other's fences.
 
@@ -721,11 +735,12 @@ no cell's Fence completes (about the lease duration, 15 s, plus its start),
 and running guests are not affected. A cell whose API is away delays no
 other.
 
-**While central is away**, and the state API is another one that answers, the
-leader goes on, and one can start and take over. What serves central starts
-again until it is back, and nothing is collected. No new Network, lease or delegation is
-made. **If the state API is away**, which by default is central's own, nobody leads
-and nothing changes in the fabric, but it stays as it is (see
+**While central's ectobase apiserver is away**, and the state API answers, the
+leader goes on, one can start and take over, and the cells recover their Machines. What
+serves central waits until it is back: no new lease or delegation is made, and nothing is
+collected. The same holds while the whole Kubernetes cluster under central is away, if the
+state API is another one; then no new Network gets ready either.
+**If the state API is away**, nobody leads and nothing changes in the fabric, but it stays as it is (see
 [Leader election](#leader-election)).
 
 **What a cell cannot do.** Its Commit must name a host, by name and UID, that
@@ -814,7 +829,8 @@ controller with exactly these permissions, through impersonation.
   - `coordination.k8s.io` `leases`.
 
   With `--state-kubeconfig` this Role belongs in that API server, for the
-  identity in the kubeconfig, and central keeps `get` on `fabricepochs`.
+  identity in the kubeconfig, and the Kubernetes cluster under central keeps `get` on
+  `fabricepochs`.
 - **Role in `--provider-lease-namespace`** (`ectobase-system`): the
   provider Lease `network-plugin.evpn.ectobase.dev` (get, update, patch),
   and creating `leases`: core's admission policy lets this identity create
@@ -1088,22 +1104,18 @@ leader runs, in this order:
    never talks to a backend whose speaker is down);
 4. the Network controller.
 
-**Steps 3 and 4 need central's ectobase API, steps 1 and 2 do not.** When 3 or 4
-ends with an error, it starts again 2 s later, for as long as this replica leads.
-The speaker keeps its sessions meanwhile, and a new leader announces the fabric from
-the stored state, so running guests keep their network. No Commit, Withdraw or Fence
-of central is answered until the networkprovider runs again; it then carries out
-what came meanwhile. A mistake that stays, such as a missing permission or a wrong
-address, looks the same, so watch for it:
-
-- Every end is logged, with its error: `the networkprovider ended; starting it
-  again`, or `the Network controller ended; starting it again`.
-- `/readyz` fails from the first end of the networkprovider until it has run for 3
-  minutes without another. `/healthz` answers, as a restart would not help.
+**What serves central may be down while the rest goes on.** The networkprovider has a
+connection to central and one to each cell. One that ends starts again 2 s later, for as
+long as this replica leads, and the others go on; the Network controller does the same.
+The speaker keeps its sessions meanwhile, and a new leader announces the fabric from the
+stored state, so running guests keep their network. No Commit, Withdraw or Fence of
+central is answered until central is served again; what came meanwhile is then carried
+out.
 
 Followers only stand by: no controller, no speaker. The Lease, the token and
-the stored state are all in the state API ([Cells](#cells)), so losing
-central stops no leader unless the two are the same, as they are by default.
+the stored state are all in the state API ([Cells](#cells)). So no leader stops when
+central's ectobase apiserver is lost, and when the Kubernetes cluster under central is lost
+only if the state is there, as it is by default.
 
 **A leader that cannot renew its Lease freezes.** It logs reason `Frozen`, stops
 steps 2 to 4 and refuses every verb, but its speaker keeps its sessions and the
@@ -1220,6 +1232,42 @@ them can change any.
   - An empty speaker on the followers was rejected: its End-of-RIB would
     purge the old leader's stale routes before the new leader originated
     them.
+
+### When central is not served
+
+`/healthz` and `/readyz` say that the process runs. They do not say that central is
+served: the controller serves the cells all the same, and a restart would not help. A
+mistake that stays, such as a missing permission or a wrong address, looks like an outage.
+Look here:
+
+- **The leader's log** shows every case, with the error:
+  - `the connection ended; starting it again` with `connection=central`: every few seconds
+    while central's ectobase apiserver does not answer a new connection, every two minutes
+    while a permission to list or watch is missing (`Failed to watch` names the resource);
+  - `the API does not answer; asking again until it does` with `api=central`, and then
+    `the round of host assessments is incomplete`: the apiserver went away from a
+    connection that was up;
+  - `renewing the provider Lease`: the permission on that Lease is missing;
+  - `the Network controller ended; starting it again`: new Networks do not get ready.
+- **The provider Lease** `network-plugin.evpn.ectobase.dev` in `--provider-lease-namespace`
+  (`ectobase-system`), in the Kubernetes cluster under central. Its annotation
+  `runtime.ectobase.dev/assessment-sequence` rises about every 10 s while central is served,
+  and stands still in each of the first three cases above. Its `renewTime` says less: it
+  goes on while a permission to list is missing, and when the apiserver goes away from a
+  connection that was up. It stops when no replica leads, when a new connection gets no
+  answer, and without the permission on the Lease.
+- **The Machines** show `NetworkReady=False/NoProvider`, and their Pending grants
+  `ProviderAvailable=False/NoProvider`, once `renewTime` is more than 40 s old, and only
+  then. So a missing permission to list does not show there: the grants stay Pending
+  without that reason.
+- **The cells** (`status.servingProviders` of each ComputeCell) show the other side: which
+  providers serve the cell. `evpn.ectobase.dev` stays there while only central is not
+  served, and is missing where the controller does not reach the cell.
+
+```
+kubectl -n ectobase-system get lease network-plugin.evpn.ectobase.dev -o yaml
+kubectl get computecells -o custom-columns='CELL:.metadata.name,SERVED BY:.status.servingProviders[*].name'
+```
 
 ## Failure behaviour
 

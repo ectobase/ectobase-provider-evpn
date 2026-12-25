@@ -16,10 +16,8 @@ import (
 	"google.golang.org/grpc/status"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/ectobase/ectobase/eri/capability"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
@@ -28,7 +26,7 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
-// newDelegating is a backend that central may delegate subjects of.
+// newDelegating is a backend whose store counts, for what central delegates.
 func newDelegating(t *testing.T) (*Backend, *countingStore, *recorder) {
 	t.Helper()
 	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
@@ -38,7 +36,7 @@ func newDelegating(t *testing.T) (*Backend, *countingStore, *recorder) {
 // restarted is another process's backend on the same store.
 func restarted(t *testing.T, st Store, rec Originator) *Backend {
 	t.Helper()
-	b, err := New(context.Background(), Config{Store: st, Originator: rec, Delegation: true})
+	b, err := New(context.Background(), Config{Store: st, Originator: rec})
 	must(t, err)
 	return b
 }
@@ -129,28 +127,6 @@ func stored(t *testing.T, st Store) *Subject {
 	s, err := st.Get(context.Background(), "m1/eth0")
 	must(t, err)
 	return s
-}
-
-// TestDelegationIsASwitch: without Config.Delegation the capability is not
-// advertised and Delegate is Unimplemented, but a delegation that is on
-// record is judged all the same: central's Commit does not get past it.
-func TestDelegationIsASwitch(t *testing.T) {
-	b, st, rec := newDelegating(t)
-	off, err := New(context.Background(), Config{Store: NewMemoryStore(), Originator: &recorder{}})
-	must(t, err)
-	for want, b := range map[string]*Backend{"true": b, "": off} {
-		info, err := b.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})
-		must(t, err)
-		if got := info.GetCapabilities()[capability.Delegation]; got != want {
-			t.Errorf("%s = %q, want %q", capability.Delegation, got, want)
-		}
-	}
-	refused(t, "Delegate with the switch off", m1InA.give(off), "", codes.Unimplemented)
-
-	must(t, m1InA.give(b))
-	off, err = New(context.Background(), Config{Store: st, Originator: rec})
-	must(t, err)
-	refused(t, "central's Commit", commit(off, "a11", 11, active, nodeA), eristatus.ReasonDelegatedToAnother, 0)
 }
 
 // TestADelegationIsStoredWithTheSubject: Delegate and a cell's Commit are one

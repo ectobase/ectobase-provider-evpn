@@ -215,7 +215,7 @@ func (o *outage) controller(t *testing.T, i int, cfg *rest.Config) *logBuffer {
 	t.Helper()
 	log, dir := &logBuffer{stopped: make(chan struct{}, 1)}, t.TempDir()
 	opts := controller.Options{
-		Config: cfg, VNIs: controller.VNIRange{First: 1000, Last: 1099}, Namespace: o.ns, RuntimeEndpoint: "unix://" + dir + "/rt.sock",
+		Config: cfg, Cells: noCells(t), VNIs: controller.VNIRange{First: 1000, Last: 1099}, Namespace: o.ns, RuntimeEndpoint: "unix://" + dir + "/rt.sock",
 		Speaker:       speaker.Config{RouterID: o.locals[i], LocalAddress: o.locals[i], RRs: o.rrs, GracefulRestartTime: o.kept},
 		LeaseDuration: outageLease, ResyncInterval: time.Second, Log: slog.New(slog.NewTextHandler(log, nil)),
 	}
@@ -443,8 +443,9 @@ func (o *outage) probe(t *testing.T, path string) int {
 
 // TestALeaderWithoutTheEctobaseAPI: central's kube-apiserver, with the
 // fabric's state, answers, and its ectobase API does not. A leader that begins then
-// announces everything from that state and holds it, the hosts lose no entry, and
-// the readiness probe says that nobody serves central. It serves again by itself.
+// announces everything from that state and holds it, and the hosts lose no entry. Its
+// probes answer all the while, as it serves the cells. It serves central again by
+// itself.
 func TestALeaderWithoutTheEctobaseAPI(t *testing.T) {
 	for name, begin := range map[string]func(t *testing.T, o *outage, api *apiLink, c *logBuffer){
 		"frozen": func(t *testing.T, o *outage, api *apiLink, c *logBuffer) {
@@ -479,8 +480,8 @@ func TestALeaderWithoutTheEctobaseAPI(t *testing.T) {
 			if c.has("leaderToken=3") {
 				t.Fatal("the leader's part ended, for the ectobase API")
 			}
-			if live, ready := o.probe(t, "/healthz"), o.probe(t, "/readyz"); live != http.StatusOK || ready == http.StatusOK {
-				t.Fatalf("/healthz %d, /readyz %d while the networkprovider does not run; want 200 and an error", live, ready)
+			if live, ready := o.probe(t, "/healthz"), o.probe(t, "/readyz"); live != http.StatusOK || ready != http.StatusOK {
+				t.Fatalf("/healthz %d, /readyz %d while the ectobase API is away; want 200", live, ready)
 			}
 
 			back()

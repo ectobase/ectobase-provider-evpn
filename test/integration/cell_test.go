@@ -190,6 +190,12 @@ type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+// noCells is for a controller of a central without cells: nothing is read of it.
+func noCells(t *testing.T) providercell.Config {
+	t.Helper()
+	return providercell.Config{CertificateDir: t.TempDir(), KnownCells: t.TempDir(), ConfigMap: types.NamespacedName{Namespace: runtimev1alpha1.ProviderNamespace, Name: "none"}}
+}
+
 // knownCells is what the chart gives the controller to serve the cells: the ConfigMap, which
 // it may update by its name, and what is mounted: its content, still empty, and the
 // certificate, here the one of cfg.
@@ -240,7 +246,7 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 	must(t, central.Client.Create(ctx, cm))
 	options := func(local string) controller.Options {
 		return controller.Options{
-			Config: rest.CopyConfig(toCentral), StateConfig: rest.CopyConfig(siteCfg), EnableDelegation: true,
+			Config: rest.CopyConfig(toCentral), StateConfig: rest.CopyConfig(siteCfg),
 			Cells: known,
 			VNIs:  controller.VNIRange{First: 1000, Last: 1099}, Namespace: ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
 			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}},

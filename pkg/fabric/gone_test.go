@@ -43,7 +43,7 @@ func (c *central) machines(context.Context) (map[string]bool, error) {
 func newAsking(t *testing.T) (*Backend, *central, *countingStore, *recorder) {
 	t.Helper()
 	c, st, rec := &central{}, &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
-	b, err := New(context.Background(), Config{Store: st, Originator: rec, Delegation: true, Machines: c.machines})
+	b, err := New(context.Background(), Config{Store: st, Originator: rec, Machines: c.machines})
 	must(t, err)
 	return b, c, st, rec
 }

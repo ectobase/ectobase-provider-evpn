@@ -51,8 +51,11 @@ import (
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
 
+// forCells are the flags with which the controller finds and reaches the cells.
+var forCells = []string{"--cell-certificate-dir=/certs", "--known-cells=/known", "--known-cells-configmap=ns/known"}
+
 func TestFlags(t *testing.T) {
-	c, err := parseFlags([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--vni-range=100-199", "--leader-elect=false", "--fabric=f1"})
+	c, err := parseFlags(append([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--vni-range=100-199", "--leader-elect=false", "--fabric=f1"}, forCells...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +78,8 @@ func TestFlags(t *testing.T) {
 	if o.CollectInterval != controller.DefaultCollectInterval {
 		t.Fatalf("collect interval %v, want the default", o.CollectInterval)
 	}
-	ok := []string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}
+	fabric := []string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}
+	ok := slices.Concat(fabric, forCells)
 	with := func(extra ...string) []string { return append(slices.Clone(ok), extra...) }
 	if c, err := parseFlags(with("--collect-interval=10s")); err != nil || c.options.CollectInterval != 10*time.Second {
 		t.Fatalf("--collect-interval: %+v, %v", c, err)
@@ -90,13 +94,19 @@ func TestFlags(t *testing.T) {
 		c.options.Speaker.GracefulRestartTime != 60 || c.options.Speaker.HoldTime != 30 || c.options.Speaker.KeepaliveInterval != 10 {
 		t.Fatalf("timers: %+v, %v", c, err)
 	}
-	// Delegation is a switch, off by default; the state is central's.
-	if c, err := parseFlags(ok); err != nil || c.options.EnableDelegation || c.options.Cells.CertificateDir != "" || c.stateKubeconfig != "" {
-		t.Fatalf("delegation without its flags: %+v, %v", c, err)
+	// The state is in the Kubernetes cluster under central, unless told otherwise.
+	if c, err := parseFlags(ok); err != nil || c.stateKubeconfig != "" ||
+		c.options.Cells.CertificateDir != "/certs" || c.options.Cells.KnownCells != "/known" || c.options.Cells.ConfigMap.Name != "known" {
+		t.Fatalf("the cells: %+v, %v", c, err)
 	}
-	if c, err := parseFlags(with("--cell-certificate-dir=/certs", "--known-cells=/known", "--known-cells-configmap=ns/known", "--enable-delegation", "--state-kubeconfig=/state")); err != nil || !c.options.EnableDelegation ||
-		c.options.Cells.CertificateDir != "/certs" || c.options.Cells.KnownCells != "/known" || c.options.Cells.ConfigMap.Name != "known" || c.stateKubeconfig != "/state" {
-		t.Fatalf("delegation: %+v, %v", c, err)
+	if c, err := parseFlags(with("--state-kubeconfig=/state")); err != nil || c.stateKubeconfig != "/state" {
+		t.Fatalf("--state-kubeconfig: %+v, %v", c, err)
+	}
+	for i, missing := range forCells {
+		name, _, _ := strings.Cut(missing, "=")
+		if _, err := parseFlags(slices.Concat(fabric, forCells[:i], forCells[i+1:])); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("without %s: %v", name, err)
+		}
 	}
 	pw := filepath.Join(t.TempDir(), "pw")
 	if err := os.WriteFile(pw, []byte("s3cret\n"), 0o600); err != nil {
@@ -107,9 +117,9 @@ func TestFlags(t *testing.T) {
 		t.Fatalf("auth: %+v, %v", c, err)
 	}
 	for _, bad := range [][]string{
-		{"--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"},
-		{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21"},
-		{"--router-id=10.255.0.2", "--rr=10.0.0.1"},
+		append([]string{"--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}, forCells...),
+		append([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21"}, forCells...),
+		append([]string{"--router-id=10.255.0.2", "--rr=10.0.0.1"}, forCells...),
 		with("--vni-range=0-10"),
 		with("--vni-range=10-70000"),
 		with("--vni-range=20-10"),
@@ -123,13 +133,27 @@ func TestFlags(t *testing.T) {
 		with("--bgp-password-file=/nonexistent"),
 		with("--ttl-security-hops=255"),
 		with("--provider-lease-namespace="),
-		with("--cell-certificate-dir=/certs"),
 		with("--graceful-restart-time=30"), // renamed --bgp-graceful-restart-time
 		{"--what"},
 	} {
 		if _, err := parseFlags(bad); err == nil {
 			t.Errorf("%v accepted", bad)
 		}
+	}
+}
+
+// TestRunNeedsTheCertificate: a controller without its certificate for the cells ends at
+// its start and says which file it has no use without.
+func TestRunNeedsTheCertificate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	must(t, clientcmd.WriteToFile(clientcmdapi.Config{Clusters: map[string]*clientcmdapi.Cluster{"a": {Server: "https://127.0.0.1:1"}},
+		Contexts: map[string]*clientcmdapi.Context{"a": {Cluster: "a"}}, CurrentContext: "a"}, path))
+	certs := t.TempDir()
+	c, err := parseFlags([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--kubeconfig=" + path,
+		"--cell-certificate-dir=" + certs, "--known-cells=" + certs, "--known-cells-configmap=ns/known"})
+	must(t, err)
+	if err := run(t.Context(), c, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "--cell-certificate-dir") || !strings.Contains(err.Error(), filepath.Join(certs, "tls.crt")) {
+		t.Fatalf("run without a certificate: %v", err)
 	}
 }
 
@@ -307,7 +331,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s",
 		"--health-probe-bind-address=" + probeAddr,
-		"--enable-delegation", "--cell-certificate-dir=" + inCell.Provider, "--known-cells=" + t.TempDir(), "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells"})
+		"--cell-certificate-dir=" + inCell.Provider, "--known-cells=" + t.TempDir(), "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells"})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -485,7 +509,7 @@ func TestRunMainExitCodes(t *testing.T) {
 	if code := runMain([]string{"--router-id=10.255.0.2"}); code != 2 {
 		t.Errorf("missing flags: exit %d", code)
 	}
-	if code := runMain([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--kubeconfig=/nonexistent"}); code != 1 {
+	if code := runMain(append([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1", "--kubeconfig=/nonexistent"}, forCells...)); code != 1 {
 		t.Errorf("a missing kubeconfig: exit %d", code)
 	}
 }
@@ -517,7 +541,7 @@ func (r refusals) WithGroup(name string) slog.Handler {
 // which on an IPv6 node is a bare IPv6 address and a port: the last colon
 // splits off the port, and the address gets its brackets.
 func TestHealthProbeBindAddressOfAnIPv6Node(t *testing.T) {
-	ok := []string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}
+	ok := append([]string{"--router-id=10.255.0.2", "--bgp-local-address=10.0.0.21", "--rr=10.0.0.1"}, forCells...)
 	for in, want := range map[string]string{
 		"fd00::21:8091":   "[fd00::21]:8091",
 		"[fd00::21]:8091": "[fd00::21]:8091",

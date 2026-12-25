@@ -90,16 +90,13 @@ type Options struct {
 	Config *rest.Config
 	// StateConfig reaches the API server that holds, in Namespace, the
 	// FabricSubjects, the FabricEpoch and the leader-election Lease. Default:
-	// Config. A cell's recovery needs it, the cell's own API and a route
-	// reflector, and nothing else.
+	// Config, the Kubernetes cluster under central. A cell's recovery needs it, the
+	// cell's own API and a route reflector, and nothing else.
 	StateConfig *rest.Config
 	// Cells says how the cells are found and reached that are served directly, also
-	// while central is away (networkprovider.Options.Cells). Without a
-	// CertificateDir none is. They need EnableDelegation.
+	// while central is away (networkprovider.Options.Cells). The CertificateDir is
+	// required.
 	Cells providercell.Config
-	// EnableDelegation lets central delegate subjects to cells
-	// (fabric.Config.Delegation).
-	EnableDelegation bool
 	// Plugin is the network plugin served: the plugin of the network
 	// classes whose interfaces evpn realizes (the grants'
 	// runtime.ectobase.dev/provider label and Fence enforcer name). Default
@@ -149,8 +146,8 @@ type Options struct {
 }
 
 func (o *Options) complete() error {
-	if o.Config == nil || o.Speaker.RouterID == "" || o.Speaker.LocalAddress == "" || len(o.Speaker.RRs) == 0 || o.VNIs.First == 0 {
-		return errors.New("controller: Config, Speaker.RouterID, Speaker.LocalAddress (the reflectors' --originator), Speaker.RRs and VNIs are required")
+	if o.Config == nil || o.Speaker.RouterID == "" || o.Speaker.LocalAddress == "" || len(o.Speaker.RRs) == 0 || o.VNIs.First == 0 || o.Cells.CertificateDir == "" {
+		return errors.New("controller: Config, Speaker.RouterID, Speaker.LocalAddress (the reflectors' --originator), Speaker.RRs, VNIs and Cells.CertificateDir are required")
 	}
 	if o.VNIs.First < 1 || o.VNIs.Last < o.VNIs.First || o.VNIs.Last > 65535 {
 		return fmt.Errorf("controller: VNI range %d-%d is not within 1-65535", o.VNIs.First, o.VNIs.Last)
@@ -236,9 +233,8 @@ func Run(ctx context.Context, o Options) error {
 	ctrl.SetLogger(logr.FromSlogHandler(o.Log.Handler()))
 	l := &leader{o: o, done: make(chan struct{}), ownState: o.StateConfig != nil}
 	if !l.ownState {
-		if o.StateConfig = o.Config; o.Cells.CertificateDir != "" {
-			o.Log.Warn("the fabric's state is in central's API server: the cells recover without central's controllers and its ectobase API, but not without that API server (--state-kubeconfig)")
-		}
+		o.StateConfig = o.Config
+		o.Log.Warn("the fabric's state is in the Kubernetes cluster under central: a cell recovers its Machines while central's ectobase apiserver is away, but not while the kube-apiserver of that cluster is (--state-kubeconfig)")
 		l.o = o
 	}
 	mo := ctrl.Options{
@@ -263,7 +259,8 @@ func Run(ctx context.Context, o Options) error {
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return err
 	}
-	if err := mgr.AddReadyzCheck("networkprovider", l.provider.ready); err != nil {
+	// Not whether central answers: the cells are served all the same.
+	if err := mgr.AddReadyzCheck("ping", healthz.Ping); err != nil {
 		return err
 	}
 	if l.central, err = client.New(o.Config, client.Options{Scheme: Scheme()}); err != nil {
@@ -318,8 +315,6 @@ type leader struct {
 	hooks    *Hooks
 	// lock is the leader-election Lease; nil without leader election.
 	lock *renewLock
-	// provider is how the networkprovider fares, for the readiness probe.
-	provider service
 	// started is set when Start begins; done is closed when it returned.
 	started atomic.Bool
 	done    chan struct{}
@@ -492,7 +487,6 @@ func (l *leader) lead(ctx context.Context) error {
 		Originator: sp, ResyncInterval: o.ResyncInterval, Log: o.Log.With("component", "backend"),
 		Leading:  l.leading,
 		Machines: l.machineUIDs, GCInterval: o.CollectInterval,
-		Delegation: o.EnableDelegation,
 	})
 	if err != nil {
 		return err
@@ -537,15 +531,11 @@ func (l *leader) lead(ctx context.Context) error {
 	}
 	defer stop()
 	// Read now, and not when the process started: a standby does not follow them.
-	var cells *providercell.Cells
-	if o.Cells.CertificateDir != "" {
-		cells = providercell.New(o.Cells)
-	}
+	cells := providercell.New(o.Cells)
 	networks.Go(func() { l.keep(ctx, "the Network controller", l.runNetworks) })
 	l.keep(ctx, "the networkprovider", func(ctx context.Context) error {
-		l.provider.begins()
 		// Its cells need no election of their own: this one covers the process.
-		err := networkprovider.Run(ctx, networkprovider.Options{
+		return networkprovider.Run(ctx, networkprovider.Options{
 			Plugin:                 o.Plugin,
 			ProviderLeaseNamespace: o.ProviderLeaseNamespace,
 			Hooks:                  l.hooks,
@@ -556,8 +546,6 @@ func (l *leader) lead(ctx context.Context) error {
 			MetricsBindAddress:     "0",
 			Cells:                  cells,
 		})
-		l.provider.ended(ctx, err)
-		return err
 	})
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, errDeposed):

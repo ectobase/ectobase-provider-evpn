@@ -25,9 +25,9 @@
 # gone), the FabricEpoch (the leader-token counter; deleted, the next
 # leader creates it again above every stored token) and the
 # leader-election Lease. With controller.state.kubeconfigSecret they are in
-# another API server, with this Role (state.yaml); in central the controller
-# then only reads the FabricEpoch: it refuses to start with an empty state
-# while the old one is here.
+# another API server, with this Role (state.yaml); in the Kubernetes cluster under
+# central the controller then only reads the FabricEpoch: it refuses to start
+# with an empty state while the old one is here.
 # In --provider-lease-namespace, which equals the core controller
 # manager's (Role): the networkprovider's provider Lease,
 # network-plugin.evpn.ectobase.dev and no other, which it renews by
@@ -495,10 +495,13 @@ spec:
             - "--bgp-keepalive=3"
             - "--bgp-local-address=$(HOST_IP)"
             - "--bgp-password-file=/etc/ectobase/evpn/originators/password"
+            - "--cell-certificate-dir=/etc/ectobase/cell-certificate"
             - "--collect-interval=1m"
             - "--fabric=default"
             - "--fabric-mtu=1500"
             - "--health-probe-bind-address=$(HOST_IP):8091"
+            - "--known-cells=/etc/ectobase/known-cells"
+            - "--known-cells-configmap=ectobase-providers/ectobase-provider-evpn-known-cells"
             - "--leader-elect=true"
             - "--log-level=info"
             - "--metrics-bind-address=0"
@@ -549,6 +552,12 @@ spec:
             - name: originators
               mountPath: /etc/ectobase/evpn/originators
               readOnly: true
+            - name: known-cells
+              mountPath: /etc/ectobase/known-cells
+              readOnly: true
+            - name: cell-certificate
+              mountPath: /etc/ectobase/cell-certificate
+              readOnly: true
       volumes:
         - name: run
           emptyDir: {}
@@ -556,6 +565,14 @@ spec:
           secret:
             secretName: e2e-bgp-originators
             defaultMode: 0440
+        - name: known-cells
+          configMap:
+            name: ectobase-provider-evpn-known-cells
+        - name: cell-certificate
+          secret:
+            secretName: ectobase-provider-evpn-controller-cells
+            defaultMode: 0440
+            optional: true
 
 ---
 # Source: ectobase-provider-evpn/templates/rr.yaml

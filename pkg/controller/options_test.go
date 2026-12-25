@@ -6,9 +6,11 @@ package controller
 import (
 	"testing"
 
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+	"github.com/ectobase/ectobase/pkg/providercell"
 
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
@@ -17,6 +19,7 @@ func validOptions() Options {
 	return Options{
 		Config: &rest.Config{}, VNIs: VNIRange{First: 100, Last: 199},
 		Speaker: speaker.Config{RouterID: "10.255.0.2", LocalAddress: "10.0.0.21", RRs: []string{"10.0.0.1"}},
+		Cells:   providercell.Config{CertificateDir: "/certs", KnownCells: "/known", ConfigMap: types.NamespacedName{Namespace: "ns", Name: "known"}},
 	}
 }
 
@@ -67,6 +70,7 @@ func TestOptionsRequire(t *testing.T) {
 		"no reflector":     func(o *Options) { o.Speaker.RRs = nil },
 		"no local address": func(o *Options) { o.Speaker.LocalAddress = "" },
 		"no VNIs":          func(o *Options) { o.VNIs = VNIRange{} },
+		"no certificate":   func(o *Options) { o.Cells.CertificateDir = "" },
 	} {
 		o := validOptions()
 		edit(&o)

@@ -272,6 +272,8 @@ func TestFabric(t *testing.T) {
 			t.Fatal(err)
 		}
 		atEnd(func() { _ = os.RemoveAll(dir) })
+		// For the cells, of which there are none here.
+		centraltest.ProviderCertificate(t, dir, controller.DefaultPlugin)
 		// The controller is the reflector's originator from 127.0.0.2,
 		// with the originators' password, GTSM and its default timers
 		// (graceful restart 30 s, hold 9 s, keepalive 3 s).
@@ -279,7 +281,8 @@ func TestFabric(t *testing.T) {
 			"--kubeconfig="+kubeconfig(t, dir, "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID), "--vni-range=10000-10099",
 			"--router-id=10.255.255.1", "--bgp-local-address=127.0.0.2", "--rr=127.0.0.1",
 			"--bgp-password-file="+os.Getenv("ECTOBASE_E2E_ORIGINATOR_PASSWORD_FILE"), "--ttl-security-hops=1",
-			"--runtime-endpoint=unix://"+dir+"/rt.sock", "--resync-interval=2s")
+			"--runtime-endpoint=unix://"+dir+"/rt.sock", "--resync-interval=2s",
+			"--cell-certificate-dir="+dir, "--known-cells="+dir, "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells")
 		lease := &coordinationv1.Lease{}
 		eventually(t, "the controller's Lease held", func() bool {
 			return c.Get(ctx, client.ObjectKey{Namespace: controller.DefaultNamespace, Name: controller.LeaderElectionID}, lease) == nil &&

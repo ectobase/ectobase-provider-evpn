@@ -1,4 +1,4 @@
-# The controller serves the cells directly, with a certificate of cert-manager. It keeps
+# The controller has a certificate of cert-manager for the cells. It keeps
 # its state in an API server of its own, and connects only to that one and to what is
 # named here.
 bgpPasswords:
@@ -9,7 +9,6 @@ certManager:
   enabled: true
 controller:
   hostNetwork: false
-  enableDelegation: true
   state:
     kubeconfigSecret: evpn-state
     api: {cidr: 172.18.0.9/32, port: 6443}

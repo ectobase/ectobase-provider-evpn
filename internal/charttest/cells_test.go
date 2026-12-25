@@ -5,7 +5,6 @@ package charttest_test
 
 import (
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -35,9 +34,6 @@ func pod(t *testing.T, d *unstructured.Unstructured, container string) (volumes 
 	return volumes, paths
 }
 
-// cells are the args of a controller that serves the cells.
-var cells = []string{"--set", "controller.enableDelegation=true"}
-
 // egress returns the egress rules of the one NetworkPolicy, as text.
 func egress(t *testing.T, objs []*unstructured.Unstructured, name string) string {
 	t.Helper()
@@ -63,12 +59,13 @@ func controller(t *testing.T, args ...string) ([]*unstructured.Unstructured, *un
 	return objs, charttest.Find(t, objs, "Deployment", deployment)
 }
 
-// By default the controller serves central alone, keeps its state there, does
-// not advertise delegation, and no policy limits what it connects to.
-func TestNoCellsByDefault(t *testing.T) {
+// By default the controller keeps its state in the Kubernetes cluster under central, no
+// policy limits what it connects to, and another PKI than cert-manager makes its
+// certificate.
+func TestDefaults(t *testing.T) {
 	objs, d := controller(t)
 	for _, a := range charttest.ContainerArgs(t, d, "controller") {
-		if strings.HasPrefix(a, "--known-cells") || strings.HasPrefix(a, "--cell-certificate-dir") || strings.HasPrefix(a, "--enable-delegation") || strings.HasPrefix(a, "--state-kubeconfig") {
+		if strings.HasPrefix(a, "--state-kubeconfig") {
 			t.Errorf("args have %s", a)
 		}
 	}
@@ -80,11 +77,10 @@ func TestNoCellsByDefault(t *testing.T) {
 	charttest.Find(t, objs, "Role", deployment)
 }
 
-// With delegation the controller has the ConfigMap of the cells it knows, may read and
-// update that one and no other, and has the Secret with its certificate, without which it
-// starts too.
+// The controller has the ConfigMap of the cells it knows, may read and update that one and
+// no other, and has the Secret with its certificate, without which it starts too, to say so.
 func TestCells(t *testing.T) {
-	objs, d := controller(t, cells...)
+	objs, d := controller(t)
 	volumes, paths := pod(t, d, "controller")
 	args := charttest.ContainerArgs(t, d, "controller")
 	const known = charttest.Release + "-known-cells"
@@ -112,15 +108,10 @@ func TestCells(t *testing.T) {
 		t.Errorf("the certificate is from Secret %q", name)
 	}
 	if optional, _, _ := unstructured.NestedBool(volumes["cell-certificate"], "secret", "optional"); !optional {
-		t.Error("the pod does not start, for central, without the Secret of its certificate")
-	}
-	for _, o := range objs {
-		if o.GetKind() == "Certificate" {
-			t.Error("a Certificate without certManager.enabled")
-		}
+		t.Error("without the Secret of its certificate the pod waits, and the controller cannot say what is missing")
 	}
 
-	objs, _ = controller(t, append(slices.Clone(cells), "--set", "certManager.enabled=true")...)
+	objs, _ = controller(t, "--set", "certManager.enabled=true")
 	c := charttest.Find(t, objs, "Certificate", secret)
 	spec := c.Object["spec"].(map[string]any)
 	if spec["secretName"] != secret || c.GetNamespace() != "ectobase-providers" || spec["commonName"] != "system:provider:evpn.ectobase.dev" ||
@@ -130,13 +121,28 @@ func TestCells(t *testing.T) {
 	}
 }
 
-func TestDelegationIsEnabledByABool(t *testing.T) {
-	_, d := controller(t, "--set", "controller.enableDelegation=true")
-	if args := charttest.ContainerArgs(t, d, "controller"); !slices.Contains(args, "--enable-delegation=true") {
-		t.Errorf("args %q", args)
-	}
-	if out := charttest.RenderError(t, chart, append(slices.Clone(charttest.Required), "--set-string", "controller.enableDelegation=false")...); !strings.Contains(out, "controller.enableDelegation must be true or false") {
-		t.Errorf("the string false: %s", out)
+// In a cluster that lacks what the certificate comes from, the chart fails and names it; a
+// pod that never gets ready would not.
+func TestTheCertificateIsRequired(t *testing.T) {
+	const secret = deployment + "-cells"
+	issued := []string{"--set", "certManager.enabled=true"}
+	known, _ := controller(t, issued...)
+	for name, tc := range map[string]struct {
+		args, has []string
+		want      string // "": it renders
+	}{
+		"no Secret":            {nil, []string{"Issuer/ectobase-provider-ca"}, "the Secret " + secret + " is not in ectobase-providers"},
+		"the Secret":           {nil, []string{"Secret/" + secret}, ""},
+		"no Issuer":            {issued, nil, "certManager.enabled needs the Issuer ectobase-provider-ca"},
+		"the Issuer":           {issued, []string{"Issuer/ectobase-provider-ca"}, ""},
+		"certManager a string": {[]string{"--set-string", "certManager.enabled=false"}, nil, "certManager.enabled must be true or false"},
+	} {
+		args := slices.Concat(charttest.Required, tc.args, charttest.Cluster(t, known, "ectobase-providers", tc.has...))
+		if tc.want == "" {
+			charttest.Render(t, chart, args...)
+		} else if out := charttest.RenderError(t, chart, args...); !strings.Contains(out, tc.want) {
+			t.Errorf("%s: %s", name, out)
+		}
 	}
 }
 
@@ -203,7 +209,7 @@ func TestEgressPolicy(t *testing.T) {
 	on := []string{"--set", "egressPolicy.enabled=true,controller.hostNetwork=false"}
 	others := []string{"--set-json", `egressPolicy.others=[{"to":[{"ipBlock":{"cidr":"172.20.0.0/16"}}]}]`}
 	state := []string{"--set", "controller.state.kubeconfigSecret=s,controller.state.api.cidr=172.18.0.9/32"}
-	objs, d := controller(t, slices.Concat(cells, on, others, state)...)
+	objs, d := controller(t, slices.Concat(on, others, state)...)
 	want := "[" + rule("172.18.0.9/32", 6443) + " map[to:[map[ipBlock:map[cidr:172.20.0.0/16]]]]]"
 	if got := egress(t, objs, deployment); got != want {
 		t.Errorf("egress\n%s, want\n%s", got, want)
@@ -217,9 +223,9 @@ func TestEgressPolicy(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no others":       {slices.Concat(cells, on), "egressPolicy.others is required"},
-		"the state's api": {slices.Concat(cells, on, others, state, []string{"--set", "controller.state.api.cidr="}), "controller.state.api.cidr"},
-		"hostNetwork":     {slices.Concat(cells, on, others, []string{"--set", "controller.hostNetwork=true"}), "controller.hostNetwork: false"},
+		"no others":       {on, "egressPolicy.others is required"},
+		"the state's api": {slices.Concat(on, others, state, []string{"--set", "controller.state.api.cidr="}), "controller.state.api.cidr"},
+		"hostNetwork":     {slices.Concat(on, others, []string{"--set", "controller.hostNetwork=true"}), "controller.hostNetwork: false"},
 	} {
 		if out := charttest.RenderError(t, chart, slices.Concat(charttest.Required, tc.args)...); !strings.Contains(out, tc.want) {
 			t.Errorf("%s: %s", name, out)
@@ -227,28 +233,18 @@ func TestEgressPolicy(t *testing.T) {
 	}
 }
 
-// NOTES warn that cells whose controller keeps its state in central depend on
-// central for a recovery, and say what to apply where it does not.
+// NOTES ask to decide where the records live, say where they are now, and what to apply to
+// an API server of their own.
 func TestNotesOnTheState(t *testing.T) {
-	const warning, apply = "no cell\nrecovers a Machine", "-controller-state"
-	for _, tc := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"no cells", nil, ""},
-		{"cells", cells, warning},
-		{"cells and a state", append(slices.Clone(cells), "--set", "controller.state.kubeconfigSecret=s"), apply},
-	} {
-		out, err := exec.Command("helm", slices.Concat([]string{"install", charttest.Release, chart, "--dry-run=client", "--namespace", charttest.Namespace}, charttest.Required, tc.args)...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s: %v\n%s", tc.name, err, out)
+	const decide = "DECIDE BEFORE THE FIRST VM where the fabric's records live"
+	under, own := "in the Kubernetes cluster under central", "get configmap "+deployment+"-state"
+	for want, args := range map[string][]string{under: nil, own: {"--set", "controller.state.kubeconfigSecret=s"}} {
+		notes := charttest.Notes(t, chart, slices.Concat(charttest.Required, args)...)
+		if !strings.Contains(notes, decide) || strings.Contains(notes, under) != (want == under) || strings.Contains(notes, own) != (want == own) {
+			t.Errorf("%v: the notes say %q", args, notes)
 		}
-		_, notes, _ := strings.Cut(string(out), "\nNOTES:\n")
-		for _, s := range []string{warning, apply} {
-			if strings.Contains(notes, s) != (s == tc.want) {
-				t.Errorf("%s: the notes say %q", tc.name, notes)
-			}
-		}
+	}
+	if notes := charttest.Notes(t, chart, slices.Concat(charttest.Required, []string{"--set", "controller.enabled=false"})...); strings.Contains(notes, decide) {
+		t.Errorf("without a controller: %q", notes)
 	}
 }

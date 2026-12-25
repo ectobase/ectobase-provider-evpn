@@ -17,9 +17,10 @@ func TestChartFlags(t *testing.T) {
 		"--set", "controller.flags.router-id=10.0.0.1,controller.flags.bgp-local-address=10.0.0.1")...)
 	d := charttest.Find(t, objs, "Deployment", charttest.Release+"-controller")
 	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, d, "controller"), parseFlags,
-		"rr", "router-id", "bgp-local-address", "health-probe-bind-address")
+		"rr", "router-id", "bgp-local-address", "health-probe-bind-address",
+		"cell-certificate-dir", "known-cells", "known-cells-configmap")
 	fs, _ := newFlagSet()
 	// --register is the chart's Job's (register.yaml).
 	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "controller"),
-		"register", "state-kubeconfig", "enable-delegation", "cell-certificate-dir", "known-cells", "known-cells-configmap")
+		"register", "state-kubeconfig", "cell-certificate-dir", "known-cells", "known-cells-configmap")
 }

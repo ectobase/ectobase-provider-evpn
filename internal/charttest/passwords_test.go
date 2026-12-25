@@ -62,6 +62,7 @@ func checkPasswords(t *testing.T, objs []*unstructured.Unstructured, secrets map
 		w := workload(t, objs, component)
 		args := charttest.ContainerArgs(t, w, component)
 		vols := secretVolumes(t, w)
+		delete(vols, "cell-certificate") // TestCells has that one
 		var want []string
 		for which, flag := range files {
 			if secrets == nil {

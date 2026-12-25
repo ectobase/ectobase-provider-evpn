@@ -184,7 +184,7 @@ func (run *controllerRun) start(t *testing.T, leaderElection bool) {
 	go func() {
 		defer close(run.stopped)
 		run.err = controller.Run(ctx, controller.Options{
-			Config: provider, VNIs: controller.VNIRange{First: 1000, Last: 1099},
+			Config: provider, Cells: noCells(t), VNIs: controller.VNIRange{First: 1000, Last: 1099},
 			Namespace: run.ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
 			Speaker:        speaker.Config{RouterID: run.local, LocalAddress: run.local, RRs: []string{run.rrAddr}},
 			ResyncInterval: time.Second, CollectInterval: time.Second, DisableLeaderElection: !leaderElection,

@@ -4,11 +4,13 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# true: cert-manager issues the certificate with which the controller reaches the cells
-# (controller.enableDelegation), with the Issuer ectobase-provider-ca that core's central
-# chart makes. false: another PKI fills the Secret, tls.crt and tls.key, with the name
-# system:provider:evpn.ectobase.dev and the group ectobase:cell-providers. A renewed one
-# needs no restart. A bool.
+# The certificate with which the controller reaches the cells, in the Secret
+# <release>-controller-cells of ectobase-providers. It is required. true: cert-manager
+# issues it, with the Issuer ectobase-provider-ca that core's central chart makes. false:
+# another PKI fills the Secret before the install, tls.crt and tls.key, with the name
+# system:provider:evpn.ectobase.dev and the group ectobase:cell-providers. Without the
+# Issuer or the Secret the install fails and says so. A renewed certificate needs no
+# restart. A bool.
 certManager:
   enabled: false
 
@@ -50,23 +52,17 @@ controller:
   hostNetwork: true
   nodeSelector: {}
   tolerations: []
-  # true: --enable-delegation. The provider then advertises delegation, central lets its
-  # cells recover Machines on their own, and the networkprovider serves every cell
-  # directly, besides central (core's docs/deployment.md, "A provider that serves cells
-  # directly"). It finds the cells in central, and needs a certificate for them, in the
-  # Secret <release>-controller-cells of ectobase-providers (certManager). Never turn it
-  # off while delegations exist. A bool.
-  enableDelegation: false
   # The API server that holds the controller's own state: its FabricSubjects,
   # the FabricEpoch and its election Lease, all in flags.namespace. Empty: the
-  # kube-apiserver of central, and then a cell recovers no Machine by itself
-  # while that is away. Else a Secret of ectobase-providers with the key
-  # "kubeconfig" and the files it names, relative to it. In central the
-  # controller may then only read its FabricEpoch; what that API server needs
-  # (the namespace, two CRDs, the ServiceAccount and its Role) is in the
-  # ConfigMap <release>-controller-state of the release's namespace, to be
-  # applied there. Decide it at the first install: moving the state is not
-  # supported, and the controller refuses to start if central still has it.
+  # Kubernetes cluster under central, and then no cell recovers a Machine with
+  # an evpn interface while the kube-apiserver of that cluster is away. Else a
+  # Secret of ectobase-providers with the key "kubeconfig" and the files it
+  # names, relative to it. In the cluster under central the controller may then
+  # only read its FabricEpoch; what the other API server needs (the namespace,
+  # two CRDs, the ServiceAccount and its Role) is in the ConfigMap
+  # <release>-controller-state of the release's namespace, to be applied there.
+  # Decide it before the first VM: the state cannot be moved, and the
+  # controller refuses to start if the cluster under central still has it.
   state:
     kubeconfigSecret: ""
     # Where it is; read only with egressPolicy.enabled.

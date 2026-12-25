@@ -41,15 +41,17 @@ func routeAt(tail string, epoch uint32, node string) routes.Route {
 	return r
 }
 
-// TestTheBackendFencesBySubject: it says that its Fence needs no host to be named, and
-// does not claim to cut off by addresses.
-func TestTheBackendFencesBySubject(t *testing.T) {
+// TestTheBackendsCapabilities: it takes delegations, and says that its Fence needs no
+// host to be named; it does not claim to cut off by addresses.
+func TestTheBackendsCapabilities(t *testing.T) {
 	b, _, _ := newBackend(t)
 	info, err := b.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})
 	must(t, err)
 	caps := info.GetCapabilities()
-	if caps[capability.SubjectFencing] != "true" {
-		t.Errorf("%s = %q, want true", capability.SubjectFencing, caps[capability.SubjectFencing])
+	for _, c := range []string{capability.SubjectFencing, capability.Delegation} {
+		if caps[c] != "true" {
+			t.Errorf("%s = %q, want true", c, caps[c])
+		}
 	}
 	if got, ok := caps["eri.ectobase.dev/address-fencing"]; ok {
 		t.Errorf("address-fencing = %q, want none", got)

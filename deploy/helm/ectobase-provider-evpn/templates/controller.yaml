@@ -9,16 +9,14 @@
 {{- if $originators }}
 {{- $_ := set $flags "bgp-password-file" "/etc/ectobase/evpn/originators/password" }}
 {{- end }}
-{{- /* With delegation the networkprovider serves the cells directly. */}}
-{{- $certificate := "" }}
-{{- if include "ectobase.bool" (list $v.enableDelegation "controller.enableDelegation") }}
-{{- $_ := set $flags "enable-delegation" true }}
-{{- $certificate = printf "%s-controller-cells" .Release.Name }}
-{{- include "ectobase.cellFlags" (list . $flags true) }}
-{{- if include "ectobase.bool" (list .Values.certManager.enabled "certManager.enabled") }}
+{{- /* The networkprovider serves the cells directly. */}}
+{{- $certificate := printf "%s-controller-cells" .Release.Name }}
+{{- include "ectobase.cellFlags" (list . $flags) }}
+{{- $issued := include "ectobase.bool" (list .Values.certManager.enabled "certManager.enabled") }}
+{{- include "ectobase.cellCertificateIsThere" (list . $certificate "evpn.ectobase.dev") }}
+{{- if $issued }}
 {{ include "ectobase.cellCertificate" (list . "controller" $certificate "evpn.ectobase.dev") }}
 ---
-{{- end }}
 {{- end }}
 {{- $state := $v.state.kubeconfigSecret }}
 {{- if $state }}
@@ -129,9 +127,7 @@ spec:
               mountPath: /etc/ectobase/state
               readOnly: true
             {{- end }}
-            {{- if $certificate }}
-            {{- include "ectobase.cellMounts" true | nindent 12 }}
-            {{- end }}
+            {{- include "ectobase.cellMounts" . | nindent 12 }}
       volumes:
         - name: run
           emptyDir: {}
@@ -147,7 +143,5 @@ spec:
             secretName: {{ $state }}
             defaultMode: 0440
         {{- end }}
-        {{- if $certificate }}
         {{- include "ectobase.cellVolumes" (list . $certificate) | nindent 8 }}
-        {{- end }}
 {{- end }}

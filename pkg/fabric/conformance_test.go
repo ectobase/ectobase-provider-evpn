@@ -56,39 +56,34 @@ func realBackend(t *testing.T) (*Backend, *CRDStore, *speaker.Speaker) {
 }
 
 // TestNetworkRuntimeConformance runs core's NetworkRuntime suite against
-// the real backend, with delegation and without.
+// the real backend.
 func TestNetworkRuntimeConformance(t *testing.T) {
-	for name, delegation := range map[string]bool{"delegation": true, "no delegation": false} {
-		t.Run(name, func(t *testing.T) {
-			b, store, _ := realBackend(t)
-			cfg := b.cfg
-			cfg.Delegation = delegation
-			// Another process: it reads what the last one stored, and draws a
-			// leader token above its.
-			start := func(t *testing.T) grpc.ClientConnInterface {
-				next := *store
-				next.LeaderToken++
-				store, cfg.Store = &next, &next
-				b, err := New(context.Background(), cfg)
-				must(t, err)
-				return eritest.Serve(t, b.Register)
-			}
-			conn := &endpoint{start(t)}
-			conformance.NetworkRuntime(t, conformance.NetworkRuntimeFixture{
-				Dial:          func(*testing.T) grpc.ClientConnInterface { return conn },
-				NewContext:    func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return contextOf(s).Encode() },
-				SourceBinding: func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return bindingOf(nodeA, contextOf(s).MAC) },
-				TargetBinding: func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return bindingOf(nodeB, contextOf(s).MAC) },
-				BindingAt: func(_ *testing.T, s *corev1alpha1.NetworkSubject, address string) []byte {
-					return bindingOf(address, contextOf(s).MAC)
-				},
-				MaxEpoch: math.MaxUint32,
-				// The server outlives the row that restarts it.
-				Restart:     func(*testing.T) { conn.ClientConnInterface = start(t) },
-				CallTimeout: 30 * time.Second,
-			})
-		})
+	b, store, _ := realBackend(t)
+	cfg := b.cfg
+	// Another process: it reads what the last one stored, and draws a
+	// leader token above its.
+	start := func(t *testing.T) grpc.ClientConnInterface {
+		next := *store
+		next.LeaderToken++
+		store, cfg.Store = &next, &next
+		b, err := New(context.Background(), cfg)
+		must(t, err)
+		return eritest.Serve(t, b.Register)
 	}
+	conn := &endpoint{start(t)}
+	conformance.NetworkRuntime(t, conformance.NetworkRuntimeFixture{
+		Dial:          func(*testing.T) grpc.ClientConnInterface { return conn },
+		NewContext:    func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return contextOf(s).Encode() },
+		SourceBinding: func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return bindingOf(nodeA, contextOf(s).MAC) },
+		TargetBinding: func(_ *testing.T, s *corev1alpha1.NetworkSubject) []byte { return bindingOf(nodeB, contextOf(s).MAC) },
+		BindingAt: func(_ *testing.T, s *corev1alpha1.NetworkSubject, address string) []byte {
+			return bindingOf(address, contextOf(s).MAC)
+		},
+		MaxEpoch: math.MaxUint32,
+		// The server outlives the row that restarts it.
+		Restart:     func(*testing.T) { conn.ClientConnInterface = start(t) },
+		CallTimeout: 30 * time.Second,
+	})
 }
 
 // endpoint is the backend's address: a client dialled before a restart reaches the
