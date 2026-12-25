@@ -560,7 +560,8 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--leader-elect`** (default true) should stay on.
 - **`--runtime-endpoint`** is the in-process NetworkRuntime socket.
 - **`--health-probe-bind-address`** (default `:8091`; `0` is off) serves
-  `/healthz` and `/readyz`. A bare IPv6 address with a port (such as
+  `/healthz` and `/readyz` (which fails while the networkprovider does not serve,
+  see [Leader election](#leader-election)). A bare IPv6 address with a port (such as
   `$(HOST_IP):8091` on an IPv6 node) is split at the last colon.
 
 ### Agent
@@ -716,8 +717,8 @@ and running guests are not affected. A cell whose API is away delays no
 other.
 
 **While central is away**, and the state API is another one that answers, the
-leader goes on, and one can start and take over. The Network controller waits and
-starts again, and nothing is collected. No new Network, lease or delegation is
+leader goes on, and one can start and take over. What serves central starts
+again until it is back, and nothing is collected. No new Network, lease or delegation is
 made. **If the state API is away**, which by default is central's own, nobody leads
 and nothing changes in the fabric, but it stays as it is (see
 [Leader election](#leader-election)).
@@ -1048,8 +1049,20 @@ leader runs, in this order:
 2. the backend;
 3. core's networkprovider (with its own leader election disabled, so it
    never talks to a backend whose speaker is down);
-4. the Network controller, which starts again on its own when central was
-   away.
+4. the Network controller.
+
+**Steps 3 and 4 need central's ectobase API, steps 1 and 2 do not.** When 3 or 4
+ends with an error, it starts again 2 s later, for as long as this replica leads.
+The speaker keeps its sessions meanwhile, and a new leader announces the fabric from
+the stored state, so running guests keep their network. No Commit, Withdraw or Fence
+of central is answered until the networkprovider runs again; it then carries out
+what came meanwhile. A mistake that stays, such as a missing permission or a wrong
+address, looks the same, so watch for it:
+
+- Every end is logged, with its error: `the networkprovider ended; starting it
+  again`, or `the Network controller ended; starting it again`.
+- `/readyz` fails from the first end of the networkprovider until it has run for 3
+  minutes without another. `/healthz` answers, as a restart would not help.
 
 Followers only stand by: no controller, no speaker. The Lease, the token and
 the stored state are all in the state API ([Cells](#cells)), so losing

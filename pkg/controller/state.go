@@ -9,8 +9,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -83,16 +85,15 @@ func (l *leader) checkState(ctx context.Context) error {
 	}
 }
 
-// keepNetworks runs the Network controller, on central, until ctx is done. It
-// has a manager of its own, started again when it ended: central being away
-// ends nothing else.
-func (l *leader) keepNetworks(ctx context.Context) {
+// keep runs what serves central until ctx is done: again when it ended, and only
+// then, as central being away ends nothing else of the leader's part.
+func (l *leader) keep(ctx context.Context, what string, run func(context.Context) error) {
 	for {
-		err := l.runNetworks(ctx)
+		err := run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		l.o.Log.Error("the Network controller ended; starting it again", "error", err)
+		l.o.Log.Error(what+" ended; starting it again", "error", err)
 		select {
 		case <-ctx.Done():
 			return
@@ -101,6 +102,50 @@ func (l *leader) keepNetworks(ctx context.Context) {
 	}
 }
 
+// settled is how long a networkprovider that ended before must run to count as
+// ready: longer than controller-runtime waits for an informer (2 minutes), as that
+// is when one that may not list something ends.
+const settled = 3 * time.Minute
+
+// service tells whether the networkprovider serves: not from when it ended with an
+// error until its next run has settled.
+type service struct {
+	mu sync.Mutex
+	// err is why it ended last, nil if it never did; since is when it was
+	// started after that, zero while it is not running.
+	err   error
+	since time.Time
+}
+
+func (s *service) begins() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.since = time.Now()
+}
+
+// ended notes the end of a run that ctx was for: none if ctx is done.
+func (s *service) ended(ctx context.Context, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.since = time.Time{}
+	if ctx.Err() != nil {
+		s.err = nil
+	} else if s.err = err; err == nil {
+		s.err = errors.New("it ended without an error")
+	}
+}
+
+// ready is the readiness probe's check. A standby and a frozen leader are ready.
+func (s *service) ready(*http.Request) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err == nil || (!s.since.IsZero() && time.Since(s.since) >= settled) {
+		return nil
+	}
+	return fmt.Errorf("the networkprovider does not serve, or not for long enough to tell: it ended with: %w", s.err)
+}
+
+// runNetworks runs the Network controller, on central, with a manager of its own.
 func (l *leader) runNetworks(ctx context.Context) error {
 	mgr, err := ctrl.NewManager(l.o.Config, ctrl.Options{
 		Scheme:     Scheme(),

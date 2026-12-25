@@ -19,7 +19,11 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
+	apiregistrationhelper "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1/helper"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -145,7 +149,22 @@ const (
 type logBuffer struct {
 	mu sync.Mutex
 	b  strings.Builder
+	// stopped, while it is full, keeps the replica from running (stop, start);
+	// end ends its run.
+	stopped chan struct{}
+	end     context.CancelFunc
 }
+
+// stop ends the replica's process, until start.
+func (l *logBuffer) stop() {
+	l.mu.Lock()
+	end := l.end
+	l.mu.Unlock()
+	end()
+	l.stopped <- struct{}{}
+}
+
+func (l *logBuffer) start() { <-l.stopped }
 
 func (l *logBuffer) Write(p []byte) (int, error) {
 	l.mu.Lock()
@@ -170,11 +189,13 @@ type outage struct {
 	macs []string
 	vni  uint32
 	dp   *dataplane.Fake
+	// kept is how long the reflectors keep a lost leader's routes, in seconds.
+	kept uint32
 }
 
 func newOutage(t *testing.T, replicas int) *outage {
 	t.Helper()
-	o := &outage{ns: newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"}), want: map[string]string{},
+	o := &outage{kept: outageRestart, ns: newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"}), want: map[string]string{},
 		health: net.JoinHostPort("127.0.0.1", fmt.Sprint(bgptest.FreePort(t)))}
 	for range replicas {
 		o.locals = append(o.locals, bgptest.Loopback(t))
@@ -192,10 +213,10 @@ func newOutage(t *testing.T, replicas int) *outage {
 // Replica 0 serves its probes at o.health.
 func (o *outage) controller(t *testing.T, i int, cfg *rest.Config) *logBuffer {
 	t.Helper()
-	log, dir := &logBuffer{}, t.TempDir()
+	log, dir := &logBuffer{stopped: make(chan struct{}, 1)}, t.TempDir()
 	opts := controller.Options{
 		Config: cfg, VNIs: controller.VNIRange{First: 1000, Last: 1099}, Namespace: o.ns, RuntimeEndpoint: "unix://" + dir + "/rt.sock",
-		Speaker:       speaker.Config{RouterID: o.locals[i], LocalAddress: o.locals[i], RRs: o.rrs, GracefulRestartTime: outageRestart},
+		Speaker:       speaker.Config{RouterID: o.locals[i], LocalAddress: o.locals[i], RRs: o.rrs, GracefulRestartTime: o.kept},
 		LeaseDuration: outageLease, ResyncInterval: time.Second, Log: slog.New(slog.NewTextHandler(log, nil)),
 	}
 	if i == 0 {
@@ -205,8 +226,21 @@ func (o *outage) controller(t *testing.T, i int, cfg *rest.Config) *logBuffer {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for ctx.Err() == nil {
-			_, _ = fmt.Fprintf(log, "ended: %v\n", controller.Run(ctx, opts))
+		for {
+			// Taken by the running process, or by stop.
+			select {
+			case <-ctx.Done():
+				return
+			case log.stopped <- struct{}{}:
+			}
+			run, end := context.WithCancel(ctx)
+			log.mu.Lock()
+			log.end = end
+			log.mu.Unlock()
+			err := controller.Run(run, opts)
+			end()
+			_, _ = fmt.Fprintf(log, "ended: %v\n", err)
+			<-log.stopped
 			select {
 			case <-ctx.Done():
 			case <-time.After(time.Second):
@@ -356,5 +390,154 @@ func TestATakeoverFromAFrozenLeader(t *testing.T) {
 	end := time.Now()
 	o.keepsUntil(t, "the old copies' end", time.Minute, func() bool { return time.Since(end) > (outageRestart+3)*time.Second })
 	o.reaches(t)
+	releaseGrants(t, o.ns, o.grants)
+}
+
+// ectobaseAPI takes the ectobase API away from central's kube-apiserver, which
+// answers all the rest, until the returned function gives it back.
+func ectobaseAPI(t *testing.T) (back func()) {
+	t.Helper()
+	var all apiregistrationv1.APIServiceList
+	must(t, central.Client.List(t.Context(), &all))
+	ports := map[string]int32{}
+	for _, s := range all.Items {
+		if s.Spec.Service != nil && strings.HasSuffix(s.Spec.Group, ".ectobase.dev") {
+			ports[s.Name] = ptr.Deref(s.Spec.Service.Port, 443)
+		}
+	}
+	if len(ports) == 0 {
+		t.Fatal("central has no aggregated API")
+	}
+	set := func(available bool, port func(name string) int32) {
+		for name := range ports {
+			s := &apiregistrationv1.APIService{ObjectMeta: metav1.ObjectMeta{Name: name}}
+			must(t, central.Client.Patch(context.Background(), s, client.RawPatch(types.MergePatchType,
+				fmt.Appendf(nil, `{"spec":{"service":{"port":%d}}}`, port(name)))))
+		}
+		eventually(t, fmt.Sprintf("the ectobase API to be available: %v", available), func() bool {
+			for name := range ports {
+				s := &apiregistrationv1.APIService{}
+				must(t, central.Client.Get(context.Background(), client.ObjectKey{Name: name}, s))
+				if apiregistrationhelper.IsAPIServiceConditionTrue(s, apiregistrationv1.Available) != available {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	back = sync.OnceFunc(func() { set(true, func(name string) int32 { return ports[name] }) })
+	t.Cleanup(back)
+	nobody := bgptest.FreePort(t)
+	set(false, func(string) int32 { return nobody })
+	return back
+}
+
+// probe is the status of replica 0's probe at path.
+func (o *outage) probe(t *testing.T, path string) int {
+	t.Helper()
+	res, err := http.Get("http://" + o.health + path)
+	must(t, err)
+	_ = res.Body.Close()
+	return res.StatusCode
+}
+
+// TestALeaderWithoutTheEctobaseAPI: central's kube-apiserver, with the
+// fabric's state, answers, and its ectobase API does not. A leader that begins then
+// announces everything from that state and holds it, the hosts lose no entry, and
+// the readiness probe says that nobody serves central. It serves again by itself.
+func TestALeaderWithoutTheEctobaseAPI(t *testing.T) {
+	for name, begin := range map[string]func(t *testing.T, o *outage, api *apiLink, c *logBuffer){
+		"frozen": func(t *testing.T, o *outage, api *apiLink, c *logBuffer) {
+			api.down()
+			o.keepsUntil(t, "the freeze", 30*time.Second, func() bool { return c.has("reason=Frozen") })
+			api.up(t)
+		},
+		"restarted": func(_ *testing.T, _ *outage, _ *apiLink, c *logBuffer) {
+			c.stop()
+			c.start()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := newOutage(t, 1)
+			// Longer than a new process waits for the last one's Lease, as
+			// with an installation's times (30 s and 15 s).
+			o.kept = uint32(2 * outageLease / time.Second)
+			api, cfg := startAPILink(t, provider)
+			c := o.controller(t, 0, cfg)
+			for i := range 3 {
+				o.add(t, fmt.Sprintf("start%d-%d", len(name), i))
+			}
+			o.dp = startAgent(t, o.vni, o.rrs)
+			o.reaches(t)
+
+			back := ectobaseAPI(t)
+			begin(t, o, api, c)
+			o.keepsUntil(t, "a leader", time.Minute, func() bool { return c.has("leaderToken=2") })
+			led := time.Now()
+			// Longer than anything of the last leader stays at a reflector.
+			o.keepsUntil(t, "the old copies' end", time.Minute, func() bool { return time.Since(led) > time.Duration(o.kept+5)*time.Second })
+			if c.has("leaderToken=3") {
+				t.Fatal("the leader's part ended, for the ectobase API")
+			}
+			if live, ready := o.probe(t, "/healthz"), o.probe(t, "/readyz"); live != http.StatusOK || ready == http.StatusOK {
+				t.Fatalf("/healthz %d, /readyz %d while the networkprovider does not run; want 200 and an error", live, ready)
+			}
+
+			back()
+			o.add(t, fmt.Sprintf("start%d-new", len(name)))
+			o.reaches(t)
+			releaseGrants(t, o.ns, o.grants)
+		})
+	}
+}
+
+// TestAFenceWithoutTheEctobaseAPI: a Fence that no networkprovider has seen
+// is enforced once one runs again, and not before. What it withdrew stays withdrawn
+// when the next leader, again without the ectobase API, announces the fabric from
+// its state; the other VMs keep their entries throughout.
+func TestAFenceWithoutTheEctobaseAPI(t *testing.T) {
+	o := newOutage(t, 1)
+	o.kept = uint32(3 * outageLease / time.Second)
+	c := o.controller(t, 0, provider)
+	for i := range 3 {
+		o.add(t, fmt.Sprintf("meanwhile-%d", i))
+	}
+	o.dp = startAgent(t, o.vni, o.rrs)
+	o.reaches(t)
+
+	c.stop()
+	f := createFence(t, o.ns, "meanwhile-0", 1, runtimev1alpha1.FenceReasonHostLost, "192.0.2.1")
+	back := ectobaseAPI(t)
+	c.start()
+	led := time.Now()
+	// Nobody has read the Fence: the whole fabric is announced, as it was.
+	o.keepsUntil(t, "a leader without the ectobase API", time.Minute, func() bool { return c.has("leaderToken=2") })
+	o.keepsUntil(t, "the old copies' end", time.Minute, func() bool { return time.Since(led) > time.Duration(o.kept+5)*time.Second })
+
+	back()
+	must(t, central.Client.Get(t.Context(), client.ObjectKeyFromObject(f), f))
+	if e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev"); e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced && o.have()[o.macs[0]] != "" {
+		t.Fatal("the Fence passes for enforced, and the host has the fenced VM's entry")
+	}
+	fenced := o.macs[0]
+	delete(o.want, fenced)
+	o.keepsUntil(t, "the Fence", time.Minute, func() bool {
+		must(t, central.Client.Get(t.Context(), client.ObjectKeyFromObject(f), f))
+		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
+		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
+	})
+	o.reaches(t)
+
+	c.stop()
+	back = ectobaseAPI(t)
+	c.start()
+	led = time.Now()
+	o.keepsUntil(t, "the next leader, and the old copies' end", 2*time.Minute, func() bool {
+		if o.have()[fenced] != "" {
+			t.Fatal("the fenced VM's entry came back with a new leader")
+		}
+		return c.has("leaderToken=3") && time.Since(led) > time.Duration(o.kept+5)*time.Second
+	})
+	back()
 	releaseGrants(t, o.ns, o.grants)
 }

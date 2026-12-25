@@ -13,8 +13,8 @@
 //     the FabricSubjects, the FabricEpoch and the leader-election Lease.
 //     Without it nobody leads;
 //   - central (Options.Config) has the grants, Fences, Networks and claims.
-//     While it is away the Network controller and the networkprovider's side
-//     of central wait and start again, and the rest goes on;
+//     While it is away the Network controller and the networkprovider wait and
+//     start again, and the rest goes on: the speaker keeps the fabric;
 //   - each cell's (Options.Cells) has the grants and Fences of its own
 //     executions. One being away changes nothing for another.
 package controller
@@ -262,7 +262,7 @@ func Run(ctx context.Context, o Options) error {
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return err
 	}
-	if err := mgr.AddReadyzCheck("ping", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("networkprovider", l.provider.ready); err != nil {
 		return err
 	}
 	if l.central, err = client.New(o.Config, client.Options{Scheme: Scheme()}); err != nil {
@@ -320,6 +320,8 @@ type leader struct {
 	hooks    *Hooks
 	// lock is the leader-election Lease; nil without leader election.
 	lock *renewLock
+	// provider is how the networkprovider fares, for the readiness probe.
+	provider service
 	// started is set when Start begins; done is closed when it returned.
 	started atomic.Bool
 	done    chan struct{}
@@ -536,18 +538,23 @@ func (l *leader) lead(ctx context.Context) error {
 		return err
 	}
 	defer stop()
-	networks.Go(func() { l.keepNetworks(ctx) })
-	// Its cells need no election of their own: this one covers the process.
-	err = networkprovider.Run(ctx, networkprovider.Options{
-		Plugin:                 o.Plugin,
-		ProviderLeaseNamespace: o.ProviderLeaseNamespace,
-		Hooks:                  l.hooks,
-		Config:                 o.Config,
-		NetworkRuntime:         conn,
-		ResyncInterval:         o.ResyncInterval,
-		DisableLeaderElection:  true,
-		MetricsBindAddress:     "0",
-		Cells:                  o.Cells,
+	networks.Go(func() { l.keep(ctx, "the Network controller", l.runNetworks) })
+	l.keep(ctx, "the networkprovider", func(ctx context.Context) error {
+		l.provider.begins()
+		// Its cells need no election of their own: this one covers the process.
+		err := networkprovider.Run(ctx, networkprovider.Options{
+			Plugin:                 o.Plugin,
+			ProviderLeaseNamespace: o.ProviderLeaseNamespace,
+			Hooks:                  l.hooks,
+			Config:                 o.Config,
+			NetworkRuntime:         conn,
+			ResyncInterval:         o.ResyncInterval,
+			DisableLeaderElection:  true,
+			MetricsBindAddress:     "0",
+			Cells:                  o.Cells,
+		})
+		l.provider.ended(ctx, err)
+		return err
 	})
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, errDeposed):
@@ -556,7 +563,7 @@ func (l *leader) lead(ctx context.Context) error {
 	case errors.Is(cause, errFrozen):
 		return cause
 	}
-	return err
+	return nil
 }
 
 // serve serves b on the unix socket endpoint, mode 0600, and returns a
