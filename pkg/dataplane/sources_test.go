@@ -546,6 +546,15 @@ func TestSwitchOfALiveMigration(t *testing.T) {
 		default:
 		}
 	}))
+	// Until the session with the reflector is there, reading the routes may fail:
+	// it began meanwhile (ErrSessionChanged).
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if synced, err := follower.Synced(t.Context()); err == nil && synced {
+			break
+		} else if time.Now().After(end) {
+			t.Fatalf("the follower is not synced: %v", err)
+		}
+	}
 	follow := func(checked bool, until func(FDB) bool) time.Time {
 		t.Helper()
 		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); {
