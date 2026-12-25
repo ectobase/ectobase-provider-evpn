@@ -150,7 +150,7 @@ func TestRunServesAndProgramsTheFabric(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	callCtx, callCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer callCancel()
-	gctx := evpncontext.Context{VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
+	gctx := evpncontext.Context{Network: "net-1", VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
 	resp, err := networkpluginv1alpha1.NewNetworkPluginClient(conn).Attach(callCtx, &networkpluginv1alpha1.AttachRequest{
 		AttachmentId: "att-1", Subject: &corev1alpha1.NetworkSubject{MachineId: "m1", Interface: "eth0"}, Epoch: 1,
 		Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Context: gctx.Encode(),

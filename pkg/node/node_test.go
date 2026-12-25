@@ -109,7 +109,7 @@ func newNode(t *testing.T, dir string, dp dataplane.Dataplane) (*Node, *fakeDHCP
 
 var (
 	subj  = &corev1alpha1.NetworkSubject{MachineId: "m1", Interface: "eth0"}
-	gctx  = evpncontext.Context{VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
+	gctx  = evpncontext.Context{Network: "net-1", VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
 	tapOK = []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_VHOST_USER, corev1alpha1.DeviceKind_DEVICE_KIND_TAP}
 )
 
@@ -497,7 +497,7 @@ var subj7 = &corev1alpha1.NetworkSubject{MachineId: "m7", Interface: "eth0"}
 // off.
 func TestTheSweepLeavesATapInUse(t *testing.T) {
 	dir, dp := t.TempDir(), dataplane.NewFake()
-	must(t, dp.EnsureVNI(8, vtep, 1450))
+	must(t, dp.EnsureVNI(8, "", vtep, 1450))
 	busy := dataplane.Tap{Name: "ectobusy00000", VNI: 8, MTU: 1450, Queues: 1, Guard: dataplane.Guard{
 		MAC: net.HardwareAddr{2, 0xec, 0, 0, 0, 0x98}, IP: netip.MustParseAddr("10.1.0.98"), ServerMAC: ServerMAC(8), ServerIP: netip.MustParseAddr("10.1.0.1"),
 	}}

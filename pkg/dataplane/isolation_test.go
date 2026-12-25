@@ -140,7 +140,7 @@ func TestGuestCannotReachTheHost(t *testing.T) {
 	}
 	fd := capture(t, g.pid, "eth0")
 	in(t, host, func() {
-		must(t, Netlink{}.EnsureVNI(100, netip.MustParseAddr("192.0.2.1"), 1450))
+		must(t, Netlink{}.EnsureVNI(100, "", netip.MustParseAddr("192.0.2.1"), 1450))
 		l, _ := netlink.LinkByName(g.port)
 		br, _ := netlink.LinkByName(BridgeName(100))
 		must(t, ensurePort(DefaultSysctlDir, l, br, g.guard()))
@@ -255,7 +255,7 @@ func TestGuestCannotHijack(t *testing.T) {
 			u, _ := netlink.LinkByName("u" + strconv.Itoa(i))
 			must(t, netlink.AddrAdd(u, &netlink.Addr{IPNet: &net.IPNet{IP: vteps[i].AsSlice(), Mask: net.CIDRMask(24, 32)}}))
 			must(t, netlink.LinkSetUp(u))
-			must(t, Netlink{}.EnsureVNI(100, vteps[i], 1450))
+			must(t, Netlink{}.EnsureVNI(100, "", vteps[i], 1450))
 		})
 	}
 	v := addGuest(t, a, 100, "gv", "02:ec:00:00:00:05", "10.1.0.5", true)
@@ -368,7 +368,7 @@ func arpPacket(op uint16, sha net.HardwareAddr, spa string, tpa string) []byte {
 func TestGuard(t *testing.T) {
 	userns.Require(t)
 	h := netnsProc(t)
-	in(t, h, func() { must(t, Netlink{}.EnsureVNI(47, netip.MustParseAddr("192.0.2.1"), 1450)) })
+	in(t, h, func() { must(t, Netlink{}.EnsureVNI(47, "", netip.MustParseAddr("192.0.2.1"), 1450)) })
 	x := addGuest(t, h, 47, "gx", "02:ec:00:00:00:06", "10.1.0.6", true)
 	o := addGuest(t, h, 47, "go", "02:ec:00:00:00:0f", "10.1.0.15", false)
 	xm, _ := net.ParseMAC(x.mac)
@@ -429,7 +429,7 @@ func TestGuard(t *testing.T) {
 func TestDHCPThroughTheGuard(t *testing.T) {
 	userns.Require(t)
 	h := netnsProc(t)
-	in(t, h, func() { must(t, Netlink{}.EnsureVNI(50, netip.MustParseAddr("192.0.2.1"), 1450)) })
+	in(t, h, func() { must(t, Netlink{}.EnsureVNI(50, "", netip.MustParseAddr("192.0.2.1"), 1450)) })
 	g := addGuest(t, h, 50, "gd", "02:ec:00:00:00:05", "10.1.0.5", true)
 	o := addGuest(t, h, 50, "go", "02:ec:00:00:00:0f", "10.1.0.15", false)
 	var srv *dhcpd.Server

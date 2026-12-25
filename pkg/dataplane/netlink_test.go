@@ -43,7 +43,7 @@ func TestNetlinkVNIAndTaps(t *testing.T) {
 	dp := Netlink{}
 	t.Cleanup(func() { _ = dp.DeleteTap("ectotest1"); _ = dp.DeleteTap("ectotest4"); _ = dp.DeleteVNI(41) })
 	for range 2 { // idempotent
-		if err := dp.EnsureVNI(41, vtep, 1450); err != nil {
+		if err := dp.EnsureVNI(41, "", vtep, 1450); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -138,7 +138,7 @@ func TestNetlinkVNIAndTaps(t *testing.T) {
 func TestNetlinkFDB(t *testing.T) {
 	userns.Require(t)
 	dp := Netlink{}
-	if err := dp.EnsureVNI(42, vtep, 1450); err != nil {
+	if err := dp.EnsureVNI(42, "", vtep, 1450); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = dp.DeleteTap("ectofdb"); _ = dp.DeleteVNI(42) })
@@ -198,7 +198,7 @@ func TestNeighEntriesSurviveGC(t *testing.T) {
 	userns.Require(t)
 	h := netnsProc(t)
 	in(t, h, func() {
-		must(t, Netlink{}.EnsureVNI(46, vtep, 1450))
+		must(t, Netlink{}.EnsureVNI(46, "", vtep, 1450))
 		want := FDB{Neigh: map[string]string{}}
 		for i := range 700 {
 			want.Neigh[fmt.Sprintf("10.2.%d.%d", i/250, i%250+1)] = fmt.Sprintf("02:ec:00:00:%02x:%02x", i/256, i%256)
@@ -236,7 +236,7 @@ func TestSweepListsOnlyTheAgentsDevices(t *testing.T) {
 			}
 		}
 		must(t, netlink.LinkAdd(&netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: "ectoforeign"}, Mode: netlink.TUNTAP_MODE_TAP, Flags: netlink.TUNTAP_NO_PI}))
-		must(t, Netlink{}.EnsureVNI(48, vtep, 1450))
+		must(t, Netlink{}.EnsureVNI(48, "", vtep, 1450))
 		must(t, Netlink{}.EnsureTap(tap("ectoours", 48, 1, 2)))
 		vnis, _ := Netlink{}.VNIs()
 		taps, _ := Netlink{}.Taps()
@@ -260,7 +260,7 @@ func TestAdoptedVXLANIsMadeAgain(t *testing.T) {
 	h := netnsProc(t)
 	in(t, h, func() {
 		must(t, netlink.LinkAdd(&netlink.Vxlan{LinkAttrs: netlink.LinkAttrs{Name: "vx-44"}, VxlanId: 45, Port: 8472, Learning: true}))
-		must(t, Netlink{}.EnsureVNI(44, vtep, 1450))
+		must(t, Netlink{}.EnsureVNI(44, "", vtep, 1450))
 		l, _ := netlink.LinkByName("vx-44")
 		v := l.(*netlink.Vxlan)
 		br, _ := netlink.LinkByName("br-44")
@@ -268,7 +268,7 @@ func TestAdoptedVXLANIsMadeAgain(t *testing.T) {
 			t.Errorf("adopted vx-44: id %d port %d learning %v local %v master %d", v.VxlanId, v.Port, v.Learning, v.SrcAddr, v.MasterIndex)
 		}
 		must(t, netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "vx-49"}}))
-		if err := (Netlink{}).EnsureVNI(49, vtep, 1450); err == nil {
+		if err := (Netlink{}).EnsureVNI(49, "", vtep, 1450); err == nil {
 			t.Error("a vx-49 that is not a VXLAN device was adopted")
 		}
 	})
@@ -280,7 +280,7 @@ func TestTapInUseIsKept(t *testing.T) {
 	userns.Require(t)
 	h := netnsProc(t)
 	in(t, h, func() {
-		must(t, Netlink{}.EnsureVNI(45, vtep, 1450))
+		must(t, Netlink{}.EnsureVNI(45, "", vtep, 1450))
 		must(t, Netlink{}.EnsureTap(tap("ectoinuse", 45, 1, 2)))
 		fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 		must(t, err)
@@ -303,7 +303,7 @@ func TestTapInUseIsKept(t *testing.T) {
 func TestNetlinkTapWithTheOtherQueueFlagIsReplaced(t *testing.T) {
 	userns.Require(t)
 	dp := Netlink{}
-	must(t, dp.EnsureVNI(43, vtep, 1450))
+	must(t, dp.EnsureVNI(43, "", vtep, 1450))
 	t.Cleanup(func() { _ = dp.DeleteTap("ectotest9"); _ = dp.DeleteVNI(43) })
 	must(t, dp.EnsureTap(tap("ectotest9", 43, 1, 9)))
 	must(t, dp.EnsureTap(tap("ectotest9", 43, 2, 9)))
@@ -320,7 +320,7 @@ func TestTapInUseReportsItsVM(t *testing.T) {
 	userns.Require(t)
 	h := netnsProc(t)
 	in(t, h, func() {
-		must(t, Netlink{}.EnsureVNI(46, vtep, 1450))
+		must(t, Netlink{}.EnsureVNI(46, "", vtep, 1450))
 		for _, q := range []int{1, 2} {
 			name := fmt.Sprintf("ectobusy%d", q)
 			must(t, Netlink{}.EnsureTap(tap(name, 46, q, byte(10+q))))
@@ -360,7 +360,7 @@ func TestNetlinkWritesSysctlsUnderSysctlDir(t *testing.T) {
 	}
 	dp := Netlink{SysctlDir: dir}
 	t.Cleanup(func() { _ = dp.DeleteTap("ectotest5"); _ = dp.DeleteVNI(43) })
-	must(t, dp.EnsureVNI(43, vtep, 1450))
+	must(t, dp.EnsureVNI(43, "", vtep, 1450))
 	must(t, dp.EnsureTap(tap("ectotest5", 43, 1, 5)))
 	for name, want := range map[string]string{
 		"ipv6/conf/br-43/disable_ipv6": "1", "ipv6/conf/vx-43/disable_ipv6": "1", "ipv6/conf/ectotest5/disable_ipv6": "1",
@@ -377,6 +377,41 @@ func TestNetlinkWritesSysctlsUnderSysctlDir(t *testing.T) {
 	}
 }
 
+// TestABridgeIsOneNetworks: the bridge names its network, is refused to another one, and
+// is the agent's to list and to delete as before.
+func TestABridgeIsOneNetworks(t *testing.T) {
+	userns.Require(t)
+	h := netnsProc(t)
+	in(t, h, func() {
+		dp, uid := Netlink{}, "0b1c2d3e-0000-4000-8000-000000000001"
+		of := func(when, want string, there bool) {
+			t.Helper()
+			if got, ok, err := dp.NetworkOf(46); err != nil || got != want || ok != there {
+				t.Errorf("%s: network %q, there %v (%v), want %q, %v", when, got, ok, err, want, there)
+			}
+		}
+		of("before", "", false)
+		for range 2 {
+			must(t, dp.EnsureVNI(46, uid, vtep, 1450))
+		}
+		of("made", uid, true)
+		for _, other := range []string{"", uid + "2"} {
+			if err := dp.EnsureVNI(46, other, vtep, 1450); err == nil {
+				t.Errorf("the bridge was given to network %q as well", other)
+			}
+		}
+		of("refused to others", uid, true)
+		if vnis, err := dp.VNIs(); err != nil || !reflect.DeepEqual(vnis, []uint32{46}) {
+			t.Errorf("VNIs %v (%v), want [46]", vnis, err)
+		}
+		if got, err := Exempted(); err != nil || !reflect.DeepEqual(got, []string{"br-46"}) {
+			t.Errorf("exempted %v (%v), want br-46", got, err)
+		}
+		must(t, dp.DeleteVNI(46))
+		of("deleted", "", false)
+	})
+}
+
 // TestABridgeWithoutItsVXLANIsListed: a bridge that EnsureVNI made is the agent's
 // also if the VXLAN device could not be made, and one that it did not mark is not.
 func TestABridgeWithoutItsVXLANIsListed(t *testing.T) {
@@ -386,7 +421,7 @@ func TestABridgeWithoutItsVXLANIsListed(t *testing.T) {
 		// Another device has the VNI and port, so the kernel refuses vx-46.
 		must(t, netlink.LinkAdd(&netlink.Vxlan{LinkAttrs: netlink.LinkAttrs{Name: "taken"}, VxlanId: 46, SrcAddr: vtep.AsSlice(), Port: VXLANPort}))
 		must(t, netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-47"}}))
-		if err := (Netlink{}).EnsureVNI(46, vtep, 1450); err == nil {
+		if err := (Netlink{}).EnsureVNI(46, "", vtep, 1450); err == nil {
 			t.Fatal("two VXLAN devices with one VNI and port")
 		}
 		if vnis, err := (Netlink{}).VNIs(); err != nil || !reflect.DeepEqual(vnis, []uint32{46}) {

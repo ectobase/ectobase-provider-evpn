@@ -108,7 +108,7 @@ func TestTwoVTEPs(t *testing.T) {
 			u, _ := netlink.LinkByName("u" + strconv.Itoa(i))
 			must(t, netlink.AddrAdd(u, &netlink.Addr{IPNet: &net.IPNet{IP: h.vtep.AsSlice(), Mask: net.CIDRMask(24, 32)}}))
 			must(t, netlink.LinkSetUp(u))
-			must(t, Netlink{}.EnsureVNI(100, h.vtep, 1450))
+			must(t, Netlink{}.EnsureVNI(100, "", h.vtep, 1450))
 			must(t, netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "g", MTU: 1450}, PeerName: "eth0"}))
 			g, _ := netlink.LinkByName("g")
 			br, _ := netlink.LinkByName(BridgeName(100))

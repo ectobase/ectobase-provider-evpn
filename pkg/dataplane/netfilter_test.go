@@ -144,7 +144,7 @@ func TestHostNetfilterLeavesTenantsAlone(t *testing.T) {
 			u, _ := netlink.LinkByName("u" + strconv.Itoa(i))
 			must(t, netlink.AddrAdd(u, &netlink.Addr{IPNet: &net.IPNet{IP: vteps[i].AsSlice(), Mask: net.CIDRMask(24, 32)}}))
 			must(t, netlink.LinkSetUp(u))
-			must(t, Netlink{}.EnsureVNI(100, vteps[i], 1450))
+			must(t, Netlink{}.EnsureVNI(100, "", vteps[i], 1450))
 		})
 		masquerade(t, h, nftables.TableFamilyIPv4)
 	}
@@ -225,7 +225,7 @@ func TestHostNetfilterLeavesTenantIPv6Alone(t *testing.T) {
 		u, _ := netlink.LinkByName("uplink")
 		must(t, netlink.AddrAdd(u, &netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)}, Flags: unix.IFA_F_NODAD}))
 		must(t, netlink.LinkSetUp(u))
-		must(t, Netlink{}.EnsureVNI(100, netip.MustParseAddr("192.0.2.1"), 1450))
+		must(t, Netlink{}.EnsureVNI(100, "", netip.MustParseAddr("192.0.2.1"), 1450))
 		must(t, netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-host"}}))
 		br, _ := netlink.LinkByName("br-host")
 		must(t, netlink.LinkSetUp(br))
@@ -272,8 +272,8 @@ func TestNetfilterTable(t *testing.T) {
 	local := netip.MustParseAddr("192.0.2.1")
 	in(t, h, func() {
 		must(t, netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-9"}}))
-		must(t, Netlink{}.EnsureVNI(7, local, 1450))
-		must(t, Netlink{}.EnsureVNI(8, local, 1450))
+		must(t, Netlink{}.EnsureVNI(7, "", local, 1450))
+		must(t, Netlink{}.EnsureVNI(8, "", local, 1450))
 		if got := exempted(t); !slices.Equal(got, []string{"br-7", "br-8"}) {
 			t.Errorf("exempted %v, want br-7 and br-8 (not the host's br-9)", got)
 		}
@@ -281,7 +281,7 @@ func TestNetfilterTable(t *testing.T) {
 		must(t, err)
 		c.DelTable(&nftables.Table{Family: nftables.TableFamilyBridge, Name: Mark})
 		must(t, c.Flush())
-		must(t, Netlink{}.EnsureVNI(7, local, 1450))
+		must(t, Netlink{}.EnsureVNI(7, "", local, 1450))
 		if got := exempted(t); !slices.Equal(got, []string{"br-7", "br-8"}) {
 			t.Errorf("after the table was deleted and br-7 ensured: exempted %v, want br-7 and br-8", got)
 		}
@@ -358,7 +358,7 @@ func TestNetfilterTableReplacesAForeignOne(t *testing.T) {
 		c.AddChain(&nftables.Chain{Name: "forward", Table: tbl, Type: nftables.ChainTypeFilter,
 			Hooknum: nftables.ChainHookForward, Priority: nftables.ChainPriorityFilter, Policy: &drop})
 		must(t, c.Flush())
-		must(t, Netlink{}.EnsureVNI(7, netip.MustParseAddr("192.0.2.1"), 1450))
+		must(t, Netlink{}.EnsureVNI(7, "", netip.MustParseAddr("192.0.2.1"), 1450))
 		if got := shape(t); got != wantShape {
 			t.Errorf("the table is %q, want %q", got, wantShape)
 		}
@@ -372,7 +372,7 @@ func TestNetfilterTableRewrittenOnlyWhenChanged(t *testing.T) {
 	userns.Require(t)
 	h := netnsProc(t)
 	in(t, h, func() {
-		must(t, Netlink{}.EnsureVNI(7, netip.MustParseAddr("192.0.2.1"), 1450))
+		must(t, Netlink{}.EnsureVNI(7, "", netip.MustParseAddr("192.0.2.1"), 1450))
 		current := func() bool {
 			bridges, err := agentBridges()
 			must(t, err)
@@ -400,7 +400,7 @@ func TestNetfilterTableRewrittenOnlyWhenChanged(t *testing.T) {
 			if current() {
 				t.Errorf("with %s the table is current: %s", name, shape(t))
 			}
-			must(t, Netlink{}.EnsureVNI(7, netip.MustParseAddr("192.0.2.1"), 1450))
+			must(t, Netlink{}.EnsureVNI(7, "", netip.MustParseAddr("192.0.2.1"), 1450))
 			if got := shape(t); got != wantShape || !current() {
 				t.Errorf("after %s and EnsureVNI the table is %q, want %q", name, got, wantShape)
 			}

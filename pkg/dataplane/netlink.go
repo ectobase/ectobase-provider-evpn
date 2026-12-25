@@ -43,7 +43,20 @@ func notFound(err error) bool {
 	return errors.As(err, &nf)
 }
 
-func marked(l netlink.Link) bool { return l.Attrs().Alias == Mark }
+// bridgeMark is the ifalias of a bridge made for network. The kernel keeps it, so it
+// is right after a restart of the agent too, also of one that lost its node.json.
+func bridgeMark(network string) string { return strings.TrimSuffix(Mark+" "+network, " ") }
+
+// networkOf returns the network that l's mark names, "" for none, and whether l is
+// marked.
+func networkOf(l netlink.Link) (network string, marked bool) {
+	if l.Attrs().Alias == Mark {
+		return "", true
+	}
+	return strings.CutPrefix(l.Attrs().Alias, Mark+" ")
+}
+
+func marked(l netlink.Link) bool { _, ok := networkOf(l); return ok }
 
 // change is one named change of a device.
 type change struct {
@@ -84,7 +97,7 @@ func ensureLink(name, kind string, add func() error) (netlink.Link, error) {
 	return l, nil
 }
 
-func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
+func (n Netlink) EnsureVNI(vni uint32, network string, local netip.Addr, mtu uint32) error {
 	bn, vn := BridgeName(vni), VXLANName(vni)
 	br, err := ensureLink(bn, "bridge", func() error {
 		off := false
@@ -97,10 +110,13 @@ func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 		if err != nil {
 			return err
 		}
-		return setAlias(br)
+		return setAlias(br, bridgeMark(network))
 	})
 	if err != nil {
 		return fmt.Errorf("bridge %s: %w", bn, err)
+	}
+	if of, ok := networkOf(br); ok && of != network {
+		return fmt.Errorf("bridge %s was made for network %q, not for %q", bn, of, network)
 	}
 	made := false
 	addVX := func() error {
@@ -122,8 +138,8 @@ func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 		return fmt.Errorf("vxlan %s: %w", vn, err)
 	}
 	return apply([]change{
-		{"marking " + bn, func() error { return setAlias(br) }},
-		{"marking " + vn, func() error { return setAlias(vx) }},
+		{"marking " + bn, func() error { return setAlias(br, bridgeMark(network)) }},
+		{"marking " + vn, func() error { return setAlias(vx, Mark) }},
 		{"isolating " + bn, func() error { return isolate(n.sysctlDir(), br, true) }},
 		{"isolating " + vn, func() error { return isolate(n.sysctlDir(), vx, false) }},
 		{"dropping what " + bn + " delivers to the host", func() error { return dropIngress(br) }},
@@ -147,11 +163,23 @@ func (n Netlink) EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error {
 	})
 }
 
-func setAlias(l netlink.Link) error {
-	if marked(l) {
+func setAlias(l netlink.Link, alias string) error {
+	if l.Attrs().Alias == alias {
 		return nil
 	}
-	return netlink.LinkSetAlias(l, Mark)
+	return netlink.LinkSetAlias(l, alias)
+}
+
+func (Netlink) NetworkOf(vni uint32) (network string, exists bool, err error) {
+	l, err := netlink.LinkByName(BridgeName(vni))
+	if notFound(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("bridge %s: %w", BridgeName(vni), err)
+	}
+	network, exists = networkOf(l)
+	return network, exists, nil
 }
 
 func setMTU(l netlink.Link, mtu uint32) error {
@@ -235,7 +263,7 @@ func (n Netlink) EnsureTap(t Tap) error {
 		return fmt.Errorf("tap %s: bridge %s: %w", t.Name, BridgeName(t.VNI), err)
 	}
 	if err := apply([]change{
-		{"marking", func() error { return setAlias(l) }},
+		{"marking", func() error { return setAlias(l, Mark) }},
 		{"mtu", func() error { return setMTU(l, t.MTU) }},
 	}); err != nil {
 		return fmt.Errorf("tap %s: %w", t.Name, err)

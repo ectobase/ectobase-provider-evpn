@@ -21,7 +21,8 @@ import (
 )
 
 // Mark is the ifalias of every device the agent makes: VNIs and Taps list,
-// and the agent sweeps, only devices that carry it.
+// and the agent sweeps, only devices that carry it. On a bridge the network that
+// it was made for follows (bridgeMark).
 const Mark = "ectobase-evpn"
 
 // Guard is what a tap lets its guest send: frames from the guest's MAC

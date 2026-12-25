@@ -43,7 +43,7 @@ func TestAttachThroughTheChartsAgent(t *testing.T) {
 	defer cancel()
 	client := networkpluginv1alpha1.NewNetworkPluginClient(conn)
 	subject := &corev1alpha1.NetworkSubject{MachineId: "smoke", Interface: "eth0"}
-	gctx := evpncontext.Context{VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
+	gctx := evpncontext.Context{Network: "net-1", VNI: 7, MAC: "02:ec:00:00:00:01", IP: "10.1.0.5", PrefixLen: 24, MTU: 1450}
 	resp, err := client.Attach(ctx, &networkpluginv1alpha1.AttachRequest{
 		AttachmentId: "att-smoke", Subject: subject, Epoch: 1,
 		Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Context: gctx.Encode(),

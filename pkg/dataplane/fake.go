@@ -15,20 +15,21 @@ import (
 type Fake struct {
 	mu    sync.Mutex
 	vnis  map[uint32]uint32 // vni → mtu
+	nets  map[uint32]string // vni → network
 	taps  map[string]Tap
 	fdb   map[uint32]FDB
 	inUse map[string]bool
 	// Writes counts WriteFDB calls.
 	Writes int
 	// Fail, when it returns an error for a call ("EnsureVNI 7",
-	// "EnsureTap <name>", "DeleteTap <name>", "DeleteVNI 7", "ReadFDB 7",
-	// "WriteFDB 7"), fails that call.
+	// "EnsureTap <name>", "DeleteTap <name>", "DeleteVNI 7", "NetworkOf 7",
+	// "ReadFDB 7", "WriteFDB 7"), fails that call.
 	Fail func(call string) error
 }
 
 // NewFake returns an empty Fake.
 func NewFake() *Fake {
-	return &Fake{vnis: map[uint32]uint32{}, taps: map[string]Tap{}, fdb: map[uint32]FDB{}}
+	return &Fake{vnis: map[uint32]uint32{}, nets: map[uint32]string{}, taps: map[string]Tap{}, fdb: map[uint32]FDB{}}
 }
 
 func (f *Fake) fail(format string, args ...any) error {
@@ -38,17 +39,29 @@ func (f *Fake) fail(format string, args ...any) error {
 	return f.Fail(fmt.Sprintf(format, args...))
 }
 
-func (f *Fake) EnsureVNI(vni uint32, _ netip.Addr, mtu uint32) error {
+func (f *Fake) EnsureVNI(vni uint32, network string, _ netip.Addr, mtu uint32) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.fail("EnsureVNI %d", vni); err != nil {
 		return err
 	}
 	if _, ok := f.vnis[vni]; !ok {
-		f.fdb[vni] = FDB{Checked: true} // as Netlink makes a new one
+		f.nets[vni], f.fdb[vni] = network, FDB{Checked: true} // as Netlink makes a new one
+	} else if of := f.nets[vni]; of != network {
+		return fmt.Errorf("bridge of VNI %d was made for network %q, not for %q", vni, of, network)
 	}
 	f.vnis[vni] = mtu
 	return nil
+}
+
+func (f *Fake) NetworkOf(vni uint32) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.fail("NetworkOf %d", vni); err != nil {
+		return "", false, err
+	}
+	_, ok := f.vnis[vni]
+	return f.nets[vni], ok, nil
 }
 
 func (f *Fake) DeleteVNI(vni uint32) error {
@@ -58,6 +71,7 @@ func (f *Fake) DeleteVNI(vni uint32) error {
 		return err
 	}
 	delete(f.vnis, vni)
+	delete(f.nets, vni)
 	delete(f.fdb, vni)
 	return nil
 }

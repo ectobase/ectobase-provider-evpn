@@ -177,7 +177,7 @@ func TestNetworkPluginConformance(t *testing.T) {
 		NewContext: func(t *testing.T, s *corev1alpha1.NetworkSubject) []byte {
 			h := sha256.Sum256([]byte(s.GetMachineId() + "/" + s.GetInterface()))
 			return evpncontext.Context{
-				VNI: 100 + uint32(h[0]%8), MAC: fmt.Sprintf("02:ec:%02x:%02x:%02x:%02x", h[1], h[2], h[3], h[4]),
+				Network: "net-1", VNI: 100 + uint32(h[0]%8), MAC: fmt.Sprintf("02:ec:%02x:%02x:%02x:%02x", h[1], h[2], h[3], h[4]),
 				IP: fmt.Sprintf("10.%d.%d.%d", h[5], h[6], max(h[7], 2)), PrefixLen: 8, MTU: 1450,
 			}.Encode()
 		},

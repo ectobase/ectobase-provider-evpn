@@ -12,14 +12,18 @@ import (
 
 // Dataplane plumbs the kernel. Every method is idempotent.
 type Dataplane interface {
-	// EnsureVNI creates, or adopts, br-<vni> and vx-<vni> with local as the
-	// VXLAN source and mtu, enslaved and up, out of the host's IP stack,
+	// EnsureVNI creates, or adopts, br-<vni> and vx-<vni> for network, with local
+	// as the VXLAN source and mtu, enslaved and up, out of the host's IP stack,
 	// with the bridge's frames untracked by the host's netfilter (the
 	// agent's nftables table: no conntrack, no NAT).
+	// The bridge carries the name of its network, and is refused to any other.
 	// An adopted vx-<vni> of another VXLAN id, source or port is made again.
 	// A new one checks its senders (FDB.Checked) from the start; an adopted
 	// one stays as it is until WriteFDB.
-	EnsureVNI(vni uint32, local netip.Addr, mtu uint32) error
+	EnsureVNI(vni uint32, network string, local netip.Addr, mtu uint32) error
+	// NetworkOf returns the network that br-<vni> was made for, "" if it was not
+	// recorded, and whether the agent has that bridge.
+	NetworkOf(vni uint32) (network string, exists bool, err error)
 	// DeleteVNI deletes both, and the bridge from the nftables table (the
 	// table with the last); gone (or not the agent's) is done.
 	DeleteVNI(vni uint32) error

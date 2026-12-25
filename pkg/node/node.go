@@ -103,6 +103,9 @@ type Node struct {
 	// busy are the taps of no attachment that the last sweep left, as a VM
 	// has them open: each is logged once.
 	busy map[string]bool
+	// waits are the attachments refused because another network has their VNI's
+	// bridge, each with what was logged of it.
+	waits map[string]string
 	// changed is called, without mu, after the local attachments changed;
 	// it is set and read under mu.
 	changed func()
@@ -161,7 +164,7 @@ func New(cfg Config) (*Node, error) {
 	}
 	st = sinceBoot(cfg, st)
 	n := &Node{
-		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, changed: func() {},
+		cfg: cfg, state: st, dhcp: map[string]io.Closer{}, waits: map[string]string{}, changed: func() {},
 		identity: identity.Server{
 			Services: []string{networkpluginv1alpha1.NetworkPlugin_ServiceDesc.ServiceName},
 			// The plugin's device kinds and typed attributes: it plumbs tap
@@ -352,7 +355,7 @@ func (n *Node) plumb(a Attachment, ensured map[uint32]bool) error {
 	}
 	dp := n.cfg.Dataplane
 	if !ensured[a.Context.VNI] {
-		if err := dp.EnsureVNI(a.Context.VNI, n.cfg.VTEP, a.Context.MTU); err != nil {
+		if err := dp.EnsureVNI(a.Context.VNI, a.Context.Network, n.cfg.VTEP, a.Context.MTU); err != nil {
 			return err
 		}
 		if ensured != nil {
@@ -490,8 +493,33 @@ func (n *Node) response(a Attachment) *networkpluginv1alpha1.AttachResponse {
 	}
 }
 
+// bridgeTaken is why want cannot have its VNI's bridge now, "" if it can: another
+// network's interface is still on it. The controller gives a VNI to another Network as
+// soon as the first is deleted, and this host may have an interface of that one yet, as
+// after it was cut off for a while. On one bridge the two would reach each other.
+//
+// The bridge itself says whose it is, so that holds also for a tap that node.json lost.
+// Called with mu held.
+func (n *Node) bridgeTaken(st *State, want Attachment) (string, error) {
+	for _, id := range slices.Sorted(maps.Keys(st.Attachments)) {
+		if o := st.Attachments[id]; o.Context.VNI == want.Context.VNI && o.Context.Network != want.Context.Network {
+			return fmt.Sprintf("attachment %s of subject %s/%s is on network %q", id, o.MachineID, o.Interface, o.Context.Network), nil
+		}
+	}
+	of, exists, err := n.cfg.Dataplane.NetworkOf(want.Context.VNI)
+	if err != nil {
+		return "", status.Errorf(codes.Unavailable, "reading whose the bridge of VNI %d is: %v", want.Context.VNI, err)
+	}
+	if exists && of != want.Context.Network {
+		return fmt.Sprintf("the bridge is there for network %q", of), nil
+	}
+	return "", nil
+}
+
 // Attach plumbs a tap for the attachment: only DEVICE_KIND_TAP. A MAC
-// another subject's local attachment uses on the VNI is CONFLICT.
+// another subject's local attachment uses on the VNI is CONFLICT. So is a VNI whose
+// bridge another network still has here (bridgeTaken): core repeats the Attach, and it is
+// taken once that network's last interface is gone.
 func (n *Node) Attach(_ context.Context, req *networkpluginv1alpha1.AttachRequest) (*networkpluginv1alpha1.AttachResponse, error) {
 	id := req.GetAttachmentId()
 	if id == "" {
@@ -538,6 +566,21 @@ func (n *Node) Attach(_ context.Context, req *networkpluginv1alpha1.AttachReques
 			a = old
 			return nil
 		}
+		if want.Context.Network == "" {
+			return status.Error(codes.InvalidArgument, "the context names no network: it is of a controller from before the agent's version")
+		}
+		taken, err := n.bridgeTaken(st, want)
+		if err != nil {
+			return err
+		}
+		if taken != "" {
+			if n.waits[id] != taken {
+				n.waits[id] = taken
+				n.cfg.Log.Warn("an interface waits: another network still has its VNI's bridge on this host", "attachment", id, "subject", key, "network", want.Context.Network, "vni", want.Context.VNI, "taken", taken)
+			}
+			// Whose it is stands in the log alone: the Machine's owner reads this.
+			return eristatus.Conflict("another network still uses VNI %d on this host: the interface waits until that is gone (the evpn agent's log names it)", want.Context.VNI)
+		}
 		for other, o := range st.Attachments {
 			if o.Context.VNI == want.Context.VNI && (o.MachineID != want.MachineID || o.Interface != want.Interface) && o.Context.MAC == want.Context.MAC {
 				return eristatus.Conflict("mac %s is in use on VNI %d by attachment %s of subject %s/%s", want.Context.MAC, want.Context.VNI, other, o.MachineID, o.Interface)
@@ -548,6 +591,7 @@ func (n *Node) Attach(_ context.Context, req *networkpluginv1alpha1.AttachReques
 		return nil
 	})
 	if err == nil {
+		delete(n.waits, id)
 		if perr := n.plumb(a, nil); perr != nil {
 			err = status.Errorf(codes.Unavailable, "plumbing attachment %s: %v", id, perr)
 		}
@@ -611,6 +655,7 @@ func (n *Node) Promote(_ context.Context, req *networkpluginv1alpha1.PromoteRequ
 func (n *Node) Detach(_ context.Context, req *networkpluginv1alpha1.DetachRequest) (*networkpluginv1alpha1.DetachResponse, error) {
 	id := req.GetAttachmentId()
 	n.mu.Lock()
+	delete(n.waits, id)
 	if a, ok := n.state.Attachments[id]; ok {
 		if err := n.unplumb(a); err != nil {
 			n.mu.Unlock()

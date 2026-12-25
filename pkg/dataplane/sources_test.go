@@ -56,7 +56,7 @@ func fabricOf(t *testing.T, n int) []*vhost {
 			must(t, err)
 			must(t, netlink.AddrAdd(up, &netlink.Addr{IPNet: &net.IPNet{IP: h.vtep.AsSlice(), Mask: net.CIDRMask(24, 32)}}))
 			must(t, netlink.LinkSetUp(up))
-			must(t, Netlink{}.EnsureVNI(100, h.vtep, 1450))
+			must(t, Netlink{}.EnsureVNI(100, "", h.vtep, 1450))
 		})
 		hosts = append(hosts, h)
 	}
@@ -481,7 +481,7 @@ func TestUpgradeKeepsRoutedSenders(t *testing.T) {
 	}
 	before := index()
 	adopt := func() {
-		in(t, peerHost.pid, func() { must(t, Netlink{}.EnsureVNI(100, peerHost.vtep, 1450)) })
+		in(t, peerHost.pid, func() { must(t, Netlink{}.EnsureVNI(100, "", peerHost.vtep, 1450)) })
 	}
 	for _, step := range []string{"upgrade", "restart"} {
 		// late's route came while no agent ran: its entry is still missing.

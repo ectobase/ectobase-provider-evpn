@@ -335,13 +335,14 @@ range. Widening the range ends `VNIRangeExhausted` at the next retry
   stopping the agent touches nothing but the agent: the taps, bridges,
   FDB and running VMs stay.
 - **Devices.** The agent's devices are:
-  - `br-<vni>` and `vx-<vni>`, one each per VNI in use on the host;
+  - `br-<vni>` and `vx-<vni>`, one each per VNI in use on the host, for one
+    Network at a time (see [One Network per bridge](#one-network-per-bridge));
   - `ecto<11 hex>`, one per attachment.
 
-  The agent marks every device with the ifalias `ectobase-evpn`, and it
-  lists, sweeps and deletes only marked devices of canonical names.
-  Devices of other software that happen to match the names are left
-  alone.
+  The agent marks every device with the ifalias `ectobase-evpn`, on a bridge
+  followed by the UID of its Network. It lists, sweeps and deletes only
+  marked devices of canonical names. Devices of other software that happen
+  to match the names are left alone.
 
   It also owns one nftables table, `bridge ectobase-evpn` (see below).
 
@@ -483,11 +484,9 @@ through, and no NAT rule may rewrite it.
     Network's VNI starts at a place drawn from the Network's UID, so the
     next Network hardly ever gets the VNI freed last: about once in as many
     Networks as the range has VNIs, more often the fuller the range is.
-    Nothing forbids it. It matters while a host that was cut off still runs
-    a fenced Machine of the deleted Network: a Network with the same VNI
-    then shares the bridge with it on that host. The old Machine can learn
-    the new Network's addresses there by ARP, though its frames still reach
-    no other host.
+    Nothing forbids it. A host that still has an interface of the deleted
+    Network then keeps the new one's waiting (see
+    [One Network per bridge](#one-network-per-bridge)).
   - In a small range VNIs come back soon: with 10 VNIs, the next Network
     gets the one freed last at least one time in ten, and always if no
     other is free.
@@ -997,6 +996,28 @@ most that long.
 - **The host's filter rules** still see tenant frames where
   `br_netfilter` calls iptables, and one that drops forwarded traffic
   drops them (same section).
+
+### One Network per bridge
+
+A VNI has one bridge on a host, and what hangs on one bridge can reach each other. A
+deleted Network's VNI is free at once, while a host that was cut off may still run a
+Machine of it. So the agent gives a bridge to one Network only. An interface of
+another Network with the same VNI waits until the last interface of the first is
+detached and its bridge is gone. There is no time limit, and a restart of the agent
+changes nothing: the bridge itself carries its Network's UID, also if `node.json`
+was lost. After a reboot of the host there is no bridge.
+
+- **What you see.** The new Machine's instance is `Ready=False`, reason `Conflict`:
+  `another network still uses VNI <n> on this host`. The agent's log says once which
+  attachment, Machine and Network it waits for (`an interface waits`). Core tries again
+  every 10 s, and other hosts are not affected.
+- **What to do.** Usually nothing: the host lets go of the old interface once its cell
+  tells it to. If it does not, stop the VM that the log names.
+- **Updates.** Attachments made before the agent knew of this name no Network. They go on
+  running and keep their VNI's bridge for themselves: a new interface, also of the same
+  Network, waits on that host until they are gone. A context without a Network is refused
+  for a new attachment (`Ready=False`, reason `Invalid`), as after a reboot of the host:
+  `recover` gives the Machine a new one. Upgrade the controllers first.
 
 ## IPAM: leases and their lifetime
 

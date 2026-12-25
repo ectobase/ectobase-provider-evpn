@@ -108,7 +108,7 @@ func TestRepairSweepsABridgeWithoutItsVXLAN(t *testing.T) {
 	n = losesState(t, n, dir, dp)
 	_, err = n.Attach(context.Background(), attachVNI("kept", 9, "m2"))
 	must(t, err)
-	must(t, dp.EnsureVNI(7, vtep, 1450))
+	must(t, dp.EnsureVNI(7, "", vtep, 1450))
 	for _, vni := range []uint32{7, 8, 9} {
 		l, err := netlink.LinkByName(dataplane.VXLANName(vni))
 		must(t, err)
@@ -215,7 +215,7 @@ func TestTheSweepNeverTouchesAnAttach(t *testing.T) {
 // that leaves it, and again only after it was closed or gone in between.
 func TestTheSweepSaysOnceWhatItLeaves(t *testing.T) {
 	dp := dataplane.NewFake()
-	must(t, dp.EnsureVNI(8, vtep, 1450))
+	must(t, dp.EnsureVNI(8, "", vtep, 1450))
 	tap := dataplane.Tap{Name: "ectobusy00000", VNI: 8, MTU: 1450, Queues: 1, Guard: dataplane.Guard{
 		MAC: net.HardwareAddr{2, 0xec, 0, 0, 0, 0x98}, IP: netip.MustParseAddr("10.1.0.98"), ServerMAC: ServerMAC(8), ServerIP: netip.MustParseAddr("10.1.0.1"),
 	}}
