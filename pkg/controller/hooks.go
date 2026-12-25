@@ -166,7 +166,7 @@ func (h *Hooks) Prepare(ctx context.Context, g *runtimev1alpha1.NetworkAttachmen
 		}
 	}
 	return evpncontext.Context{
-		VNI: uint32(n.Status.VNI), MAC: lease.Spec.MAC, IP: lease.Spec.IP, PrefixLen: cidr.Bits(), MTU: uint32(n.Status.MTU),
+		Network: string(n.UID), VNI: uint32(n.Status.VNI), MAC: lease.Spec.MAC, IP: lease.Spec.IP, PrefixLen: cidr.Bits(), MTU: uint32(n.Status.MTU),
 	}.Encode(), nil
 }
 

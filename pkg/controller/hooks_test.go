@@ -74,8 +74,8 @@ func TestPrepareLeasesPerSubject(t *testing.T) {
 
 	e1, e2 := grant(ns, "blue", "m1", "eth0", 1), grant(ns, "blue", "m1", "eth0", 2)
 	c1 := prepare(t, h, e1)
-	if c1.VNI != uint32(n.Status.VNI) || c1.IP != "10.10.0.2" || c1.PrefixLen != 24 || c1.MTU != 1450 {
-		t.Fatalf("context %+v: want VNI %d, 10.10.0.2/24, MTU 1450", c1, n.Status.VNI)
+	if c1.Network != string(n.UID) || c1.VNI != uint32(n.Status.VNI) || c1.IP != "10.10.0.2" || c1.PrefixLen != 24 || c1.MTU != 1450 {
+		t.Fatalf("context %+v: want network %s, VNI %d, 10.10.0.2/24, MTU 1450", c1, n.UID, n.Status.VNI)
 	}
 	if again := prepare(t, h, e1); again != c1 {
 		t.Fatalf("a repeated Prepare: %+v, want %+v", again, c1)

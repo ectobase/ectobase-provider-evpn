@@ -19,9 +19,12 @@ import (
 // 1 (<VTEP IPv4>:<number>) has a 16-bit number, and the VNI is that number.
 const MaxVNI = 65535
 
-// Context is an attachment's network: its VNI, and the interface's MAC,
-// IPv4 address, prefix length and MTU.
+// Context is an attachment's network: the UID of its Network, the VNI, and the
+// interface's MAC, IPv4 address, prefix length and MTU.
 type Context struct {
+	// Network tells apart two Networks that had the same VNI one after the other.
+	// Empty in a context made before it was recorded.
+	Network   string `json:"network,omitempty"`
 	VNI       uint32 `json:"vni"`
 	MAC       string `json:"mac"`
 	IP        string `json:"ip"`

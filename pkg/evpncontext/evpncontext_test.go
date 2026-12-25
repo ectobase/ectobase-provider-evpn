@@ -9,7 +9,7 @@ import (
 )
 
 func valid() Context {
-	return Context{VNI: 10001, MAC: "02:ec:00:00:00:01", IP: "10.10.0.2", PrefixLen: 24, MTU: 1450}
+	return Context{Network: "0b1c2d3e-0000-4000-8000-000000000001", VNI: 10001, MAC: "02:ec:00:00:00:01", IP: "10.10.0.2", PrefixLen: 24, MTU: 1450}
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -18,7 +18,7 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil || got != c {
 		t.Fatalf("Decode(Encode(%+v)) = %+v, %v", c, got, err)
 	}
-	if want := `{"vni":10001,"mac":"02:ec:00:00:00:01","ip":"10.10.0.2","prefixLen":24,"mtu":1450}`; string(c.Encode()) != want {
+	if want := `{"network":"0b1c2d3e-0000-4000-8000-000000000001","vni":10001,"mac":"02:ec:00:00:00:01","ip":"10.10.0.2","prefixLen":24,"mtu":1450}`; string(c.Encode()) != want {
 		t.Fatalf("Encode = %s, want %s", c.Encode(), want)
 	}
 	if p, err := c.Prefix(); err != nil || p.String() != "10.10.0.2/24" {
