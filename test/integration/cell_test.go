@@ -214,7 +214,9 @@ func knownCells(t *testing.T, cfg *rest.Config) providercell.Config {
 // process serves it again, and the Machine's subject goes with it and its delegation.
 func TestACellRecoversWithoutCentral(t *testing.T) {
 	ctx := context.Background()
-	cc := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{GenerateName: "cell-"}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{"192.0.2.0/24"}}}
+	// Addresses that no other test has: central takes no cell with one at which another
+	// cell's Fence cuts a host off.
+	cc := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{GenerateName: "cell-"}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{"198.51.100.0/24"}}}
 	must(t, central.Client.Create(ctx, cc))
 	cell := runtimev1alpha1.CellObjectReference{Name: cc.Name, UID: cc.UID}
 	siteClient, siteCfg := centraltest.StartSite(t, cell)
@@ -304,23 +306,23 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 		return strings.Contains(content, string(cell.UID))
 	})
 	link.Cut(true)
-	s.host(t, "h1", "192.0.2.1")
-	s.host(t, "h2", "192.0.2.2")
-	first := s.run(t, base+1, "h1", "192.0.2.1", guest.MAC)
+	s.host(t, "h1", "198.51.100.1")
+	s.host(t, "h2", "198.51.100.2")
+	first := s.run(t, base+1, "h1", "198.51.100.1", guest.MAC)
 	s.committed(t, first)
 	if !reflect.DeepEqual(first.Status.Context, s.context) {
 		t.Fatalf("the cell's context %q, want the delegated %q", first.Status.Context, s.context)
 	}
-	waitRoutes(t, fabricHost, route("192.0.2.1", base+1))
+	waitRoutes(t, fabricHost, route("198.51.100.1", base+1))
 
 	// The other replica never saw central.
 	_, twoFailed := replica(t, options(two))
 	must(t, oneFailed())
 	stopOne()
-	s.fence(t, base+1, "192.0.2.1")
-	second := s.run(t, base+2, "h2", "192.0.2.2", guest.MAC)
+	s.fence(t, base+1, "198.51.100.1")
+	second := s.run(t, base+2, "h2", "198.51.100.2", guest.MAC)
 	s.committed(t, second)
-	waitRoutes(t, fabricHost, route("192.0.2.2", base+2))
+	waitRoutes(t, fabricHost, route("198.51.100.2", base+2))
 	must(t, twoFailed())
 
 	// All of the state is in the state API.
