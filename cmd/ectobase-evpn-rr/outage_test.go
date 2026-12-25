@@ -105,7 +105,7 @@ func startHost(t *testing.T, interval time.Duration, rrs ...string) *host {
 	t.Cleanup(n.Close)
 	if _, err := n.Attach(t.Context(), &networkpluginv1alpha1.AttachRequest{
 		AttachmentId: "a", Subject: &corev1alpha1.NetworkSubject{MachineId: "m", Interface: "eth0"}, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE,
-		Context:             evpncontext.Context{VNI: vni, MAC: "02:ec:00:00:00:77", IP: "10.1.0.5", PrefixLen: 16, MTU: 1450}.Encode(),
+		Context:             evpncontext.Context{Network: "net-1", VNI: vni, MAC: "02:ec:00:00:00:77", IP: "10.1.0.5", PrefixLen: 16, MTU: 1450}.Encode(),
 		AcceptedDeviceKinds: []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP},
 	}); err != nil {
 		t.Fatal(err)

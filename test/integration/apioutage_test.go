@@ -125,7 +125,7 @@ func startAgent(t *testing.T, vni uint32, rrs []string) *dataplane.Fake {
 	t.Cleanup(n.Close)
 	_, err = n.Attach(t.Context(), &networkpluginv1alpha1.AttachRequest{
 		AttachmentId: "a", Subject: &corev1alpha1.NetworkSubject{MachineId: "m", Interface: "eth0"}, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE,
-		Context:             evpncontext.Context{VNI: vni, MAC: "02:ec:00:00:00:77", IP: "10.10.0.200", PrefixLen: 24, MTU: 1450}.Encode(),
+		Context:             evpncontext.Context{Network: "net-1", VNI: vni, MAC: "02:ec:00:00:00:77", IP: "10.10.0.200", PrefixLen: 24, MTU: 1450}.Encode(),
 		AcceptedDeviceKinds: []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP},
 	})
 	must(t, err)

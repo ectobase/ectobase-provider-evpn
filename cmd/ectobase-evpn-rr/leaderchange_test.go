@@ -60,7 +60,7 @@ func TestAFenceOverALeaderChange(t *testing.T) {
 		t.Helper()
 		if _, err := b.Commit(t.Context(), &networkruntimev1alpha1.CommitRequest{
 			AttachmentId: fmt.Sprintf("m%d.%d", i, epoch), Subject: subject(i), Epoch: epoch, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE,
-			Context: evpncontext.Context{VNI: vni, MAC: mac(i), IP: macAt(i, node, 1).IP, PrefixLen: 16, MTU: 1450}.Encode(),
+			Context: evpncontext.Context{Network: "net-1", VNI: vni, MAC: mac(i), IP: macAt(i, node, 1).IP, PrefixLen: 16, MTU: 1450}.Encode(),
 			Binding: evpncontext.Binding{VTEP: netip.MustParseAddr(node), MAC: mac(i)}.Encode(),
 		}); err != nil {
 			t.Fatal(err)
