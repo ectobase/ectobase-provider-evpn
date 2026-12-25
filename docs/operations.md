@@ -660,7 +660,8 @@ Two switches, both off by default:
 - `--enable-delegation` offers this to central (the capability
   `eri.ectobase.dev/delegation`). Without it central delegates nothing.
   Do not turn it off while delegations exist: they stay on record and in
-  force, but the cells are not served any more, and recover nothing.
+  force, but the cells are not served any more and recover nothing, and no
+  delegated Machine can be deleted.
 - `--cells-config=PATH` lists the cells the controller serves over their own
   API, read once at the start:
 
@@ -678,6 +679,9 @@ Two switches, both off by default:
 In the chart these are `controller.enableDelegation` and `controller.cells`,
 and `--state-kubeconfig` below is `controller.state.kubeconfigSecret`: what
 that API server needs is then in the ConfigMap `<release>-controller-state`.
+
+Core's `docs/deployment.md`, *Turning on delegation*, has every step in order,
+what a forgotten one looks like, and how to turn delegation off again.
 
 **Where the state is.** A cell's recovery needs the cell's own API, a route
 reflector, and the *state API*: the one with the FabricSubjects, the
