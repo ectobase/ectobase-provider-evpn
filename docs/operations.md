@@ -1308,6 +1308,31 @@ The CRD also enforces these rules:
   interfaces leased on it already: its Machines can still be recovered
   and migrated.
 
+## What stays, and who removes it
+
+This is evpn's part of core's guide *Who cleans up what* (`docs/cleanup.md`). What is
+below in bold has no end of its own.
+
+In the cluster of the controller:
+
+| State | Removed when, and by whom | If it stays |
+|---|---|---|
+| Address and MAC of an interface (`NetworkLease`, `NetworkAddressClaim`) | by the controller, once the last grant is released and the Machine is gone or no longer has the interface on this Network | see [IPAM](#ipam-leases-and-their-lifetime) |
+| Route of an attachment | by the controller, when core withdraws or fences the attachment | a Machine that core forgot, for example after its database was restored, **stays announced until an operator removes it** |
+| Record of an interface (`FabricSubject`): its epochs and its attachments, also the released ones | by the controller, about `--collect-interval` after the Machine is gone, once all its attachments are withdrawn. **It grows by some 300 bytes with every epoch until then** | by our estimate the record of a Machine is full after some 2,400 epochs, that is starts, moves and recoveries. Then not even a Fence can be written to it. Deleting the Machine ends the record, and a new Machine starts with an empty one |
+| Record of an interface that was ever delegated to a cell | **never,** also not with its Machine: a late call of the cell has to meet it. It is kept short instead: what no longer decides anything is dropped, and a cell cannot fill it | nothing to do; do not delete it |
+| VNI of a Network (`NetworkVNIClaim`) | with the Network. If somebody removed the Network's finalizer by hand, **the claim stays until the range is full;** then the controller removes it | harmless; it may be deleted if its Network is gone |
+| Counter of the leaders (`FabricEpoch`) | never: there is one | do not delete it |
+
+On a host:
+
+| State | Removed when, and by whom | If it stays |
+|---|---|---|
+| Tap and DHCP server of an attachment | by the agent, at the Detach. A reboot ends them too | a tap that no record names is removed by a sweep every 10 s, unless a VM has it open: stop that VM ([Failure behaviour](#failure-behaviour)) |
+| Bridge and VXLAN device of a VNI | by the agent, with the VNI's last tap | as above |
+| Record of a detached attachment, in `node.json` | **not before the next reboot of the host.** After one the agent begins empty | about 330 bytes each. An Attach takes longer as the file grows: 10 ms with an empty file, 136 ms with 10,000 entries, measured once |
+| Temporary files `.node.json-*` | by the agent, at its start | – |
+
 ## Known gaps
 
 **Out of scope (later slices):**
@@ -1321,11 +1346,8 @@ The CRD also enforces these rules:
 
 **Known gaps of the implementation:**
 
-- **Tombstones grow.** The agent's `node.json` keeps a tombstone per
-  detached attachment until the host is rebooted, and a FabricSubject keeps
-  its released attachments while its Machine exists. Both grow with churn;
-  a Machine's FabricSubjects go once it is deleted. Those of an interface delegated to a
-  cell are bounded instead, and stay.
+- **Records of ended attachments grow** with churn, on the hosts and in the
+  FabricSubjects. See [What stays, and who removes it](#what-stays-and-who-removes-it).
 - **A host that does not follow the fabric still hears a fenced holder.**
   One without a session to a reflector, or whose agent is down, keeps its
   entries, and with them the list of [who may send](#who-may-send), until it
