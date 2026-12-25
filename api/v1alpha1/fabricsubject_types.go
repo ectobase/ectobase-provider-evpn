@@ -68,9 +68,9 @@ type FabricSubjectSpec struct {
 
 // FabricSubject is the evpn backend's record of one network subject
 // (machine UID + interface), in the provider's system namespace: what the
-// backend restores, and re-originates from, after a restart. One that was ever
-// delegated to a cell is never deleted: it is what refuses that cell's late
-// calls.
+// backend restores, and re-originates from, after a restart. It is deleted
+// once its Machine is gone, all its attachments are withdrawn, and every
+// delegation of it to a cell ended: until then it refuses that cell's late calls.
 // +kubebuilder:object:root=true
 // +kubebuilder:printcolumn:name="Machine",type=string,JSONPath=`.spec.machineID`
 // +kubebuilder:printcolumn:name="Interface",type=string,JSONPath=`.spec.interface`

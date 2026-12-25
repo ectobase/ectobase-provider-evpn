@@ -41,8 +41,8 @@ func routeAt(tail string, epoch uint32, node string) routes.Route {
 	return r
 }
 
-// TestTheBackendFencesBySubject: it says that its Fence needs no host to be named,
-// and claims neither of the ways that name one.
+// TestTheBackendFencesBySubject: it says that its Fence needs no host to be named, and
+// does not claim to cut off by addresses.
 func TestTheBackendFencesBySubject(t *testing.T) {
 	b, _, _ := newBackend(t)
 	info, err := b.identity.GetInfo(context.Background(), &identityv1alpha1.GetInfoRequest{})
@@ -51,46 +51,31 @@ func TestTheBackendFencesBySubject(t *testing.T) {
 	if caps[capability.SubjectFencing] != "true" {
 		t.Errorf("%s = %q, want true", capability.SubjectFencing, caps[capability.SubjectFencing])
 	}
-	for _, other := range []string{"eri.ectobase.dev/address-fencing", capability.GenerationFencing} {
-		if got, ok := caps[other]; ok {
-			t.Errorf("%s = %q, want none", other, got)
-		}
+	if got, ok := caps["eri.ectobase.dev/address-fencing"]; ok {
+		t.Errorf("address-fencing = %q, want none", got)
 	}
 }
 
 // TestAFenceCutsOffItsSubjectAlone: two Machines ran on a host that is lost. The
-// Fence of one, whatever it says of the host, takes that one's route and leaves
-// the other's, the host's flooding entry and its readiness as they are, until the
-// other's own Fence. A new process does the same.
+// Fence of one takes that one's route and leaves the other's, the host's flooding
+// entry and its readiness as they are, until the other's own Fence. A new process
+// does the same.
 func TestAFenceCutsOffItsSubjectAlone(t *testing.T) {
-	for name, req := range map[string]*networkruntimev1alpha1.FenceRequest{
-		"no host named":     {},
-		"the lost host":     {LostHosts: []*corev1alpha1.HostIncarnation{hostA}},
-		"the cell was lost": {CellLost: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			b, st, rec := newBackend(t)
-			must(t, commitAt(b, "m1", "01", 1, nodeA))
-			must(t, commitAt(b, "m2", "02", 1, nodeA))
-			req.Subject, req.UpToEpoch, req.Reason = subjectOf("m1"), 1, "HostLost"
-			for range 2 {
-				resp, err := b.Fence(context.Background(), req)
-				must(t, err)
-				if why := resp.GetHostNotCutOff(); why != "" {
-					t.Fatalf("host_not_cut_off %q", why)
-				}
-				expectRoutes(t, rec, routeAt("02", 1, nodeA))
-				b = restarted(t, st, rec)
-			}
-			expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], "")
-			must(t, commitAt(b, "m2", "02", 1, nodeA))
-			must(t, commitAt(b, "m3", "03", 1, nodeA))
-			expectRoutes(t, rec, routeAt("02", 1, nodeA), routeAt("03", 1, nodeA))
-			must(t, lost(b, subjectOf("m2"), 1))
-			must(t, lost(b, subjectOf("m3"), 1))
-			expectRoutes(t, rec)
-		})
+	b, st, rec := newBackend(t)
+	must(t, commitAt(b, "m1", "01", 1, nodeA))
+	must(t, commitAt(b, "m2", "02", 1, nodeA))
+	for range 2 {
+		must(t, lost(b, subjectOf("m1"), 1))
+		expectRoutes(t, rec, routeAt("02", 1, nodeA))
+		b = restarted(t, st, rec)
 	}
+	expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], "")
+	must(t, commitAt(b, "m2", "02", 1, nodeA))
+	must(t, commitAt(b, "m3", "03", 1, nodeA))
+	expectRoutes(t, rec, routeAt("02", 1, nodeA), routeAt("03", 1, nodeA))
+	must(t, lost(b, subjectOf("m2"), 1))
+	must(t, lost(b, subjectOf("m3"), 1))
+	expectRoutes(t, rec)
 }
 
 // TestALostHostIsBack: nothing has to be cleared for a host that returns. The

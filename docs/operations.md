@@ -1417,7 +1417,8 @@ On a host:
   meanwhile went to another Machine elsewhere, at a lower epoch, that host's
   guests go on reaching the old one and do not hear the new one: a local
   attachment at a higher epoch wins over the route. Core has a returned host
-  let go of all it had before it takes new work, which ends this.
+  let go of all that was recovered or deleted meanwhile before it takes new work,
+  which ends this.
 - **Two live hosts with one VTEP address** look the same to every receiver: a
   fenced holder on one is heard as long as its MAC is routed to the other.
 - **A fixed VTEP.** `--vtep-address` may change only on a host without
