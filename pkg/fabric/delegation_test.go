@@ -325,36 +325,6 @@ func TestCentralsReleaseCutsTheCellOff(t *testing.T) {
 	}
 }
 
-// TestADelegatedSubjectIsNeverCollected: the record of a delegation, active or
-// ended, stays when its Machine is gone and nothing holds it: it is what
-// refuses the cell's late calls.
-func TestADelegatedSubjectIsNeverCollected(t *testing.T) {
-	for name, end := range map[string]bool{"active": false, "ended": true} {
-		t.Run(name, func(t *testing.T) {
-			st := NewMemoryStore()
-			b, err := New(context.Background(), Config{Store: st, Originator: &recorder{}, Delegation: true,
-				Machines: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }})
-			must(t, err)
-			must(t, m1InA.give(b))
-			assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
-			must(t, m1InA.commit(b, 11, hostA, nodeA))
-			must(t, m1InA.withdraw(b, 11))
-			want := ""
-			if end {
-				must(t, m1InA.release(b))
-				want = eristatus.ReasonDelegationEnded
-			}
-			b.collect(context.Background())
-			if stored(t, st) == nil {
-				t.Fatal("the subject was collected")
-			}
-			if err := m1InA.commit(b, 12, hostA, nodeA); eristatus.Reason(err) != want || want == "" && err != nil {
-				t.Fatalf("the cell's next Commit: %v, want %q", err, want)
-			}
-		})
-	}
-}
-
 // TestACellLearnsNothingOfOthers: no answer to a cell names another subject,
 // its host, or an object of the provider's.
 func TestACellLearnsNothingOfOthers(t *testing.T) {

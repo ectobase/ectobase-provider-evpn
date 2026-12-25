@@ -74,6 +74,17 @@ func (s *Subject) delegation() *subject.DelegationState {
 	return s.Tracker.Delegation
 }
 
+// delegations returns the delegations of s that stand: the active one, and the one
+// prepared beside it.
+func (s *Subject) delegations() []*subject.DelegationState {
+	if s.Tracker == nil {
+		return nil
+	}
+	return slices.DeleteFunc([]*subject.DelegationState{s.Tracker.Delegation, s.Tracker.Prepared}, func(d *subject.DelegationState) bool {
+		return d == nil || d.Ended
+	})
+}
+
 // same reports whether a and b hold the same state.
 func same(a, b *Subject) bool {
 	ja, _ := json.Marshal(a.Tracker)

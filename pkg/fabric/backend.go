@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -98,9 +99,11 @@ type Config struct {
 	// originate before its leader election noticed.
 	Leading func() error
 	// Machines, when set, returns the UIDs of every Machine that exists, read
-	// live: a subject whose Machine is not among them and whose attachments
-	// are all withdrawn is deleted from the store every GCInterval (default
-	// 5 min). A Machine UID is never used again.
+	// live: a subject whose Machine is not among them, whose attachments are all
+	// withdrawn and whose delegations all ended is deleted from the store every
+	// GCInterval (default 5 min). A Machine UID is never used again. As that
+	// record is gone then, central is asked before a delegation that is new to
+	// a record is accepted, and before a cell is told NOT_DELEGATED (mutate).
 	Machines   func(ctx context.Context) (map[string]bool, error)
 	GCInterval time.Duration
 	// Delegation lets central delegate subjects to cells, and says so
@@ -115,14 +118,17 @@ type Backend struct {
 	identity identity.Server
 	cfg      Config
 
-	// mu serializes every call: it guards x, stale, unreadable, hosts, the
-	// store and the originator.
+	// mu serializes every call: it guards x, stale, asking, unreadable, hosts,
+	// the store and the originator.
 	mu sync.Mutex
 	// x holds the subjects and what they originate.
 	x *index
 	// stale are the keys of subjects to read again before their next use: a
 	// write of theirs failed.
 	stale map[string]bool
+	// asking counts the calls on a subject that wait for central's word on its
+	// Machine: collect leaves it alone meanwhile.
+	asking map[string]int
 	// unreadable are the FabricSubjects the last read of them could not
 	// decode, by object name: what they fence is unknown.
 	unreadable []string
@@ -159,6 +165,7 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		cfg:     cfg,
 		x:       newIndex(),
 		stale:   map[string]bool{},
+		asking:  map[string]int{},
 		hosts:   map[string]hostTable{},
 		deposed: make(chan struct{}),
 		identity: identity.Server{
@@ -369,9 +376,58 @@ func (b *Backend) unavailable(c caller, what string, err error) error {
 // never learnt (a timeout after the commit), or someone else's (another
 // leader's). A failed write reads the subject again (refresh); a conflict
 // applies fn once more, to the subject as stored.
+//
+// The record of a Machine that is gone is deleted (collect), and a late call would
+// find a subject that nobody ever held. So where the record alone would let a new
+// delegation in, or tell a cell NOT_DELEGATED, central is asked first whether the
+// Machine exists (Config.Machines). Then the call is judged again, as the subject may
+// have changed meanwhile. If the Machine is gone, those two answers are
+// DELEGATION_ENDED, and nothing is stored.
 func (b *Backend) mutate(ctx context.Context, c caller, machineID, iface string, limit int, fn func(*subject.Record, *Subject) error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	machine := notAsked
+	if b.cfg.Machines == nil {
+		machine = exists
+	}
+	err := b.change(ctx, c, machineID, iface, limit, machine, fn)
+	if !errors.Is(err, errAskCentral) {
+		return err
+	}
+	key := machineID + "/" + iface
+	b.asking[key]++
+	defer func() {
+		if b.asking[key]--; b.asking[key] == 0 {
+			delete(b.asking, key)
+		}
+	}()
+	b.mu.Unlock()
+	machines, err := b.cfg.Machines(ctx)
+	b.mu.Lock()
+	if err != nil {
+		return b.unavailable(c, "asking central whether the Machine of subject "+key+" exists", err)
+	}
+	machine = gone
+	if machines[machineID] {
+		machine = exists
+	}
+	return b.change(ctx, c, machineID, iface, limit, machine, fn)
+}
+
+// centralsWord is what central said of a subject's Machine.
+type centralsWord int
+
+const (
+	notAsked centralsWord = iota
+	exists
+	gone
+)
+
+// errAskCentral is change's answer where central has to be asked first.
+var errAskCentral = errors.New("central was not asked whether the Machine exists")
+
+// change is mutate with central's word on the Machine. Called with mu held.
+func (b *Backend) change(ctx context.Context, c caller, machineID, iface string, limit int, machine centralsWord, fn func(*subject.Record, *Subject) error) error {
 	if err := b.leading(); err != nil {
 		return status.Errorf(codes.Unavailable, "%v", err)
 	}
@@ -391,10 +447,21 @@ func (b *Backend) mutate(ctx context.Context, c caller, machineID, iface string,
 		if err != nil {
 			return status.Errorf(codes.Internal, "subject %s: %v", key, err)
 		}
-		if err := fn(rec, next); err != nil {
+		err = fn(rec, next)
+		if err == nil {
+			next.Tracker = rec.State()
+		}
+		if err == nil && gives(cur, next) || c.cell() && eristatus.Reason(err) == eristatus.ReasonNotDelegated {
+			switch machine {
+			case notAsked:
+				return errAskCentral
+			case gone:
+				return eristatus.DelegationEnded("the Machine of subject %s is gone, and every delegation of it ended", key)
+			}
+		}
+		if err != nil {
 			return err
 		}
-		next.Tracker = rec.State()
 		if !same(cur, next) {
 			b.compact(ctx, cur, next)
 		}
@@ -415,6 +482,16 @@ func (b *Backend) mutate(ctx context.Context, c caller, machineID, iface string,
 		}
 		return b.enforce(ctx, c, append(keysOf(cur, next), changed...))
 	}
+}
+
+// gives reports whether next has a delegation that stands and that cur has not.
+func gives(cur, next *Subject) bool {
+	had := cur.delegations()
+	return slices.ContainsFunc(next.delegations(), func(d *subject.DelegationState) bool {
+		return !slices.ContainsFunc(had, func(h *subject.DelegationState) bool {
+			return h.AssignmentUID == d.AssignmentUID && h.BaseEpoch == d.BaseEpoch
+		})
+	})
 }
 
 // store stores s and keeps it, and returns the keys of the routes whose
@@ -623,12 +700,7 @@ func (b *Backend) Withdraw(ctx context.Context, req *networkruntimev1alpha1.With
 		if err != nil {
 			return err
 		}
-		for _, id := range released {
-			if a, ok := s.Attachments[id]; ok {
-				a.Released = true
-				s.Attachments[id] = a
-			}
-		}
+		release(s, released)
 		return nil
 	})
 	if err == nil && req.GetEndsDelegation() != nil {
@@ -638,6 +710,16 @@ func (b *Backend) Withdraw(ctx context.Context, req *networkruntimev1alpha1.With
 		return nil, err
 	}
 	return &networkruntimev1alpha1.WithdrawResponse{}, nil
+}
+
+// release marks the attachments ids of s as released.
+func release(s *Subject, ids []string) {
+	for _, id := range ids {
+		if a, ok := s.Attachments[id]; ok {
+			a.Released = true
+			s.Attachments[id] = a
+		}
+	}
 }
 
 // withdrawnBefore reports whether req is about an attachment that s has no entry of and
@@ -683,6 +765,9 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 // others of a lost host keep their routes until their own Fence. It reads nothing
 // that the request says of a host.
 //
+// Central's, at the base epoch of a prepared delegation, also ends the target of that
+// one, whose epoch lies above: the record releases it, and nobody else may withdraw it.
+//
 // It is OK once no connected route reflector has a route of these holders any
 // more, this leader's or a previous one's (cutOff). A repeated Fence writes nothing,
 // and asks that again.
@@ -691,16 +776,20 @@ func (b *Backend) Fence(ctx context.Context, req *networkruntimev1alpha1.FenceRe
 	if err != nil {
 		return nil, err
 	}
-	c, fenced := caller{req.GetDelegation()}, false
+	c, fenced, upTo := caller{req.GetDelegation()}, false, req.GetUpToEpoch()
 	err = b.mutate(ctx, c, machineID, iface, 0, func(rec *subject.Record, s *Subject) error {
 		var err error
 		if fenced, err = rec.Fence(req); err == nil && fenced {
 			revoke(s, req.GetUpToEpoch())
+			release(s, rec.State().ReleasedIDs)
+			if p := rec.State().Prepared; p != nil && p.Ended && p.BaseEpoch <= upTo {
+				upTo = max(upTo, p.UpToEpoch)
+			}
 		}
 		return err
 	})
 	if err == nil && fenced {
-		err = b.cutOff(ctx, c, machineID+"/"+iface, req.GetUpToEpoch())
+		err = b.cutOff(ctx, c, machineID+"/"+iface, upTo)
 	}
 	if err != nil {
 		return nil, err
@@ -751,10 +840,10 @@ func (b *Backend) cutOff(ctx context.Context, c caller, key string, upTo int64) 
 }
 
 // collectable reports whether s holds nothing live: every attachment is
-// withdrawn. One that was ever delegated never is: without its record a cell's
-// late call, or a repeated Delegate, would find a subject nobody fenced.
+// withdrawn, and every delegation ended. What refused the late calls of those is
+// central's word then (mutate).
 func collectable(s *Subject) bool {
-	if s.delegation() != nil {
+	if len(s.delegations()) > 0 {
 		return false
 	}
 	for _, a := range s.Attachments {
@@ -766,10 +855,11 @@ func collectable(s *Subject) bool {
 }
 
 // collect deletes the stored subjects whose Machine is gone
-// (Config.Machines) and whose attachments are all withdrawn. The Machines
+// (Config.Machines) and that hold nothing (collectable). The Machines
 // are listed without holding mu; each delete is conditional on the version
 // the subject had when it was found collectable, so one that changed
-// meanwhile stays.
+// meanwhile stays. So does one of which a call waits for central's word: that may
+// be from before the Machine went, and the record has to judge the call then.
 func (b *Backend) collect(ctx context.Context) {
 	if b.cfg.Machines == nil {
 		return
@@ -798,7 +888,7 @@ func (b *Backend) collect(ctx context.Context) {
 		return
 	}
 	for k, s := range candidates {
-		if machines[s.MachineID] || b.x.subjects[k] != s {
+		if machines[s.MachineID] || b.x.subjects[k] != s || b.asking[k] > 0 {
 			continue
 		}
 		if err := b.cfg.Store.Delete(ctx, s); err != nil {

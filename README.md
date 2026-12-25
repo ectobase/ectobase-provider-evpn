@@ -50,7 +50,7 @@ The provider keeps the rest for itself:
 | `NetworkLease` | namespaced | controller | One per machine interface and Network (machine UID + interface + Network): its MAC and IP, its Machine's name, and the grants holding it. It stays while its Machine has the interface on the Network, grants or not, so a recovery keeps the address. |
 | `NetworkAddressClaim` | namespaced | controller | One per leased IP and MAC, named by the address. The apiserver then admits only one holder per address. |
 | `NetworkVNIClaim` | cluster | controller | One per VNI in use, named by the VNI. |
-| `FabricSubject` | controller's namespace, in the state API | controller (leader) | The backend's durable state for one subject, stamped with the leader's token. Deleted once its Machine is gone and its attachments are withdrawn, but never once it was delegated to a cell. |
+| `FabricSubject` | controller's namespace, in the state API | controller (leader) | The backend's durable state for one subject, stamped with the leader's token. Deleted once its Machine is gone, its attachments are withdrawn and its delegations to cells ended. |
 | `FabricEpoch` | controller's namespace, in the state API | controller (leader) | The `leader` counter that tokens are drawn from. |
 
 The state API is central's kube-apiserver, unless `--state-kubeconfig` names

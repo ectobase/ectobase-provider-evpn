@@ -13,12 +13,14 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/providercell"
 
@@ -161,7 +163,7 @@ func (s *site) fence(t *testing.T, epoch int64, address string) {
 //     another host: its route is the only one.
 //
 // The provider's state is in the state API alone. Central back, the same
-// process serves it again.
+// process serves it again, and the Machine's subject goes with it and its delegation.
 func TestACellRecoversWithoutCentral(t *testing.T) {
 	ctx := context.Background()
 	siteClient, siteCfg := centraltest.StartSite(t)
@@ -195,10 +197,11 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 	network("blue")
 
 	// Central delegates web's interface.
-	s := &site{Client: siteClient, ns: ns, machine: "m-web"}
+	web := machineOn(t, ns, "web", "blue")
+	s := &site{Client: siteClient, ns: ns, machine: string(web.UID)}
 	upTo := &runtimev1alpha1.EpochDelegation{UpToEpoch: base + runtimev1alpha1.DelegatedEpochs}
 	asg := &runtimev1alpha1.MachineInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e5", Finalizers: []string{runtimev1alpha1.FinalizerDelegation}},
-		Spec: runtimev1alpha1.MachineInstanceSpec{MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: base,
+		Spec: runtimev1alpha1.MachineInstanceSpec{MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: web.UID}, Epoch: base,
 			Role: runtimev1alpha1.RoleAssignment, CellRef: centraltest.CellA(), Delegation: upTo, Class: runtimev1alpha1.InstanceClass{Name: "small"}}}
 	must(t, central.Client.Create(ctx, asg))
 	asg.Status.Delegation = &runtimev1alpha1.InstanceDelegationStatus{Phase: runtimev1alpha1.DelegationPhaseActive, Subjects: &runtimev1alpha1.DelegatedSubjects{
@@ -256,13 +259,29 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 		t.Fatalf("%d FabricSubjects in central and %d in the state API, want 0 and 1", len(inCentral.Items), len(inState.Items))
 	}
 
-	// web is no Machine of central's: with central back the subject would be
-	// collected, if a subject with a delegation ever was.
+	// The Machine goes, and the cell lets go of it. Only the delegation keeps the subject
+	// then: with its end the subject is collected.
 	link.Cut(false)
+	must(t, central.Client.Delete(ctx, web))
+	eventually(t, "web is gone", func() bool {
+		return apierrors.IsNotFound(central.Client.Get(ctx, client.ObjectKeyFromObject(web), &computev1alpha1.Machine{}))
+	})
+	for _, na := range []*runtimev1alpha1.NetworkAttachment{first, second} {
+		must(t, siteClient.Delete(ctx, na))
+		eventually(t, na.Name+" is withdrawn", func() bool {
+			return apierrors.IsNotFound(siteClient.Get(ctx, client.ObjectKeyFromObject(na), na))
+		})
+	}
+	waitRoutes(t, fabricHost, nil)
 	network("green")
 	must(t, twoFailed())
 	must(t, siteClient.List(ctx, &inState, client.InNamespace(ns)))
 	if len(inState.Items) != 1 {
 		t.Fatal("the delegated subject was collected")
 	}
+	must(t, central.Client.Delete(ctx, grant))
+	eventually(t, "the subject is collected", func() bool {
+		return siteClient.List(ctx, &inState, client.InNamespace(ns)) == nil && len(inState.Items) == 0
+	})
+	must(t, twoFailed())
 }

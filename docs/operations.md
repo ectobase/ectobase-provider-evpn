@@ -705,9 +705,9 @@ only `get` on `fabricepochs`.
   delegated**, nor delete a FabricSubject: the record is what keeps a
   fenced epoch out. An old copy also brings back the routes of holders fenced
   since then, each until core commits a later epoch of its Machine. A subject
-  whose record is gone refuses its cell (`NOT_DELEGATED`). For the same reason a
-  FabricSubject that was ever delegated is never collected: it stays, small,
-  after its Machine is gone.
+  whose record is gone refuses its cell (`NOT_DELEGATED`) while its Machine
+  exists. That includes a Machine that was restored in central while the state
+  API was not: its cell stays refused until the Machine has a new delegation.
 - **One state API per fabric.** Two installations with different ones on the
   same fabric do not know each other's fences.
 
@@ -1035,8 +1035,14 @@ most that long.
 - **The backend's subjects.** The backend keeps one `FabricSubject` per
   interface. It deletes the subjects whose Machine is gone (listed live,
   every `--collect-interval`), whose attachments are all withdrawn, and
-  that were never delegated to a cell; a
-  Machine UID is never used again. Its verbs cost the same whatever the
+  whose delegations to cells all ended; a
+  Machine UID is never used again. Late calls for such a Machine are still
+  refused, because the backend asks central whether the Machine exists before it
+  accepts a new delegation, and before it tells a cell that it has none. For a
+  Machine that is gone the answer is `DELEGATION_ENDED`. That costs one list of
+  the Machines for each new delegation. While central does not answer, those two
+  answers are `Unavailable`; a cell whose delegation is on record never waits
+  for it. Its verbs cost the same whatever the
   number of interfaces: it keeps its routes indexed per key, and checks
   and updates only a verb's own routes at its speaker. With 4,000
   interfaces (in memory, `pkg/fabric`'s `TestResyncScales`), a Commit of
@@ -1324,7 +1330,7 @@ In the cluster of the controller:
 | Address and MAC of an interface (`NetworkLease`, `NetworkAddressClaim`) | by the controller, once the last grant is released and the Machine is gone or no longer has the interface on this Network | see [IPAM](#ipam-leases-and-their-lifetime) |
 | Route of an attachment | by the controller, when core withdraws or fences the attachment | a Machine that core forgot, for example after its database was restored, **stays announced until an operator removes it** |
 | Record of an interface (`FabricSubject`): its epochs and its attachments | the record: by the controller, about `--collect-interval` after the Machine is gone, once all its attachments are withdrawn. An ended epoch's entry goes earlier: with the first change after a later epoch is active, or after its Fence, once no reflector shows its route any more. An attachment that was withdrawn before its Commit leaves some 40 bytes **until the Machine is gone** | nothing to do: the record stays at a few entries. The epochs alone then refuse a late call of an ended one. The id of a dropped attachment at a new epoch is no `CONFLICT` any more; core never sends that |
-| Record of an interface that was ever delegated to a cell | **never,** also not with its Machine: a late call of the cell has to meet it. It is kept as short as any other, and a cell cannot fill it | nothing to do; do not delete it |
+| Record of an interface that was delegated to a cell | like any other record, but only once every delegation on it ended. One that stands keeps it, whatever became of the Machine. A cell cannot fill it | do not delete it while its Machine exists |
 | VNI of a Network (`NetworkVNIClaim`) | with the Network. If somebody removed the Network's finalizer by hand, **the claim stays until the range is full;** then the controller removes it | harmless; it may be deleted if its Network is gone |
 | Counter of the leaders (`FabricEpoch`) | never: there is one | do not delete it |
 
