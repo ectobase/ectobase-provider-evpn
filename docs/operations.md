@@ -747,8 +747,9 @@ for the Machine's next epoch, or for another Machine.
 
 **A Fence touches no other Machine.** The lost host's others keep their routes
 until their own Fence, and if that host still runs, they stay reachable and can
-send. A Machine that core does not fence (its recovery policy is `Manual`, say)
-therefore stays on the fabric for as long as its host has it there. The VTEP
+send. A Machine that core does not fence (it holds the recovery while most hosts of
+the cell are lost, say) therefore stays on the fabric for as long as its host has it
+there. The VTEP
 gets a VNI's flooded frames until its last Machine in that VNI is fenced.
 
 **What Fence OK means for the traffic.** The old holder's routes are
