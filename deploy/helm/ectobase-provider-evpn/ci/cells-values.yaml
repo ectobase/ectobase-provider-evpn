@@ -1,23 +1,15 @@
-# The controller serves two cells directly, keeps its state in an API server
-# of its own, and connects only to those and to what it names.
+# The controller serves the cells directly, with a certificate of cert-manager. It keeps
+# its state in an API server of its own, and connects only to that one and to what is
+# named here.
 bgpPasswords:
   existingSecrets:
     clients: evpn-bgp-clients
     originators: evpn-bgp-originators
+certManager:
+  enabled: true
 controller:
   hostNetwork: false
   enableDelegation: true
-  cells:
-    - name: cell-a
-      uid: 6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01
-      hostRanges: [10.1.0.0/24, "fd00:1::/64"]
-      kubeconfigSecret: evpn-cell-a
-      api: {cidr: 172.18.0.2/32, port: 30443}
-    - name: cell-b
-      uid: 6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a02
-      hostRanges: [10.2.0.0/24]
-      kubeconfigSecret: evpn-cell-b
-      api: {cidr: 172.18.0.3/32, port: 30443}
   state:
     kubeconfigSecret: evpn-state
     api: {cidr: 172.18.0.9/32, port: 6443}
@@ -28,6 +20,11 @@ egressPolicy:
   others:
     - to:
         - ipBlock: {cidr: 192.0.2.0/24}
+    # The cells' networks.
+    - to:
+        - ipBlock: {cidr: 172.18.0.0/16}
+      ports:
+        - port: 30443
 rr:
   flags:
     clients: [192.0.2.0/24]

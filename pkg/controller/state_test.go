@@ -20,11 +20,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	"github.com/ectobase/ectobase/pkg/providercell"
-
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
-	"github.com/ectobase/ectobase-provider-evpn/pkg/fabric"
 )
 
 // lockedBuffer is a log that is read while it is written.
@@ -151,40 +148,6 @@ func TestAnEmptyStateAPI(t *testing.T) {
 			t.Fatal("led without reading the state API")
 		}
 	})
-}
-
-// TestAStandbyWithOtherCellsSaysSo: one election covers the process, so cells
-// only a standby has are served by nobody.
-func TestAStandbyWithOtherCellsSaysSo(t *testing.T) {
-	ctx := context.Background()
-	c, _ := kubetest.Start(t)
-	ns := kubetest.Namespace(t, c)
-	a, b := providercell.Cell{Name: "a", UID: "uid-a"}, providercell.Cell{Name: "b", UID: "uid-b"}
-	of := func(cells ...providercell.Cell) (standby, *lockedBuffer) {
-		log := &lockedBuffer{}
-		return standby{&leader{o: Options{Namespace: ns, Cells: cells, Log: slog.New(slog.NewTextHandler(log, nil))}, state: c}}, log
-	}
-	if s, _ := of(a); !s.compare(ctx) {
-		t.Fatal("an error without a leader")
-	}
-	if _, err := fabric.NextLeaderToken(ctx, c, ns, cellsID([]providercell.Cell{a, b})); err != nil {
-		t.Fatal(err)
-	}
-	if s, _ := of(b, a); !s.compare(ctx) {
-		t.Fatal("the same cells in another order are others")
-	}
-	for _, cells := range [][]providercell.Cell{{a}, nil, {a, {Name: "b", UID: "uid-b2"}}} {
-		if s, log := of(cells...); s.compare(ctx) || !log.has("the leader serves other cells") {
-			t.Fatalf("no error for %v", cells)
-		}
-	}
-	// The next leader's are the ones that count.
-	if _, err := fabric.NextLeaderToken(ctx, c, ns, ""); err != nil {
-		t.Fatal(err)
-	}
-	if s, _ := of(); !s.compare(ctx) {
-		t.Fatal("no cells differ from no cells")
-	}
 }
 
 // TestKeep: what serves central runs again after every end, each logged, never

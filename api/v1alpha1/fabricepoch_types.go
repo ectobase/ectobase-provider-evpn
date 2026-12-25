@@ -19,12 +19,6 @@ type FabricEpochSpec struct {
 	// into the FabricSubjects (spec.leaderToken).
 	// +kubebuilder:validation:Minimum=0
 	Epoch int64 `json:"epoch"`
-	// Cells tells which cells the latest leader serves (a hash of their
-	// names and UIDs; empty: none), for a replica that would serve others to
-	// say so.
-	// +optional
-	// +kubebuilder:validation:MaxLength=64
-	Cells string `json:"cells,omitempty"`
 }
 
 // FabricEpoch is the evpn controller's leader-token counter, in the

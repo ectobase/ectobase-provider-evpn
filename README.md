@@ -123,8 +123,8 @@ The provider registers itself (the chart's Job names its ServiceAccount on
 the NetworkPlugin `evpn.ectobase.dev`), and tells central which hosts it
 can serve: none without a route reflector.
 
-With `--enable-delegation` and `--cells-config` the controller also serves
-cells directly: a cell recovers its Machines on another of its hosts while
+With `--enable-delegation` and `--cell-certificate-dir` the controller also serves
+the cells directly: a cell recovers its Machines on another of its hosts while
 central is away. Both are off by default.
 
 [`docs/operations.md`](docs/operations.md) covers deployment, host

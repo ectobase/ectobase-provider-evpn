@@ -32,6 +32,8 @@
 # network-plugin.evpn.ectobase.dev and no other, which it renews by
 # server-side apply while it leads; central reports the plugin's Pending
 # grants NoProvider while it is not renewed.
+# In ectobase-providers: get and update on the ConfigMap <release>-known-cells and no
+# other, in which the networkprovider keeps the cells that it serves directly.
 #
 # Tenants must get none of networks/status, networkleases,
 # networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
@@ -93,6 +95,8 @@ subjects:
     namespace: ectobase-providers
 ---
 {{ include "evpn.stateRole" (list . "ectobase-providers" (not (empty .Values.controller.state.kubeconfigSecret))) }}
+---
+{{ include "ectobase.knownCells" (list . "controller" (list (printf "%s-controller" .Release.Name))) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

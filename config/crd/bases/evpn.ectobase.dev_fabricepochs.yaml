@@ -50,13 +50,6 @@ spec:
           spec:
             description: FabricEpochSpec is the last leader token handed out.
             properties:
-              cells:
-                description: |-
-                  Cells tells which cells the latest leader serves (a hash of their
-                  names and UIDs; empty: none), for a replica that would serve others to
-                  say so.
-                maxLength: 64
-                type: string
               epoch:
                 description: |-
                   Epoch is the leader token of the latest leader: each new leader

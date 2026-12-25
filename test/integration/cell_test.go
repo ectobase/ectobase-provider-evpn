@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -39,8 +41,7 @@ import (
 const (
 	plugin = "evpn.ectobase.dev"
 	// base is the epoch of the assignment web.e5; a cell's are 6 and up.
-	base  = 5
-	cellA = "cell-a-uid"
+	base = 5
 )
 
 // replica starts one controller with the options every replica has, and
@@ -74,6 +75,7 @@ func replica(t *testing.T, o controller.Options) (stop func(), failed func() err
 type site struct {
 	client.Client
 	ns, assignment, nic, machine string
+	cell                         runtimev1alpha1.CellObjectReference
 	context                      []byte
 }
 
@@ -100,7 +102,7 @@ func (s *site) run(t *testing.T, epoch int64, host, address, mac string) *runtim
 	na := &runtimev1alpha1.NetworkAttachment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: s.ns, Name: name + ".eth0", Labels: s.labels(epoch), Finalizers: []string{runtimev1alpha1.FinalizerNetworkProvider}},
 		Spec: runtimev1alpha1.NetworkAttachmentSpec{ClassName: "evpn", PluginRef: &runtimev1alpha1.NetworkPluginReference{Name: plugin, UID: "plugin-uid"},
-			InstanceName: name, InstanceUID: types.UID("i-" + name), Interface: "eth0", CellRef: centraltest.CellA(), Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
+			InstanceName: name, InstanceUID: types.UID("i-" + name), Interface: "eth0", CellRef: &s.cell, Epoch: epoch, Mode: runtimev1alpha1.GrantModeActive,
 			AssignmentRef: &runtimev1alpha1.GrantAssignmentReference{Name: "web.e5", UID: types.UID(s.assignment), GrantUID: types.UID(s.nic)}}}
 	must(t, s.Create(ctx, na))
 	key := client.ObjectKeyFromObject(na)
@@ -188,8 +190,19 @@ type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+// knownCells is what the chart gives the controller to serve the cells: the ConfigMap, which
+// it may update by its name, and what is mounted: its content, still empty, and the
+// certificate, here the one of cfg.
+func knownCells(t *testing.T, cfg *rest.Config) providercell.Config {
+	t.Helper()
+	c := providercell.Config{CertificateDir: t.TempDir(), KnownCells: t.TempDir(), ConfigMap: types.NamespacedName{Namespace: runtimev1alpha1.ProviderNamespace, Name: "ectobase-evpn-known-cells"}}
+	must(t, os.WriteFile(filepath.Join(c.CertificateDir, "tls.crt"), cfg.CertData, 0o600))
+	must(t, os.WriteFile(filepath.Join(c.CertificateDir, "tls.key"), cfg.KeyData, 0o600))
+	return c
+}
+
 // TestACellRecoversWithoutCentral: central, with an API server of its own,
-// delegates a Machine's interface to cell A. Then central goes, and stays away
+// delegates a Machine's interface to cell A, which it finds there while it runs. Then central goes, and stays away
 // for the rest:
 //   - the leader goes on, and serves the cell;
 //   - a second replica with the same configuration, started while central is
@@ -201,7 +214,10 @@ func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { ret
 // process serves it again, and the Machine's subject goes with it and its delegation.
 func TestACellRecoversWithoutCentral(t *testing.T) {
 	ctx := context.Background()
-	siteClient, siteCfg := centraltest.StartSite(t)
+	cc := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{GenerateName: "cell-"}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{"192.0.2.0/24"}}}
+	must(t, central.Client.Create(ctx, cc))
+	cell := runtimev1alpha1.CellObjectReference{Name: cc.Name, UID: cc.UID}
+	siteClient, siteCfg := centraltest.StartSite(t, cell)
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
 	must(t, siteClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}))
 
@@ -217,10 +233,13 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 	}()
 	recv := bgptest.Loopback(t)
 	fabricHost := bgptest.Speaker(t, speaker.Config{RouterID: recv, LocalAddress: recv, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
+	known := knownCells(t, siteCfg)
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: known.ConfigMap.Namespace, Name: known.ConfigMap.Name}}
+	must(t, central.Client.Create(ctx, cm))
 	options := func(local string) controller.Options {
 		return controller.Options{
 			Config: rest.CopyConfig(toCentral), StateConfig: rest.CopyConfig(siteCfg), EnableDelegation: true,
-			Cells: []providercell.Cell{{Name: "cell-a", UID: cellA, Config: rest.CopyConfig(siteCfg), HostRanges: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}},
+			Cells: known,
 			VNIs:  controller.VNIRange{First: 1000, Last: 1099}, Namespace: ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
 			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}},
 			ResyncInterval: time.Second, CollectInterval: time.Second,
@@ -228,6 +247,10 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 		}
 	}
 	stopOne, oneFailed := replica(t, options(one))
+
+	// The cell comes while the controller runs: its broker says where it is.
+	cc.Status.Endpoint = &computev1alpha1.CellEndpoint{Server: strings.TrimSuffix(siteCfg.Host, "/"), CABundle: siteCfg.CAData}
+	must(t, central.Client.Status().Update(ctx, cc))
 	network := func(name string) {
 		t.Helper()
 		must(t, central.Client.Create(ctx, &evpnv1alpha1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Spec: evpnv1alpha1.NetworkSpec{CIDR: "10.10.0.0/24"}}))
@@ -240,11 +263,11 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 
 	// Central delegates web's interface.
 	web := machineOn(t, ns, "web", "blue")
-	s := &site{Client: siteClient, ns: ns, machine: string(web.UID)}
+	s := &site{Client: siteClient, ns: ns, cell: cell, machine: string(web.UID)}
 	upTo := &runtimev1alpha1.EpochDelegation{UpToEpoch: base + runtimev1alpha1.DelegatedEpochs}
 	asg := &runtimev1alpha1.MachineInstance{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e5", Finalizers: []string{runtimev1alpha1.FinalizerDelegation}},
 		Spec: runtimev1alpha1.MachineInstanceSpec{MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: web.UID}, Epoch: base,
-			Role: runtimev1alpha1.RoleAssignment, CellRef: centraltest.CellA(), Delegation: upTo, Class: runtimev1alpha1.InstanceClass{Name: "small"}}}
+			Role: runtimev1alpha1.RoleAssignment, CellRef: &s.cell, Delegation: upTo, Class: runtimev1alpha1.InstanceClass{Name: "small"}}}
 	must(t, central.Client.Create(ctx, asg))
 	asg.Status.Delegation = &runtimev1alpha1.InstanceDelegationStatus{Phase: runtimev1alpha1.DelegationPhaseActive, Subjects: &runtimev1alpha1.DelegatedSubjects{
 		Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: plugin, Interfaces: []string{"eth0"}}}}}
@@ -252,7 +275,7 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 	pluginRef, err := central.PluginRef(ctx)
 	must(t, err)
 	grant := &runtimev1alpha1.NetworkAttachment{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e5.eth0", Labels: s.labels(base), Finalizers: []string{runtimev1alpha1.FinalizerNetworkProvider, runtimev1alpha1.FinalizerDelegation}},
-		Spec: runtimev1alpha1.NetworkAttachmentSpec{ClassName: "evpn", PluginRef: pluginRef, InstanceName: asg.Name, InstanceUID: asg.UID, Interface: "eth0", CellRef: centraltest.CellA(),
+		Spec: runtimev1alpha1.NetworkAttachmentSpec{ClassName: "evpn", PluginRef: pluginRef, InstanceName: asg.Name, InstanceUID: asg.UID, Interface: "eth0", CellRef: &s.cell,
 			Epoch: base, Mode: runtimev1alpha1.GrantModeActive, Delegation: upTo,
 			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"}}}
 	must(t, central.Client.Create(ctx, grant))
@@ -273,6 +296,13 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 	copied.Status.Phase, copied.Status.Context = runtimev1alpha1.GrantPhaseReady, s.context
 	must(t, s.Status().Update(ctx, copied))
 
+	// The leader kept the cell for the other replica, and Kubernetes shows it that.
+	eventually(t, "the cell is among the known ones", func() bool {
+		must(t, central.Client.Get(ctx, known.ConfigMap, cm))
+		content := cm.Data[providercell.KnownCellsKey]
+		must(t, os.WriteFile(filepath.Join(known.KnownCells, providercell.KnownCellsKey), []byte(content), 0o600))
+		return strings.Contains(content, string(cell.UID))
+	})
 	link.Cut(true)
 	s.host(t, "h1", "192.0.2.1")
 	s.host(t, "h2", "192.0.2.2")

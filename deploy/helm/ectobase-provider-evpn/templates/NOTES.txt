@@ -11,9 +11,14 @@ The controller keeps its state in the API server of the Secret
 
   kubectl -n {{ .Release.Namespace }} get configmap {{ .Release.Name }}-controller-state \
     -o jsonpath='{.data.state\.yaml}' | kubectl --kubeconfig <that API server> apply -f -
-{{- else if .Values.controller.cells }}
+{{- else if .Values.controller.enableDelegation }}
 WARNING: the controller serves cells, and keeps its state in central's
 kube-apiserver (controller.state is empty): while that is away, no cell
 recovers a Machine with an evpn interface by itself.
 {{- end }}
+{{- end }}
+{{- if and .Values.controller.enabled .Values.controller.enableDelegation (not .Values.certManager.enabled) }}
+The controller reaches the cells with the certificate (tls.crt, tls.key) in the Secret
+{{ .Release.Name }}-controller-cells of ectobase-providers: system:provider:evpn.ectobase.dev in
+the group ectobase:cell-providers, of the CA of the providers. Without it, it serves no cell.
 {{- end }}

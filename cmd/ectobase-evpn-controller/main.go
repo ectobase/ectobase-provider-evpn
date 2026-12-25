@@ -6,9 +6,9 @@
 // the NetworkRuntime backend with its speaker and core's networkprovider.
 // It runs against central's kube-apiserver, where the operator applied
 // config/crd/bases and the permissions of
-// deploy/rbac/ectobase-evpn-controller.yaml. With --cells-config it serves
-// cells directly as well, also while central is away, and with
-// --state-kubeconfig it keeps the fabric's state in another API server.
+// deploy/rbac/ectobase-evpn-controller.yaml. With
+// --cell-certificate-dir it serves the cells directly as well, also while central is
+// away, and with --state-kubeconfig it keeps the fabric's state in another API server.
 //
 // ectobase-evpn-controller --register=SERVICEACCOUNT instead registers that
 // ServiceAccount as the provider's identity and exits. An installer (the
@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	"github.com/ectobase/ectobase/pkg/providercell"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/cliflag"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
@@ -72,7 +71,6 @@ func parseVNIRange(s string) (controller.VNIRange, error) {
 type flagValues struct {
 	c                                  *config
 	vnis, passwordFile                 string
-	cellsConfig                        string
 	rrs                                cliflag.Strings
 	asn, grt, hold, keepalive, ttlHops uint
 	fabricMTU                          int
@@ -87,8 +85,8 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	c, o := v.c, &v.c.options
 	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Central's kubeconfig; empty uses the in-cluster config or $KUBECONFIG.")
 	fs.StringVar(&c.stateKubeconfig, "state-kubeconfig", "", "Kubeconfig of the API server that holds the FabricSubjects, the FabricEpoch and the leader-election Lease, in --namespace; empty: central's. A cell recovers its Machines only while this one answers, whether central does or not. Never change it on a running fabric: the state is not moved.")
-	fs.StringVar(&v.cellsConfig, "cells-config", "", "File that lists the cells to serve directly (cells: [{name, uid, kubeconfig, hostRanges}]), read once at the start. Every replica needs the same one. Empty: none.")
-	fs.BoolVar(&o.EnableDelegation, "enable-delegation", false, "Let central delegate the network of a Machine to the cell it runs in (eri.ectobase.dev/delegation), which --cells-config needs. Never turn it off again while delegations exist.")
+	o.Cells.BindFlags(fs)
+	fs.BoolVar(&o.EnableDelegation, "enable-delegation", false, "Let central delegate the network of a Machine to the cell it runs in (eri.ectobase.dev/delegation), which --cell-certificate-dir needs. Never turn it off again while delegations exist.")
 	fs.StringVar(&c.register, "register", "", "Register this ServiceAccount of central's namespace "+runtimev1alpha1.ProviderNamespace+" as the provider's identity, on the NetworkPlugin "+controller.DefaultPlugin+", and exit. Needs no other flag but --kubeconfig.")
 	fs.StringVar(&v.vnis, "vni-range", "10000-65535", "VNIs the Networks get, FIRST-LAST, within 1-65535.")
 	fs.StringVar(&o.Fabric, "fabric", controller.DefaultFabric, "The evpn.ectobase.dev/fabric label value of the ComputeCells whose hosts run the agent.")
@@ -157,10 +155,8 @@ func parseFlags(args []string) (*config, error) {
 	if o.Speaker.Password, err = cliflag.PasswordFile(passwordFile); err != nil {
 		return nil, fmt.Errorf("--bgp-password-file: %w", err)
 	}
-	if v.cellsConfig != "" {
-		if o.Cells, err = providercell.Load(v.cellsConfig); err != nil {
-			return nil, fmt.Errorf("--cells-config: %w", err)
-		}
+	if err = o.Cells.Check(); err != nil {
+		return nil, err
 	}
 	// The chart's $(HOST_IP):8091 on an IPv6 node: a bare IPv6 address
 	// and a port, split at the last colon.
@@ -186,7 +182,7 @@ func main() { os.Exit(runMain(os.Args[1:])) }
 func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-65535] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--state-kubeconfig=PATH] [--cells-config=PATH] [--enable-delegation] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …\n       ectobase-evpn-controller --register=SERVICEACCOUNT [--kubeconfig=PATH]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] [--vni-range=10000-65535] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--state-kubeconfig=PATH] [--enable-delegation] [--cell-certificate-dir=DIR --known-cells=DIR --known-cells-configmap=NS/NAME] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …\n       ectobase-evpn-controller --register=SERVICEACCOUNT [--kubeconfig=PATH]")
 		return 0
 	}
 	if err != nil {

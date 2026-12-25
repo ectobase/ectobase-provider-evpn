@@ -33,6 +33,8 @@
 # network-plugin.evpn.ectobase.dev and no other, which it renews by
 # server-side apply while it leads; central reports the plugin's Pending
 # grants NoProvider while it is not renewed.
+# In ectobase-providers: get and update on the ConfigMap <release>-known-cells and no
+# other, in which the networkprovider keeps the cells that it serves directly.
 #
 # Tenants must get none of networks/status, networkleases,
 # networkaddressclaims, networkvniclaims, fabricsubjects and fabricepochs
@@ -54,6 +56,20 @@ kind: ServiceAccount
 metadata:
   name: ectobase-provider-evpn-register
   namespace: ectobase-evpn-system
+
+---
+# Source: ectobase-provider-evpn/templates/controller-rbac.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ectobase-provider-evpn-known-cells
+  namespace: ectobase-providers
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-evpn
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/name: ectobase-provider-evpn
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
 
 ---
 # Source: ectobase-provider-evpn/templates/controller-rbac.yaml
@@ -164,6 +180,25 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
+  name: ectobase-provider-evpn-known-cells
+  namespace: ectobase-providers
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-evpn
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/name: ectobase-provider-evpn
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ectobase-provider-evpn-known-cells"]
+    verbs: ["get", "update"]
+
+---
+# Source: ectobase-provider-evpn/templates/controller-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
   name: ectobase-provider-evpn-controller-provider-lease
   namespace: ectobase-system
 rules:
@@ -201,6 +236,28 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: ectobase-provider-evpn-controller
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-provider-evpn-controller
+    namespace: ectobase-providers
+
+---
+# Source: ectobase-provider-evpn/templates/controller-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ectobase-provider-evpn-known-cells
+  namespace: ectobase-providers
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-evpn
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/name: ectobase-provider-evpn
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ectobase-provider-evpn-known-cells
 subjects:
   - kind: ServiceAccount
     name: ectobase-provider-evpn-controller

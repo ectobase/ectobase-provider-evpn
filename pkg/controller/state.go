@@ -5,13 +5,9 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -22,8 +18,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-
-	"github.com/ectobase/ectobase/pkg/providercell"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 )
@@ -160,59 +154,4 @@ func (l *leader) runNetworks(ctx context.Context) error {
 		return err
 	}
 	return mgr.Start(ctx)
-}
-
-// cellsID tells one set of cells from another (FabricEpochSpec.Cells): a hash of
-// their names and UIDs, in any order; empty for none.
-func cellsID(cells []providercell.Cell) string {
-	if len(cells) == 0 {
-		return ""
-	}
-	var ids []string
-	for _, c := range cells {
-		ids = append(ids, c.Name+"/"+string(c.UID))
-	}
-	slices.Sort(ids)
-	sum := sha256.Sum256([]byte(strings.Join(ids, "\n")))
-	return hex.EncodeToString(sum[:8])
-}
-
-// standbyInterval is how often a replica that does not lead compares its cells
-// with the leader's.
-const standbyInterval = time.Minute
-
-// standby says, on a replica that does not lead, when the leader serves other
-// cells than it would: one election covers the process, so a second one with
-// other cells never serves them. It only says so, as during a change of the
-// configuration the replicas differ for a while.
-type standby struct{ l *leader }
-
-func (standby) NeedLeaderElection() bool { return false }
-
-func (s standby) Start(ctx context.Context) error {
-	t := time.NewTicker(standbyInterval)
-	defer t.Stop()
-	for {
-		if s.l.leading() != nil {
-			s.compare(ctx)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-t.C:
-		}
-	}
-}
-
-// compare reports whether the leader serves this replica's cells, or cannot
-// tell.
-func (s standby) compare(ctx context.Context) bool {
-	own := cellsID(s.l.o.Cells)
-	e, err := epochIn(ctx, s.l.state, s.l.o.Namespace)
-	if err != nil || e == nil || e.Spec.Cells == own {
-		return true
-	}
-	s.l.o.Log.Error("the leader serves other cells than this process has in its --cells-config, and nobody serves this one's while it leads: every replica needs the same file, and one process per cell is not supported",
-		"leaders", e.Spec.Cells, "own", own)
-	return false
 }

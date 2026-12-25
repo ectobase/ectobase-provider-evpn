@@ -21,5 +21,5 @@ func TestChartFlags(t *testing.T) {
 	fs, _ := newFlagSet()
 	// --register is the chart's Job's (register.yaml).
 	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, charttest.Chart+"/values.yaml", "controller"),
-		"register", "state-kubeconfig", "cells-config", "enable-delegation")
+		"register", "state-kubeconfig", "enable-delegation", "cell-certificate-dir", "known-cells", "known-cells-configmap")
 }

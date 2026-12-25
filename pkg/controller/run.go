@@ -15,7 +15,7 @@
 //   - central (Options.Config) has the grants, Fences, Networks and claims.
 //     While it is away the Network controller and the networkprovider wait and
 //     start again, and the rest goes on: the speaker keeps the fabric;
-//   - each cell's (Options.Cells) has the grants and Fences of its own
+//   - each cell's, which central names (Options.Cells), has the grants and Fences of its own
 //     executions. One being away changes nothing for another.
 package controller
 
@@ -93,9 +93,10 @@ type Options struct {
 	// Config. A cell's recovery needs it, the cell's own API and a route
 	// reflector, and nothing else.
 	StateConfig *rest.Config
-	// Cells are the cells served directly, also while central is away
-	// (networkprovider.Options.Cells). They need EnableDelegation.
-	Cells []providercell.Cell
+	// Cells says how the cells are found and reached that are served directly, also
+	// while central is away (networkprovider.Options.Cells). Without a
+	// CertificateDir none is. They need EnableDelegation.
+	Cells providercell.Config
 	// EnableDelegation lets central delegate subjects to cells
 	// (fabric.Config.Delegation).
 	EnableDelegation bool
@@ -190,7 +191,7 @@ func (o *Options) complete() error {
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
 	}
-	if err := providercell.Validate(o.Cells); err != nil {
+	if err := o.Cells.Check(); err != nil {
 		return fmt.Errorf("controller: Cells: %w", err)
 	}
 	o.Speaker.Restarting, o.Speaker.OriginateOnly = true, true
@@ -235,7 +236,7 @@ func Run(ctx context.Context, o Options) error {
 	ctrl.SetLogger(logr.FromSlogHandler(o.Log.Handler()))
 	l := &leader{o: o, done: make(chan struct{}), ownState: o.StateConfig != nil}
 	if !l.ownState {
-		if o.StateConfig = o.Config; len(o.Cells) > 0 {
+		if o.StateConfig = o.Config; o.Cells.CertificateDir != "" {
 			o.Log.Warn("the fabric's state is in central's API server: the cells recover without central's controllers and its ectobase API, but not without that API server (--state-kubeconfig)")
 		}
 		l.o = o
@@ -275,9 +276,6 @@ func Run(ctx context.Context, o Options) error {
 	// serializes a collection with the Prepares and Releases of this replica.
 	l.hooks = &Hooks{Client: l.central, Reader: l.central, Fabric: o.Fabric, Machines: MachineReader{Reader: l.central}}
 	if err := mgr.Add(l); err != nil {
-		return err
-	}
-	if err := mgr.Add(standby{l}); err != nil {
 		return err
 	}
 	err = mgr.Start(ctx)
@@ -456,7 +454,7 @@ func (l *leader) lead(ctx context.Context) error {
 	// The fencing token: one more than the last leader's (FabricEpoch),
 	// not the Lease's leaseTransitions, which restart at 0 when the Lease
 	// is deleted.
-	token, err := fabric.NextLeaderToken(ctx, l.state, o.Namespace, cellsID(o.Cells))
+	token, err := fabric.NextLeaderToken(ctx, l.state, o.Namespace)
 	if err != nil {
 		return fmt.Errorf("controller: drawing the leader token: %w", err)
 	}
@@ -538,6 +536,11 @@ func (l *leader) lead(ctx context.Context) error {
 		return err
 	}
 	defer stop()
+	// Read now, and not when the process started: a standby does not follow them.
+	var cells *providercell.Cells
+	if o.Cells.CertificateDir != "" {
+		cells = providercell.New(o.Cells)
+	}
 	networks.Go(func() { l.keep(ctx, "the Network controller", l.runNetworks) })
 	l.keep(ctx, "the networkprovider", func(ctx context.Context) error {
 		l.provider.begins()
@@ -551,7 +554,7 @@ func (l *leader) lead(ctx context.Context) error {
 			ResyncInterval:         o.ResyncInterval,
 			DisableLeaderElection:  true,
 			MetricsBindAddress:     "0",
-			Cells:                  o.Cells,
+			Cells:                  cells,
 		})
 		l.provider.ended(ctx, err)
 		return err

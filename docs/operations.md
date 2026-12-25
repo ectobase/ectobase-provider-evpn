@@ -248,8 +248,8 @@ Two deployment models are supported. Either one is valid for each part:
 Upgrade in this order:
 
 1. **CRDs** (`config/crd/bases`), first: newer controllers write fields
-   older CRDs would prune (a lease's `spec.machine`, a `FabricEpoch`'s
-   `cells`). With `--state-kubeconfig`, in both API servers.
+   older CRDs would prune (a lease's `spec.machine`). With `--state-kubeconfig`, in both
+   API servers.
 2. **RBAC** (`deploy/rbac`), with the CRDs: a newer controller may need
    more.
 3. **Reflectors, one at a time**, and before the controllers: the leader
@@ -549,9 +549,9 @@ explicitly: lease 15 s, renew deadline 10 s, retry 2 s.
 - **`--namespace`** (default `ectobase-evpn-system`) holds the
   FabricSubjects, the `FabricEpoch` and the Lease.
 - **`--state-kubeconfig`** (default: central) is the API server these three
-  are in, **`--cells-config`** (default: none) the file of the cells served
-  directly, and **`--enable-delegation`** (default false) lets central
-  delegate to them. See [Cells](#cells).
+  are in, **`--enable-delegation`** (default false) lets central delegate to
+  cells, and **`--cell-certificate-dir`** (default: none) has the controller serve
+  them, with **`--known-cells`** and **`--known-cells-configmap`**. See [Cells](#cells).
 - **`--provider-lease-namespace`** (default `ectobase-system`) holds the
   networkprovider's provider Lease, `network-plugin.evpn.ectobase.dev`. It
   must equal the core controller manager's `--provider-lease-namespace`,
@@ -661,23 +661,27 @@ Two switches, both off by default:
   Do not turn it off while delegations exist: they stay on record and in
   force, but the cells are not served any more and recover nothing, and no
   delegated Machine can be deleted.
-- `--cells-config=PATH` lists the cells the controller serves over their own
-  API, read once at the start:
+- `--cell-certificate-dir=DIR` has the controller serve every cell directly, over the
+  cell's own API. DIR holds its client certificate for all of them, `tls.crt` and
+  `tls.key`: `system:provider:evpn.ectobase.dev` in the group `ectobase:cell-providers`,
+  of the providers' CA. A renewed one needs no restart.
 
-  ```yaml
-  cells:
-  - name: cell-a
-    uid: 0b5e...                 # of its ComputeCell in central
-    kubeconfig: /etc/cells/a     # as system:provider:evpn.ectobase.dev
-    hostRanges: ["10.10.0.0/24"] # as in the ComputeCell; no two cells overlap
-  ```
+Which cells there are the controller reads in central, from the ComputeCells: a new one,
+another address or another CA needs no change here and no restart. A host address outside
+a cell's `hostRanges` is refused before it reaches the backend. Core's
+`docs/deployment.md`, *A provider that serves cells directly*, says when a cell is served
+and when no more.
 
-  A host address outside the cell's ranges is refused before it reaches the
-  backend.
+The leader keeps the cells it knows in a ConfigMap of central's Kubernetes
+(`--known-cells-configmap=NAMESPACE/NAME`), which is also mounted (`--known-cells=DIR`).
+A controller that starts, or a standby that takes over, while central is away reads them
+there and goes on.
 
-In the chart these are `controller.enableDelegation` and `controller.cells`,
-and `--state-kubeconfig` below is `controller.state.kubeconfigSecret`: what
-that API server needs is then in the ConfigMap `<release>-controller-state`.
+In the chart `controller.enableDelegation` sets all of these. The certificate is in the
+Secret `<release>-controller-cells` of `ectobase-providers`: with `certManager.enabled`
+cert-manager issues it, otherwise you fill it. `--state-kubeconfig` below is
+`controller.state.kubeconfigSecret`: what that API server needs is then in the ConfigMap
+`<release>-controller-state`.
 
 Core's `docs/deployment.md`, *Turning on delegation*, has every step in order,
 what a forgotten one looks like, and how to turn delegation off again.
@@ -711,10 +715,8 @@ only `get` on `fabricepochs`.
   same fabric do not know each other's fences.
 
 **One installation serves every cell.** Library, speaker and backend run
-under one leader election. Replicas must have the same `--cells-config`; a
-standby with other cells than the leader logs `the leader serves other
-cells`, and nobody serves those that only it has. One controller per cell
-is therefore not supported. All cells share the leader: while it restarts,
+under one leader election, so one controller per cell is not supported. All cells share
+the leader: while it restarts,
 no cell's Fence completes (about the lease duration, 15 s, plus its start),
 and running guests are not affected. A cell whose API is away delays no
 other.
@@ -818,6 +820,9 @@ controller with exactly these permissions, through impersonation.
   and creating `leases`: core's admission policy lets this identity create
   only that one. Rename the namespace if the core controller manager's
   `--provider-lease-namespace` differs.
+- **Role in `ectobase-providers`:** get and update on the ConfigMap
+  `ectobase-evpn-known-cells` and no other, which the manifest makes empty: the cells
+  the controller knows ([Cells](#cells)).
 
 The chart's registration Job has an identity of its own,
 `<release>-register` in the release's namespace. It may get and update the

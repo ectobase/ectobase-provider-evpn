@@ -4,6 +4,14 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
+# true: cert-manager issues the certificate with which the controller reaches the cells
+# (controller.enableDelegation), with the Issuer ectobase-provider-ca that core's central
+# chart makes. false: another PKI fills the Secret, tls.crt and tls.key, with the name
+# system:provider:evpn.ectobase.dev and the group ectobase:cell-providers. A renewed one
+# needs no restart. A bool.
+certManager:
+  enabled: false
+
 # The TCP-MD5 passwords of the BGP sessions: the clients' (the agents and
 # the reflectors) and the originators' (the controller and the
 # reflectors); the agents never get the originators'. By default the chart
@@ -42,30 +50,13 @@ controller:
   hostNetwork: true
   nodeSelector: {}
   tolerations: []
-  # true: --enable-delegation. The provider then advertises delegation, and
-  # central lets its cells recover Machines on their own. Without it a cell's
-  # own executions get no interface, whatever cells lists. A bool.
+  # true: --enable-delegation. The provider then advertises delegation, central lets its
+  # cells recover Machines on their own, and the networkprovider serves every cell
+  # directly, besides central (core's docs/deployment.md, "A provider that serves cells
+  # directly"). It finds the cells in central, and needs a certificate for them, in the
+  # Secret <release>-controller-cells of ectobase-providers (certManager). Never turn it
+  # off while delegations exist. A bool.
   enableDelegation: false
-  # The cells the networkprovider serves directly, besides central (core's
-  # docs/deployment.md, "A provider that serves cells directly"). A change
-  # restarts it; a renewed certificate does not. All of them are served by one
-  # process and its standbys: a second release for some of the cells is not
-  # supported, since everything of the controller runs inside one election.
-  #   - name: cell-a            # its ComputeCell
-  #     uid: 6e6a4a1c-...       # the ComputeCell's metadata.uid in central
-  #     # The ranges of its hosts' storage addresses (the addresses its
-  #     # computelets report, their VTEP address among them). They are
-  #     # written here and in the ComputeCell's spec.hostRanges, both by an
-  #     # operator, and must agree: the networkprovider fences no other
-  #     # address for the cell.
-  #     hostRanges: [10.1.0.0/24]
-  #     # A Secret of ectobase-providers with the key "kubeconfig" and the
-  #     # files it names, relative to it: ca.crt, tls.crt, tls.key (the client
-  #     # certificate system:provider:evpn.ectobase.dev).
-  #     kubeconfigSecret: evpn-cell-a
-  #     # Where its API is; read only with egressPolicy.enabled.
-  #     api: {cidr: 172.18.0.2/32, port: 30443}
-  cells: []
   # The API server that holds the controller's own state: its FabricSubjects,
   # the FabricEpoch and its election Lease, all in flags.namespace. Empty: the
   # kube-apiserver of central, and then a cell recovers no Machine by itself
@@ -116,10 +107,10 @@ controller:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 512Mi}
 
-# A NetworkPolicy that lets the controller connect to each cell's API
-# (controller.cells[].api), to the one with its state and to others, a list of
-# egress rules, and to nothing else. So others must name the rest it needs:
-# DNS, central's kube-apiserver, the reflectors. It needs
+# A NetworkPolicy that lets the controller connect to the API with its state and to
+# others, a list of egress rules, and to nothing else. So others must name the rest it
+# needs: DNS, central's kube-apiserver, the reflectors, and the networks of the cells'
+# APIs. It needs
 # controller.hostNetwork: false: no NetworkPolicy applies to a pod in its
 # node's network.
 egressPolicy:

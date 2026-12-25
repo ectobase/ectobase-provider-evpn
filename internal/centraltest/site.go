@@ -30,7 +30,7 @@ import (
 // provider's state API and a cell's in one. The runtime kinds in it are CRDs
 // that take anything, so what a cell's own API would refuse is accepted here,
 // as from a cell that is not to be trusted. It stops with the test.
-func StartSite(t testing.TB) (client.Client, *rest.Config) {
+func StartSite(t testing.TB, cell runtimev1alpha1.CellObjectReference) (client.Client, *rest.Config) {
 	t.Helper()
 	crds, err := crd.CRDs()
 	if err != nil {
@@ -63,7 +63,7 @@ func StartSite(t testing.TB) (client.Client, *rest.Config) {
 	}
 	// What a provider asks a cell's API first: whose it is.
 	id := &runtimev1alpha1.CellIdentity{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.CellIdentityName},
-		Spec: runtimev1alpha1.CellIdentitySpec{ComputeCellRef: *CellA()}}
+		Spec: runtimev1alpha1.CellIdentitySpec{ComputeCellRef: cell}}
 	if err := c.Create(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}

@@ -36,6 +36,7 @@ import (
 
 	networkingv1alpha1 "github.com/ectobase/ectobase/api/networking/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+	"github.com/ectobase/ectobase/pkg/providercell"
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
@@ -89,15 +90,11 @@ func TestFlags(t *testing.T) {
 		t.Fatalf("timers: %+v, %v", c, err)
 	}
 	// Delegation is a switch, off by default; the state is central's.
-	if c, err := parseFlags(ok); err != nil || c.options.EnableDelegation || c.options.Cells != nil || c.stateKubeconfig != "" {
+	if c, err := parseFlags(ok); err != nil || c.options.EnableDelegation || c.options.Cells.CertificateDir != "" || c.stateKubeconfig != "" {
 		t.Fatalf("delegation without its flags: %+v, %v", c, err)
 	}
-	cells := filepath.Join(t.TempDir(), "cells.yaml")
-	if err := os.WriteFile(cells, []byte("cells:\n- {name: cell-a, uid: uid-a, kubeconfig: /a, hostRanges: [192.0.2.0/24]}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if c, err := parseFlags(with("--cells-config="+cells, "--enable-delegation", "--state-kubeconfig=/state")); err != nil || !c.options.EnableDelegation ||
-		len(c.options.Cells) != 1 || c.options.Cells[0].UID != "uid-a" || c.stateKubeconfig != "/state" {
+	if c, err := parseFlags(with("--cell-certificate-dir=/certs", "--known-cells=/known", "--known-cells-configmap=ns/known", "--enable-delegation", "--state-kubeconfig=/state")); err != nil || !c.options.EnableDelegation ||
+		c.options.Cells.CertificateDir != "/certs" || c.options.Cells.KnownCells != "/known" || c.options.Cells.ConfigMap.Name != "known" || c.stateKubeconfig != "/state" {
 		t.Fatalf("delegation: %+v, %v", c, err)
 	}
 	pw := filepath.Join(t.TempDir(), "pw")
@@ -125,7 +122,7 @@ func TestFlags(t *testing.T) {
 		with("--bgp-password-file=/nonexistent"),
 		with("--ttl-security-hops=255"),
 		with("--provider-lease-namespace="),
-		with("--cells-config=/nonexistent"),
+		with("--cell-certificate-dir=/certs"),
 		with("--graceful-restart-time=30"), // renamed --bgp-graceful-restart-time
 		{"--what"},
 	} {
@@ -267,7 +264,8 @@ func TestRegisterKeepsThePlugin(t *testing.T) {
 // the NetworkPlugin's status shows subject-fencing; a grant is prepared and,
 // once bound, its route reaches a host through the reflector; the host is
 // reported ready; a Fence is enforced and leaves no route, and the host stays
-// ready; the deleted grant releases its lease.
+// ready; the deleted grant releases its lease. It keeps the cells it knows, none, in its
+// ConfigMap.
 func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	cen := startCentral(t)
 	c, ctx := cen.Client, context.Background()
@@ -303,7 +301,8 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s",
-		"--health-probe-bind-address=" + probeAddr})
+		"--health-probe-bind-address=" + probeAddr,
+		"--enable-delegation", "--cell-certificate-dir=" + t.TempDir(), "--known-cells=" + t.TempDir(), "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells"})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -447,6 +446,12 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: controller.LeaderElectionID}, lease))
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
 		t.Fatalf("the leader-election Lease has no holder: %+v", lease.Spec)
+	}
+	// It read the ComputeCells, and kept what it knows of them: none is served.
+	known := &corev1.ConfigMap{}
+	must(t, c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.ProviderNamespace, Name: "ectobase-evpn-known-cells"}, known))
+	if got := known.Data[providercell.KnownCellsKey]; got != "cells: []\n" {
+		t.Errorf("the known cells %q", got)
 	}
 	// The networkprovider renewed its provider Lease in
 	// --provider-lease-namespace, as this replica.
