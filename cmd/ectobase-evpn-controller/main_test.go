@@ -34,6 +34,7 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	networkingv1alpha1 "github.com/ectobase/ectobase/api/networking/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/providercell"
@@ -264,8 +265,8 @@ func TestRegisterKeepsThePlugin(t *testing.T) {
 // the NetworkPlugin's status shows subject-fencing; a grant is prepared and,
 // once bound, its route reaches a host through the reflector; the host is
 // reported ready; a Fence is enforced and leaves no route, and the host stays
-// ready; the deleted grant releases its lease. It keeps the cells it knows, none, in its
-// ConfigMap.
+// ready; the deleted grant releases its lease. It keeps the cells it knows in its
+// ConfigMap: none at first, and then one that it serves with its certificate of the providers' CA.
 func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	cen := startCentral(t)
 	c, ctx := cen.Client, context.Background()
@@ -297,12 +298,16 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	probeAddr := probeLis.Addr().String()
 	must(t, probeLis.Close())
 
+	direct := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{Name: "cell-direct"}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{"203.0.113.0/24"}}}
+	must(t, c.Create(ctx, direct))
+	inCell := centraltest.StartCell(t, runtimev1alpha1.CellObjectReference{Name: direct.Name, UID: direct.UID}, "evpn.ectobase.dev")
+
 	dir := shorttmp.Dir(t, "ctl") // unix socket paths are short
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s",
 		"--health-probe-bind-address=" + probeAddr,
-		"--enable-delegation", "--cell-certificate-dir=" + t.TempDir(), "--known-cells=" + t.TempDir(), "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells"})
+		"--enable-delegation", "--cell-certificate-dir=" + inCell.Provider, "--known-cells=" + t.TempDir(), "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells"})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -453,6 +458,15 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	if got := known.Data[providercell.KnownCellsKey]; got != "cells: []\n" {
 		t.Errorf("the known cells %q", got)
 	}
+	// A cell comes, and its API takes the provider by its certificate of the providers' CA.
+	direct.Status.Endpoint = &computev1alpha1.CellEndpoint{Server: inCell.Server, CABundle: inCell.CA}
+	must(t, c.Status().Update(ctx, direct))
+	there, err := inCell.Report(ctx, direct.UID, runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderNetworkPlugin, Name: plugin.Name, UID: plugin.UID}, "203.0.113.1")
+	must(t, err)
+	eventually(t, "the host of the cell ready", func() bool {
+		running()
+		return inCell.Broker.Get(ctx, client.ObjectKeyFromObject(there), there) == nil && meta.IsStatusConditionTrue(there.Status.Conditions, runtimev1alpha1.ConditionProviderReady)
+	})
 	// The networkprovider renewed its provider Lease in
 	// --provider-lease-namespace, as this replica.
 	provider := &coordinationv1.Lease{}
