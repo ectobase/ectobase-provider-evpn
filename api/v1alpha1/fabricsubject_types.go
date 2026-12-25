@@ -27,8 +27,9 @@ type FabricAttachment struct {
 	// (CONFLICT) from a repeated one.
 	// +optional
 	Context []byte `json:"context,omitempty"`
-	// Released: withdrawn. Kept so that a Promote of the released holder
-	// stays a no-op (ERI §7.4).
+	// Released: withdrawn. Kept while its epoch is the active one, so that a
+	// Promote of the released holder stays a no-op (ERI §7.4), and while a route
+	// of it may still be on the fabric.
 	// +optional
 	Released bool `json:"released,omitempty"`
 	// Fenced: a Fence revoked it (its epoch was at or below the watermark).

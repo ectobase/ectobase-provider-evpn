@@ -1319,8 +1319,8 @@ In the cluster of the controller:
 |---|---|---|
 | Address and MAC of an interface (`NetworkLease`, `NetworkAddressClaim`) | by the controller, once the last grant is released and the Machine is gone or no longer has the interface on this Network | see [IPAM](#ipam-leases-and-their-lifetime) |
 | Route of an attachment | by the controller, when core withdraws or fences the attachment | a Machine that core forgot, for example after its database was restored, **stays announced until an operator removes it** |
-| Record of an interface (`FabricSubject`): its epochs and its attachments, also the released ones | by the controller, about `--collect-interval` after the Machine is gone, once all its attachments are withdrawn. **It grows by about 310 bytes with every epoch until then** | the record is full after about 5,000 epochs. Each recovery is one, also after a crash of the VM alone, and each move; switching the power off and on is none. A VM that keeps crashing takes one every 5 minutes at most, and so fills it in about 17 days. Then the Machine starts at no further epoch. If its last holder is on a lost host, the Fence can be refused as well, and the Machine can then neither recover nor be deleted |
-| Record of an interface that was ever delegated to a cell | **never,** also not with its Machine: a late call of the cell has to meet it. It is kept short instead: what no longer decides anything is dropped, and a cell cannot fill it | nothing to do; do not delete it |
+| Record of an interface (`FabricSubject`): its epochs and its attachments | the record: by the controller, about `--collect-interval` after the Machine is gone, once all its attachments are withdrawn. An ended epoch's entry goes earlier: with the first change after a later epoch is active, or after its Fence, once no reflector shows its route any more. An attachment that was withdrawn before its Commit leaves some 40 bytes **until the Machine is gone** | nothing to do: the record stays at a few entries. The epochs alone then refuse a late call of an ended one. The id of a dropped attachment at a new epoch is no `CONFLICT` any more; core never sends that |
+| Record of an interface that was ever delegated to a cell | **never,** also not with its Machine: a late call of the cell has to meet it. It is kept as short as any other, and a cell cannot fill it | nothing to do; do not delete it |
 | VNI of a Network (`NetworkVNIClaim`) | with the Network. If somebody removed the Network's finalizer by hand, **the claim stays until the range is full;** then the controller removes it | harmless; it may be deleted if its Network is gone |
 | Counter of the leaders (`FabricEpoch`) | never: there is one | do not delete it |
 
@@ -1346,8 +1346,8 @@ On a host:
 
 **Known gaps of the implementation:**
 
-- **Records of ended attachments grow** with churn, on the hosts and in the
-  FabricSubjects. See [What stays, and who removes it](#what-stays-and-who-removes-it).
+- **Records of ended attachments grow** with churn, on the hosts, until their
+  next reboot. See [What stays, and who removes it](#what-stays-and-who-removes-it).
 - **A host that does not follow the fabric still hears a fenced holder.**
   One without a session to a reflector, or whose agent is down, keeps its
   entries, and with them the list of [who may send](#who-may-send), until it

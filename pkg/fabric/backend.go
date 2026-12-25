@@ -20,7 +20,8 @@
 // central's no more. Who may call is judged from the subject's record alone
 // (eri/subject.Record), which is stored in the FabricSubject in one write with
 // everything else of it. So a FabricSubject with a delegation is kept for good,
-// and bounded (compact, bounded).
+// and what a cell adds to it is bounded (bounded). Every one is kept short: what the
+// epochs refuse by themselves is dropped (compact).
 //
 // One backend writes at a time: the leader's, with its leader token
 // (NextLeaderToken). New stamps the token on every stored subject before
@@ -611,6 +612,13 @@ func (b *Backend) Withdraw(ctx context.Context, req *networkruntimev1alpha1.With
 		return &networkruntimev1alpha1.WithdrawResponse{}, nil
 	}
 	err = b.mutate(ctx, caller{req.GetDelegation()}, machineID, iface, maxCellEnd, func(rec *subject.Record, s *Subject) error {
+		if withdrawnBefore(req, s) {
+			// The record judges the call all the same, on a copy: it would add a tombstone.
+			var err error
+			if rec, err = s.record(); err != nil {
+				return err
+			}
+		}
 		released, err := rec.Release(req)
 		if err != nil {
 			return err
@@ -632,6 +640,14 @@ func (b *Backend) Withdraw(ctx context.Context, req *networkruntimev1alpha1.With
 	return &networkruntimev1alpha1.WithdrawResponse{}, nil
 }
 
+// withdrawnBefore reports whether req is about an attachment that s has no entry of and
+// whose epoch is over: it was dropped (compact), or never committed. There is nothing to
+// withdraw, and its tombstone would refuse nothing that the epochs do not.
+func withdrawnBefore(req *networkruntimev1alpha1.WithdrawRequest, s *Subject) bool {
+	_, known := s.Attachments[req.GetAttachmentId()]
+	return !known && req.GetEndsDelegation() == nil && req.GetEpoch() > 0 && over(s.Tracker, req.GetEpoch())
+}
+
 // Promote makes a migration target active: its route goes to PrefActive
 // and the source's is withdrawn.
 func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.PromoteRequest) (*networkruntimev1alpha1.PromoteResponse, error) {
@@ -645,6 +661,9 @@ func (b *Backend) Promote(ctx context.Context, req *networkruntimev1alpha1.Promo
 			return err
 		}
 		a, ok := s.Attachments[id]
+		if !ok && over(s.Tracker, req.GetEpoch()) {
+			return rec.Promote(req) // refused: FENCED or STALE_EPOCH
+		}
 		if !ok {
 			return status.Errorf(codes.NotFound, "attachment %s of subject %s is unknown", id, s.Key())
 		}

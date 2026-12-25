@@ -90,8 +90,9 @@ spec:
                       type: string
                     released:
                       description: |-
-                        Released: withdrawn. Kept so that a Promote of the released holder
-                        stays a no-op (ERI §7.4).
+                        Released: withdrawn. Kept while its epoch is the active one, so that a
+                        Promote of the released holder stays a no-op (ERI §7.4), and while a route
+                        of it may still be on the fabric.
                       type: boolean
                     vni:
                       description: VNI is its Network's.

@@ -51,25 +51,38 @@ func bounded(cur, next *Subject, limit int) error {
 	return nil
 }
 
-// compact drops from next, which replaces cur, what no longer decides
-// anything. It does so only for a subject that was ever delegated: such a one
-// is kept for good (collect), and a cell may add to it.
-//   - A released attachment, once the speaker holds none of its routes and no
-//     reflector has one from a previous leader: the record alone refuses it from
-//     then on. Until then a Fence has to look for them (cutOff). Not in the write
+// over reports whether epoch is over by the epochs of st alone: nothing at it is
+// ever admitted again. Its Commit and its Promote are FENCED or STALE_EPOCH.
+func over(st *subject.SubjectState, epoch int64) bool {
+	return st != nil && (epoch <= st.FencedUpTo || epoch < st.Active)
+}
+
+// compact drops from next, which replaces cur, what no longer decides anything,
+// so that a subject stays small however many epochs it goes through:
+//   - A released attachment whose epoch is over, with its tombstone, once the
+//     speaker holds none of its routes and no reflector has one from a previous
+//     leader. Until then a Fence has to look for them (cutOff). Not in the write
 //     that releases it, as a repeated Withdraw has to look for the routes again.
-//   - The tombstone of a cell's attachment at or below the watermark, which
-//     refuses it as well.
+//   - The tombstone of a cell's attachment whose epoch is over, committed or not.
+//   - The epoch of a released migration target that is over.
+//
+// The epochs answer every late call of what is dropped as the entry did, but for
+// one: its id at a new epoch is taken, and was CONFLICT. Core does not send that: an
+// id is that of one grant, and core never changes the epoch of a grant.
+//
+// The tombstone of an attachment that was withdrawn before any Commit stays with
+// the subject: nothing here says of which epoch it was.
 //
 // Called with mu held.
 func (b *Backend) compact(ctx context.Context, cur, next *Subject) {
-	d := next.delegation()
-	if d == nil {
+	st := next.Tracker
+	if st == nil {
 		return
 	}
+	st.ReleasedTargets = slices.DeleteFunc(st.ReleasedTargets, func(epoch int64) bool { return over(st, epoch) })
 	var gone []string
 	for id, a := range next.Attachments {
-		if a.Released && cur.Attachments[id].Released && b.holds(keysOfAttachment(a)) {
+		if a.Released && cur.Attachments[id].Released && over(st, a.Epoch) && b.holds(keysOfAttachment(a)) {
 			gone = append(gone, id)
 		}
 	}
@@ -79,25 +92,29 @@ func (b *Backend) compact(ctx context.Context, cur, next *Subject) {
 			for _, r := range left {
 				shown[r.Key()] = true
 			}
+			dropped := map[string]bool{}
 			for _, id := range gone {
 				if !shown[keysOfAttachment(next.Attachments[id])[0]] {
 					delete(next.Attachments, id)
+					dropped[id] = true
 				}
 			}
+			st.ReleasedIDs = slices.DeleteFunc(st.ReleasedIDs, func(id string) bool { return dropped[id] })
 		}
 	}
-	if d.BaseAttachmentID == "" {
-		return
-	}
-	next.Tracker.ReleasedIDs = slices.DeleteFunc(next.Tracker.ReleasedIDs, func(id string) bool {
+	d := next.delegation()
+	st.ReleasedIDs = slices.DeleteFunc(st.ReleasedIDs, func(id string) bool {
 		epoch, ok := epochOf(d, id)
-		return ok && epoch <= next.Tracker.FencedUpTo
+		return ok && over(st, epoch)
 	})
 }
 
 // epochOf returns the epoch of id, an attachment of d's cell
-// (<base attachment>.<epoch>), and false for any other.
+// (<base attachment>.<epoch>), and false for any other. d may be nil.
 func epochOf(d *subject.DelegationState, id string) (int64, bool) {
+	if d == nil || d.BaseAttachmentID == "" {
+		return 0, false
+	}
 	suffix, ok := strings.CutPrefix(id, d.BaseAttachmentID+".")
 	if !ok {
 		return 0, false
