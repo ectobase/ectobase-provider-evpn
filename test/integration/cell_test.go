@@ -7,8 +7,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -153,6 +156,38 @@ func (s *site) fence(t *testing.T, epoch int64, address string) {
 	})
 }
 
+// machineReads counts a controller's lists and watches of Machines in central. A cached
+// client would watch them.
+type machineReads struct {
+	mu             sync.Mutex
+	lists, watches int
+}
+
+func (r *machineReads) seen() (lists, watches int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lists, r.watches
+}
+
+func (r *machineReads) count(next http.RoundTripper) http.RoundTripper {
+	return roundTripper(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/machines") {
+			r.mu.Lock()
+			if req.URL.Query().Has("watch") {
+				r.watches++
+			} else {
+				r.lists++
+			}
+			r.mu.Unlock()
+		}
+		return next.RoundTrip(req)
+	})
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 // TestACellRecoversWithoutCentral: central, with an API server of its own,
 // delegates a Machine's interface to cell A. Then central goes, and stays away
 // for the rest:
@@ -173,11 +208,18 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 	link := centraltest.NewLink(t, provider)
 	one, two := bgptest.Loopback(t), bgptest.Loopback(t)
 	_, rrAddr := bgptest.RR(t, one, two)
+	toCentral, machines := link.Config(provider), &machineReads{}
+	toCentral.Wrap(machines.count)
+	defer func() {
+		if lists, watches := machines.seen(); lists == 0 || watches != 0 {
+			t.Errorf("central's Machines were listed %d times and watched %d times: whether one exists has to be read live, not from a cache", lists, watches)
+		}
+	}()
 	recv := bgptest.Loopback(t)
 	fabricHost := bgptest.Speaker(t, speaker.Config{RouterID: recv, LocalAddress: recv, RRs: []string{rrAddr}, HoldTime: 9, KeepaliveInterval: 3})
 	options := func(local string) controller.Options {
 		return controller.Options{
-			Config: link.Config(provider), StateConfig: rest.CopyConfig(siteCfg), EnableDelegation: true,
+			Config: rest.CopyConfig(toCentral), StateConfig: rest.CopyConfig(siteCfg), EnableDelegation: true,
 			Cells: []providercell.Cell{{Name: "cell-a", UID: cellA, Config: rest.CopyConfig(siteCfg), HostRanges: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}},
 			VNIs:  controller.VNIRange{First: 1000, Last: 1099}, Namespace: ns, RuntimeEndpoint: "unix://" + t.TempDir() + "/rt.sock",
 			Speaker:        speaker.Config{RouterID: local, LocalAddress: local, RRs: []string{rrAddr}},
