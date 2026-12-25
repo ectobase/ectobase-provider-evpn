@@ -194,7 +194,12 @@ address, and they cannot be moved later. There are two places:
 4. **Controller.** Make its certificate for the cells first (see [Cells](#cells)): it
    does not start without. With the chart, that is `certManager.enabled`, or a Secret
    `<release>-controller-cells` in `ectobase-providers` that you fill; the install fails
-   and names what is missing. Set:
+   and names what is missing. To look, whoever installs or upgrades the chart must be
+   allowed to `get` the Namespace `kube-system`, that Secret (with `certManager.enabled`
+   the Issuer `ectobase-provider-ca` in `ectobase-providers` instead) and, unless
+   `bgpPasswords` names Secrets of yours or is `insecure`, the Secrets
+   `<release>-bgp-clients` and `<release>-bgp-originators` in the release's namespace;
+   otherwise helm ends with `forbidden`. Set:
    - `--router-id` and `--bgp-local-address`;
    - `--rr`, once per reflector;
    - `--vni-range`, `--fabric` and `--fabric-mtu`;
