@@ -16,7 +16,6 @@ import (
 
 	networkingv1alpha1 "github.com/ectobase/ectobase/api/networking/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
-	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/version"
 )
@@ -38,49 +37,40 @@ func hostRef(host string) runtimev1alpha1.HostReference {
 	return runtimev1alpha1.HostReference{Name: name, UID: types.UID(name + "-uid"), Generation: name + "-1"}
 }
 
-// Report returns evpn's report on host (HostProviderStatus), whose
-// computelet gives addresses, creating it as the cell's broker does if there
-// is none. The controller's host reporter writes its status.
-func (c *Central) Report(ctx context.Context, host string, addresses ...string) (*runtimev1alpha1.HostProviderStatus, error) {
+// Report returns evpn's report on host of cell (HostProviderStatus), whose computelet
+// gives addresses, in the API at: central's, where the hosts' controller makes one, or the
+// cell's, where its broker does. It is created if there is none. The
+// controller's host reporter writes its status, in each.
+func (c *Central) Report(ctx context.Context, at client.Client, cell runtimev1alpha1.CellObjectReference, host string, addresses ...string) (*runtimev1alpha1.HostProviderStatus, error) {
 	ref, err := c.PluginRef(ctx)
 	if err != nil {
 		return nil, err
 	}
-	at := hostRef(host)
+	h := hostRef(host)
 	r := &runtimev1alpha1.HostProviderStatus{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   runtimev1alpha1.HostProviderStatusName(CellA().UID, at.UID, runtimev1alpha1.ProviderNetworkPlugin, ref.UID),
-			Labels: map[string]string{runtimev1alpha1.LabelProvider: ref.Name, runtimev1alpha1.LabelCell: CellA().Name},
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(cell.UID, h.UID, runtimev1alpha1.ProviderNetworkPlugin, ref.UID)},
 		Spec: runtimev1alpha1.HostProviderStatusSpec{
-			HostRef:     at,
+			HostRef:     h,
 			ProviderRef: runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderNetworkPlugin, Name: ref.Name, UID: ref.UID},
 			Addresses:   addresses,
 		},
 	}
-	if err := c.Client.Create(ctx, r); apierrors.IsAlreadyExists(err) {
-		return r, c.Client.Get(ctx, client.ObjectKeyFromObject(r), r)
+	if at == c.Client {
+		// The copies in a cell carry no provider label.
+		r.Labels = map[string]string{runtimev1alpha1.LabelProvider: ref.Name, runtimev1alpha1.LabelCell: cell.Name}
+	}
+	if err := at.Create(ctx, r); apierrors.IsAlreadyExists(err) {
+		return r, at.Get(ctx, client.ObjectKeyFromObject(r), r)
 	} else if err != nil {
 		return nil, fmt.Errorf("the report on %s: %w", host, err)
 	}
 	return r, nil
 }
 
-// Bind reports, as the cell's broker does, that na was committed to host
-// and plumbed there with binding.
-func (c *Central) Bind(ctx context.Context, na *runtimev1alpha1.NetworkAttachment, host string, binding []byte) error {
-	at := hostRef(host)
-	obj := runtimeac.NetworkAttachment(na.Name, na.Namespace).WithUID(na.UID).WithStatus(runtimeac.NetworkAttachmentStatus().
-		WithBinding(runtimeac.NetworkBinding().WithData(binding...).WithEpoch(na.Spec.Epoch)).
-		WithHostBinding(runtimeac.HostBinding().WithRevision(1).WithInstanceUID(na.Spec.InstanceUID).WithMachineEpoch(na.Spec.Epoch).
-			WithHostRef(runtimeac.HostReference().WithName(at.Name).WithUID(at.UID).WithGeneration(at.Generation))))
-	return c.Client.Status().Apply(ctx, obj, client.FieldOwner("ectobase-broker"), client.ForceOwnership)
-}
-
-// Readiness returns r's Ready condition as "True", or its status and reason
-// ("False/ProviderUnavailable"), "" while the controller assessed nothing.
-func (c *Central) Readiness(ctx context.Context, r *runtimev1alpha1.HostProviderStatus) string {
-	if err := c.Client.Get(ctx, client.ObjectKeyFromObject(r), r); err != nil {
+// Readiness returns the Ready condition of r, which is in the API at, as "True", or its
+// status and reason ("False/ProviderUnavailable"), "" while the controller assessed nothing.
+func Readiness(ctx context.Context, at client.Client, r *runtimev1alpha1.HostProviderStatus) string {
+	if err := at.Get(ctx, client.ObjectKeyFromObject(r), r); err != nil {
 		return err.Error()
 	}
 	ready := meta.FindStatusCondition(r.Status.Conditions, runtimev1alpha1.ConditionProviderReady)

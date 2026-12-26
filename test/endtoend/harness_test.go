@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -36,7 +35,6 @@ import (
 	networkpluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 
-	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
 )
 
@@ -297,65 +295,82 @@ func (c *console) pingInBackground(t *testing.T, ip string, count int) func() (s
 	}
 }
 
-// central is central, in-process.
-var central *centraltest.Central
+// central is central, in-process, and cell the hosts' cell.
+var (
+	central *centraltest.Central
+	cell    *centraltest.Site
+)
 
-// vm is one machine interface's subject on a Network.
+// first is the epoch of a Machine's first run in the cell, and second of its next. Its
+// assignment is of base.
+const (
+	base   = 5
+	first  = base + 1
+	second = base + 2
+)
+
+// vm is a Machine with one interface on a Network.
 type vm struct {
-	name, uid, network, ns string
-	host                   *host
-	ref                    *machinev1alpha1.MachineRef
-	grant                  *runtimev1alpha1.NetworkAttachment
-	attached               *networkpluginv1alpha1.AttachResponse
-	con                    *console
-	ip, mac                string
+	name, uid string
+	host      *host
+	ref       *machinev1alpha1.MachineRef
+	// delegated is its grant in central, grant that of its run in the cell.
+	delegated, grant *runtimev1alpha1.NetworkAttachment
+	attached         *networkpluginv1alpha1.AttachResponse
+	con              *console
+	ip, mac          string
 }
 
-// grantFor creates, as the instance controller and the scheduler would,
-// m's NetworkAttachment at epoch, placed, and waits until the provider
+// newVM creates the Machine ns/name on network in central, which delegates it to the
+// cell, and waits until the provider took that.
+func newVM(t *testing.T, ns, name, network string, h *host) *vm {
+	t.Helper()
+	ctx := context.Background()
+	m, err := central.CreateMachine(ctx, ns, name, network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := cell.Delegate(ctx, m, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, g.Name+" Delegated", func() bool {
+		ok, err := cell.Deliver(ctx, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	})
+	return &vm{name: name, uid: string(m.UID), host: h, delegated: g}
+}
+
+// grantFor creates, as the cell's lifecycle controller does, the
+// NetworkAttachment of m's run at epoch, and waits until the provider
 // made it Ready.
 func grantFor(t *testing.T, m *vm, epoch int64, mode runtimev1alpha1.GrantMode) *runtimev1alpha1.NetworkAttachment {
 	t.Helper()
 	ctx := context.Background()
-	instance, err := centraltest.EnsureInstance(ctx, central.Client, m.ns, fmt.Sprintf("%s.e%d", m.name, epoch), centraltest.CellA())
+	na, err := cell.Run(ctx, m.delegated, epoch, mode)
 	if err != nil {
-		t.Fatal(err)
-	}
-	plugin, err := central.PluginRef(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	na := &runtimev1alpha1.NetworkAttachment{
-		ObjectMeta: metav1.ObjectMeta{Namespace: m.ns, Name: fmt.Sprintf("%s.e%d.eth0", m.name, epoch), Labels: map[string]string{
-			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: m.name,
-			runtimev1alpha1.LabelMachineUID: m.uid, runtimev1alpha1.LabelEpoch: fmt.Sprint(epoch),
-		}},
-		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", PluginRef: plugin, InstanceName: fmt.Sprintf("%s.e%d", m.name, epoch), InstanceUID: instance, Interface: "eth0", Epoch: epoch, Mode: mode,
-			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: m.network},
-			CellRef:    centraltest.CellA(),
-		},
-	}
-	if err := central.Client.Create(ctx, na); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, na.Name+" Ready", func() bool {
-		return central.Client.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.Phase == runtimev1alpha1.GrantPhaseReady
+		return cell.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.Phase == runtimev1alpha1.GrantPhaseReady
 	})
 	return na
 }
 
 // bind reports that na was plumbed on h, with the binding its Attach
-// answered, as the broker reflects it, and waits until the provider
+// answered, as h's computelet does, and waits until the provider
 // committed it.
 func bind(t *testing.T, na *runtimev1alpha1.NetworkAttachment, h *host, att *networkpluginv1alpha1.AttachResponse) {
 	t.Helper()
 	ctx := context.Background()
-	if err := central.Bind(ctx, na, h.name, att.GetBinding()); err != nil {
+	if err := cell.Bind(ctx, na, h.name, att.GetBinding()); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, na.Name+" committed", func() bool {
-		return central.Client.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.CommittedEpoch == na.Spec.Epoch
+		return cell.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.CommittedEpoch == na.Spec.Epoch
 	})
 }
 

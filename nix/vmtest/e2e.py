@@ -3,7 +3,8 @@
 #
 # The end-to-end test (test/endtoend): rr runs the route reflector and the
 # Go test, which runs central in-process (envtest's kube-apiserver and
-# etcd, core's ectobase-apiserver) and this repo's controller binary with
+# etcd, core's ectobase-apiserver), the API of the hosts' cell (another
+# kube-apiserver and etcd) and this repo's controller binary with
 # the example RBAC (deploy/rbac); each host runs provider-cloud-
 # hypervisor's MachineRuntime and this repo's agent, and serves two probes:
 # its VXLAN FDB (port 7104), its bridges' MACs and rx counters (7105),

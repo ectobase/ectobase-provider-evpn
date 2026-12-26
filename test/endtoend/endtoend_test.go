@@ -5,17 +5,18 @@
 
 // Package endtoend runs Networks over the fabric with real VMs, in the
 // NixOS VM test (nix/vmtest/e2e.py): central in-process on the rr node
-// (envtest's kube-apiserver and etcd, core's ectobase-apiserver), this
+// (envtest's kube-apiserver and etcd, core's ectobase-apiserver) and the hosts' cell
+// (another kube-apiserver and etcd), this
 // repo's controller binary there (leader-elected, with exactly the example
 // RBAC's permissions; its leader runs the backend, its speaker and core's
 // networkprovider), the route reflector there as the example unit, and on
 // two hosts provider-cloud-hypervisor's MachineRuntime and this repo's
 // agent as the example unit. Every BGP session is authenticated (the
 // clients' and the originators' TCP-MD5 passwords) and GTSM-checked. The
-// test plays core's parts that are not the networkprovider: it creates the
-// grants (instance controller, scheduler), attaches and creates the
-// machines (computelet), reflects the bindings (broker), switches a migration
-// over and fences (lifecycle controller). The addresses core has of a host
+// test plays core's parts that are not the networkprovider: it delegates the
+// Machines to the cell (central), creates the runs' grants there, switches a migration
+// over and fences (the cell's lifecycle controller), attaches and creates the
+// machines and reports the bindings (computelet). The addresses core has of a host
 // (its computelet's --storage-address) must include its VTEP address: here the
 // hosts' one VLAN address is both.
 package endtoend
@@ -23,6 +24,7 @@ package endtoend
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -36,8 +38,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
@@ -62,8 +62,22 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "starting central:", err)
 		os.Exit(1)
 	}
+	var ranges []string
+	for _, h := range []string{"HOSTA", "HOSTB"} {
+		a, err := netip.ParseAddr(os.Getenv("ECTOBASE_E2E_" + h))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ECTOBASE_E2E_%s: %v\n", h, err)
+			os.Exit(1)
+		}
+		ranges = append(ranges, netip.PrefixFrom(a, a.BitLen()).String())
+	}
+	if cell, err = central.StartSite(context.Background(), ranges...); err != nil {
+		fmt.Fprintln(os.Stderr, "starting the hosts' cell:", err)
+		_ = central.Stop()
+		os.Exit(1)
+	}
 	code := m.Run()
-	_ = central.Stop()
+	_, _ = cell.Stop(), central.Stop()
 	os.Exit(code)
 }
 
@@ -92,14 +106,14 @@ func attach(t *testing.T, m *vm, h *host, na *runtimev1alpha1.NetworkAttachment,
 	t.Helper()
 	subj := &corev1alpha1.NetworkSubject{MachineId: m.uid, Interface: "eth0"}
 	att, err := h.nn.Attach(context.Background(), &networkpluginv1alpha1.AttachRequest{
-		AttachmentId: string(na.UID), Subject: subj, Epoch: na.Spec.Epoch, Mode: mode, Context: na.Status.Context,
+		AttachmentId: na.BackendAttachmentID(), Subject: subj, Epoch: na.Spec.Epoch, Mode: mode, Context: na.Status.Context,
 		AcceptedDeviceKinds: []corev1alpha1.DeviceKind{corev1alpha1.DeviceKind_DEVICE_KIND_TAP},
 	})
 	if err != nil {
 		t.Fatalf("Attach of %s on %s: %v", na.Name, h.name, err)
 	}
 	atEnd(func() {
-		_, _ = h.nn.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: string(na.UID), Subject: subj, Epoch: na.Spec.Epoch})
+		_, _ = h.nn.Detach(context.Background(), &networkpluginv1alpha1.DetachRequest{AttachmentId: na.BackendAttachmentID(), Subject: subj, Epoch: na.Spec.Epoch})
 	})
 	if b, err := evpncontext.DecodeBinding(att.GetBinding()); err != nil || b.VTEP.String() != h.vtep || b.MAC != att.GetMac() || att.GetDevice().GetTap() == nil {
 		t.Fatalf("Attach on %s: %v (%v), want a tap and a binding of its MAC to %s", h.name, att, err, h.vtep)
@@ -128,15 +142,15 @@ func (h *host) wait(t *testing.T, id, what string, cond func(*machinev1alpha1.Ma
 	return last
 }
 
-// hostIs waits until evpn's report on h (created, with h's VTEP as its
-// address, as h's broker does) has the readiness want.
+// hostIs waits until evpn's report on h in the cell (created, with h's VTEP as its
+// address, as the cell's broker does) has the readiness want.
 func hostIs(t *testing.T, h *host, want string) {
 	t.Helper()
-	r, err := central.Report(context.Background(), h.name, h.vtep)
+	r, err := central.Report(context.Background(), cell, cell.Cell, h.name, h.vtep)
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, h.name+"'s report "+want, func() bool { return central.Readiness(context.Background(), r) == want })
+	eventually(t, h.name+"'s report "+want, func() bool { return centraltest.Readiness(context.Background(), cell, r) == want })
 }
 
 func isState(st machinev1alpha1.MachineState) func(*machinev1alpha1.Machine) bool {
@@ -150,17 +164,17 @@ var (
 	renewedRE = regexp.MustCompile(`ECTOBASE-DHCP-RENEW ([0-9.]+)/(\d+) mtu (\S+) server (\S+)`)
 )
 
-// start runs machine name on Network network on h at epoch 1, boots it,
+// start runs machine name on Network network on h at its first epoch, boots it,
 // leases its address by DHCP (udhcpc stays in the foreground, to renew), and serves its
 // name over HTTP. The lease is a /24 with MTU 1450 (a 1500 fabric), from
 // the Network's first address.
 func start(t *testing.T, ns, name, network string, h *host) *vm {
 	t.Helper()
-	m := &vm{name: name, uid: string(uuid.NewUUID()), network: network, ns: ns, host: h}
-	m.grant = grantFor(t, m, 1, runtimev1alpha1.GrantModeActive)
+	m := newVM(t, ns, name, network, h)
+	m.grant = grantFor(t, m, first, runtimev1alpha1.GrantModeActive)
 	m.attached = attach(t, m, h, m.grant, active)
 	m.mac = m.attached.GetMac()
-	m.ref = &machinev1alpha1.MachineRef{Id: unique(name), MachineId: m.uid, Epoch: 1}
+	m.ref = &machinev1alpha1.MachineRef{Id: unique(name), MachineId: m.uid, Epoch: first}
 	create(t, h, m.ref, active, spec(m.attached, guestDisk(t)))
 	bind(t, m.grant, h, m.attached)
 	h.wait(t, m.ref.Id, "RUNNING", isState(machinev1alpha1.MachineState_MACHINE_STATE_RUNNING))
@@ -272,8 +286,10 @@ func TestFabric(t *testing.T) {
 			t.Fatal(err)
 		}
 		atEnd(func() { _ = os.RemoveAll(dir) })
-		// For the cells, of which there are none here.
-		centraltest.ProviderCertificate(t, dir, controller.DefaultPlugin)
+		// The cell comes before the controller, which finds it in central.
+		if err := cell.Publish(ctx); err != nil {
+			t.Fatal(err)
+		}
 		// The controller is the reflector's originator from 127.0.0.2,
 		// with the originators' password, GTSM and its default timers
 		// (graceful restart 30 s, hold 9 s, keepalive 3 s).
@@ -282,7 +298,7 @@ func TestFabric(t *testing.T) {
 			"--router-id=10.255.255.1", "--bgp-local-address=127.0.0.2", "--rr=127.0.0.1",
 			"--bgp-password-file="+os.Getenv("ECTOBASE_E2E_ORIGINATOR_PASSWORD_FILE"), "--ttl-security-hops=1",
 			"--runtime-endpoint=unix://"+dir+"/rt.sock", "--resync-interval=2s",
-			"--cell-certificate-dir="+dir, "--known-cells="+dir, "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells")
+			"--cell-certificate-dir="+cell.Provider, "--known-cells="+dir, "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells")
 		lease := &coordinationv1.Lease{}
 		eventually(t, "the controller's Lease held", func() bool {
 			return c.Get(ctx, client.ObjectKey{Namespace: controller.DefaultNamespace, Name: controller.LeaderElectionID}, lease) == nil &&
@@ -490,8 +506,8 @@ func TestFabric(t *testing.T) {
 	})
 
 	stage("LiveMigration", func(t *testing.T) {
-		// m1 migrates live to hostB at epoch 2 while m2 pings it.
-		e2 := grantFor(t, m1, 2, runtimev1alpha1.GrantModeMigrationTarget)
+		// m1 migrates live to hostB at its second epoch while m2 pings it.
+		e2 := grantFor(t, m1, second, runtimev1alpha1.GrantModeMigrationTarget)
 		if string(e2.Status.Context) != string(m1.grant.Status.Context) {
 			t.Fatalf("the target's context %s, want the source's %s", e2.Status.Context, m1.grant.Status.Context)
 		}
@@ -499,7 +515,7 @@ func TestFabric(t *testing.T) {
 		if att2.GetMac() != m1.mac {
 			t.Fatalf("the target's MAC %s, want the source's %s", att2.GetMac(), m1.mac)
 		}
-		ref2 := &machinev1alpha1.MachineRef{Id: unique("m1"), MachineId: m1.uid, Epoch: 2}
+		ref2 := &machinev1alpha1.MachineRef{Id: unique("m1"), MachineId: m1.uid, Epoch: second}
 		create(t, b, ref2, target, spec(att2, guestDisk(t)))
 		b.wait(t, ref2.Id, "AWAITING_MIGRATION", isState(machinev1alpha1.MachineState_MACHINE_STATE_AWAITING_MIGRATION))
 		attempt := unique("attempt")
@@ -536,20 +552,20 @@ func TestFabric(t *testing.T) {
 		// at the active preference), then the computelet promotes the
 		// interface on the host, then the runtime resumes the guest.
 		eventually(t, "the switch-over", func() bool {
-			if c.Get(ctx, client.ObjectKeyFromObject(e2), e2) != nil {
+			if cell.Get(ctx, client.ObjectKeyFromObject(e2), e2) != nil {
 				return false
 			}
 			e2.Spec.Mode = runtimev1alpha1.GrantModeActive
-			return c.Update(ctx, e2) == nil
+			return cell.Update(ctx, e2) == nil
 		})
 		eventually(t, "the target promoted", func() bool {
-			return c.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.PromotedEpoch == 2
+			return cell.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.PromotedEpoch == second
 		})
 		announced := time.Now()
 		a.waitFDB(t, "m1's MAC towards hostB once the target's route is promoted", func(l []string) bool {
 			return containsAny(l, m1.mac+" dev vx-") && containsAny(l, "dst "+b.vtep)
 		})
-		if _, err := b.nn.Promote(ctx, &networkpluginv1alpha1.PromoteRequest{AttachmentId: string(e2.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 2}); err != nil {
+		if _, err := b.nn.Promote(ctx, &networkpluginv1alpha1.PromoteRequest{AttachmentId: e2.BackendAttachmentID(), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: second}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := b.mr.Promote(ctx, &machinev1alpha1.PromoteRequest{Ref: ref2, AttemptId: attempt}); err != nil {
@@ -561,10 +577,10 @@ func TestFabric(t *testing.T) {
 		if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m1.ref}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.nn.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: string(m1.grant.UID), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: 1}); err != nil {
+		if _, err := a.nn.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: m1.grant.BackendAttachmentID(), Subject: &corev1alpha1.NetworkSubject{MachineId: m1.uid, Interface: "eth0"}, Epoch: first}); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Delete(ctx, m1.grant); err != nil {
+		if err := cell.Delete(ctx, m1.grant); err != nil {
 			t.Fatal(err)
 		}
 		sent, got := wait()
@@ -596,7 +612,7 @@ func TestFabric(t *testing.T) {
 	var fence *runtimev1alpha1.Fence
 	stage("HostLostFence", func(t *testing.T) {
 		// hostA is lost, though it and its agent still run: the Fence of m3's
-		// epoch 1 cuts m3 off everywhere. m5, on hostA too, has no Fence, and
+		// first epoch cuts m3 off everywhere. m5, on hostA too, has no Fence, and
 		// stays reachable.
 		m5 = start(t, "tenant", "m5", "blue", a)
 		b.waitFDB(t, "m3's and m5's MACs at hostA", func(l []string) bool {
@@ -605,26 +621,13 @@ func TestFabric(t *testing.T) {
 		if !m4.con.ping(t, m3.ip) || !m2.con.ping(t, m5.ip) {
 			t.Fatal("m4 does not reach m3, or m2 m5, before the Fence")
 		}
-		fence = &runtimev1alpha1.Fence{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "m3.e1", Labels: map[string]string{
-				runtimev1alpha1.LabelMachineUID: m3.uid, runtimev1alpha1.LabelMachine: "m3", runtimev1alpha1.LabelEpoch: "1"}},
-			Spec: runtimev1alpha1.FenceSpec{
-				MachineRef: runtimev1alpha1.MachineReference{Name: "m3", UID: types.UID(m3.uid)}, Epoch: 1, Reason: runtimev1alpha1.FenceReasonHostLost,
-				Network: &runtimev1alpha1.FenceNetwork{MachineUID: types.UID(m3.uid), UpToEpoch: 1, Interfaces: []string{"eth0"},
-					Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
-				Enforcers: []string{"evpn.ectobase.dev"},
-			},
-		}
 		begin := time.Now()
-		if err := c.Create(ctx, fence); err != nil {
+		var err error
+		if fence, err = cell.Fence(ctx, m3.delegated, first); err != nil {
 			t.Fatal(err)
 		}
 		eventually(t, "the Fence Enforced", func() bool {
-			if c.Get(ctx, client.ObjectKeyFromObject(fence), fence) != nil {
-				return false
-			}
-			e := runtimev1alpha1.EnforcerStatus(fence, "evpn.ectobase.dev")
-			return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
+			return cell.Get(ctx, client.ObjectKeyFromObject(fence), fence) == nil && runtimev1alpha1.Enforced(fence, controller.DefaultPlugin)
 		})
 		b.waitFDB(t, "no entry of m3's MAC", func(l []string) bool { return !containsAny(l, m3.mac) })
 		t.Logf("the Fence was enforced and hostB had no entry of m3's MAC %s after it was created", time.Since(begin).Round(time.Millisecond))
@@ -639,34 +642,34 @@ func TestFabric(t *testing.T) {
 	})
 
 	stage("RecoveryOnTheLostHost", func(t *testing.T) {
-		// hostA was not lost after all, and let go of m3's epoch 1. m3 recovers
-		// back onto it at epoch 2, which is routed at once, its Fence of epoch 1
+		// hostA was not lost after all, and let go of m3's first epoch. m3 recovers
+		// back onto it at the second, which is routed at once, its Fence of the first
 		// still standing.
 		subj := &corev1alpha1.NetworkSubject{MachineId: m3.uid, Interface: "eth0"}
 		if _, err := a.mr.DeleteMachine(ctx, &machinev1alpha1.DeleteMachineRequest{Ref: m3.ref}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.nn.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: string(m3.grant.UID), Subject: subj, Epoch: 1}); err != nil {
+		if _, err := a.nn.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: m3.grant.BackendAttachmentID(), Subject: subj, Epoch: first}); err != nil {
 			t.Fatal(err)
 		}
-		e2 := grantFor(t, m3, 2, runtimev1alpha1.GrantModeActive)
+		e2 := grantFor(t, m3, second, runtimev1alpha1.GrantModeActive)
 		att := attach(t, m3, a, e2, active)
 		begin := time.Now()
 		bind(t, e2, a, att)
-		eventually(t, "m3's epoch 2 committed on hostA", func() bool {
-			return c.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.CommittedEpoch == 2
+		eventually(t, "m3's second epoch committed on hostA", func() bool {
+			return cell.Get(ctx, client.ObjectKeyFromObject(e2), e2) == nil && e2.Status.CommittedEpoch == second
 		})
 		b.waitFDB(t, "m3's MAC at hostA again", func(l []string) bool {
 			return containsAny(l, m3.mac+" dev vx-") && containsAny(l, "dst "+a.vtep)
 		})
 		hostIs(t, a, "True")
-		t.Logf("m3's epoch 2 was routed %s after it was bound on hostA, its Fence still standing", time.Since(begin).Round(time.Millisecond))
-		// The Fence goes too: nothing changes, and m3's epoch 1 stays fenced.
-		if err := c.Delete(ctx, fence); err != nil {
+		t.Logf("m3's second epoch was routed %s after it was bound on hostA, its Fence still standing", time.Since(begin).Round(time.Millisecond))
+		// The Fence goes too: nothing changes, and m3's first epoch stays fenced.
+		if err := cell.Delete(ctx, fence); err != nil {
 			t.Fatal(err)
 		}
 		eventually(t, "the Fence gone", func() bool {
-			return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(fence), &runtimev1alpha1.Fence{}))
+			return apierrors.IsNotFound(cell.Get(ctx, client.ObjectKeyFromObject(fence), &runtimev1alpha1.Fence{}))
 		})
 		if !m2.con.ping(t, m5.ip) {
 			t.Fatal("m2 lost m5 after the Fence went")

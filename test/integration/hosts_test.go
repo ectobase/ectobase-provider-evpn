@@ -11,6 +11,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	networkingv1alpha1 "github.com/ectobase/ectobase/api/networking/v1alpha1"
@@ -18,6 +19,7 @@ import (
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
+	"github.com/ectobase/ectobase-provider-evpn/internal/centraltest"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
@@ -25,7 +27,7 @@ func hostIs(t *testing.T, r *runtimev1alpha1.HostProviderStatus, want string) {
 	t.Helper()
 	last := ""
 	eventually(t, r.Spec.HostRef.Name+"'s report "+want, func() bool {
-		if s := central.Readiness(context.Background(), r); s != last {
+		if s := centraltest.Readiness(context.Background(), cell, r); s != last {
 			last = s
 			t.Logf("%s's report: %q", r.Spec.HostRef.Name, s)
 		}
@@ -33,14 +35,18 @@ func hostIs(t *testing.T, r *runtimev1alpha1.HostProviderStatus, want string) {
 	})
 }
 
-// ownGrant is grant of a Machine only this test has, gone when it ends: the
-// controllers of later tests serve every namespace's grants.
+// ownGrant is grant of a Machine only this test has: the controllers of later tests serve
+// every namespace's grants. The test ends with releaseGrants, while its controller and
+// its reflector run: a delegation ends only once no route of it is left. One that failed before
+// only deletes what it has.
 func ownGrant(t *testing.T, ns, machine string) *runtimev1alpha1.NetworkAttachment {
 	t.Helper()
-	na := grant(t, ns, machine, 1, runtimev1alpha1.GrantModeActive)
+	na := grant(t, ns, machine, first, runtimev1alpha1.GrantModeActive)
+	key := types.NamespacedName{Namespace: ns, Name: machine}
 	t.Cleanup(func() {
-		if err := central.Client.Get(context.Background(), client.ObjectKeyFromObject(na), &runtimev1alpha1.NetworkAttachment{}); err == nil {
-			deleteGrant(t, na)
+		if g := delegated[key]; g != nil {
+			_, _ = cell.Delete(context.Background(), na), central.Client.Delete(context.Background(), g)
+			delete(delegated, key)
 		}
 	})
 	return na
@@ -58,10 +64,10 @@ func TestTheReflectorGoes(t *testing.T) {
 	na := ownGrant(t, ns, "reflected")
 	gctx := readyContext(t, na)
 	bind(t, na, "192.0.2.31", gctx.MAC)
-	want := routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.31", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}})
+	want := routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.31", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: first}})
 	waitRoutes(t, run.host, want)
 	eventually(t, "the grant committed", func() bool {
-		return c.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.CommittedEpoch == 1
+		return cell.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.CommittedEpoch == first
 	})
 	bound, idle := hostReport(t, "192.0.2.31"), hostReport(t, "192.0.2.32")
 	hostIs(t, bound, "True")
@@ -80,7 +86,7 @@ func TestTheReflectorGoes(t *testing.T) {
 	hostIs(t, bound, "False/"+runtimev1alpha1.ReasonProviderUnavailable)
 	hostIs(t, idle, "False/"+runtimev1alpha1.ReasonProviderUnavailable)
 	now := &runtimev1alpha1.NetworkAttachment{}
-	must(t, c.Get(ctx, client.ObjectKeyFromObject(na), now))
+	must(t, cell.Get(ctx, client.ObjectKeyFromObject(na), now))
 	if !reflect.DeepEqual(now.Status, na.Status) {
 		t.Errorf("the grant's status changed without a reflector:\n%+v\nwas\n%+v", now.Status, na.Status)
 	}
@@ -95,6 +101,7 @@ func TestTheReflectorGoes(t *testing.T) {
 	if err := statusOf(run); err != nil {
 		t.Fatalf("the controller: %v", err)
 	}
+	releaseGrants(t, ns, []*runtimev1alpha1.NetworkAttachment{na})
 }
 
 // TestAFenceCutsOffOneMachineOfALostHost: the NetworkPlugin's status shows
@@ -112,20 +119,23 @@ func TestAFenceCutsOffOneMachineOfALostHost(t *testing.T) {
 		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilitySubjectFencing)
 	})
 	var want []routes.Route
+	var grants []*runtimev1alpha1.NetworkAttachment
 	for _, machine := range []string{"first", "second"} {
 		na := ownGrant(t, ns, machine)
+		grants = append(grants, na)
 		gctx := readyContext(t, na)
 		bind(t, na, "192.0.2.33", gctx.MAC)
-		want = append(want, routes.Route{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.33", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1})
+		want = append(want, routes.Route{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.33", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: first})
 	}
 	waitRoutes(t, run.host, routes.Fabric(want))
 
 	for i, machine := range []string{"first", "second"} {
-		e := waitFence(t, createFence(t, ns, machine, 1, runtimev1alpha1.FenceReasonHostLost), runtimev1alpha1.FenceEnforcerEnforced)
+		e := waitFence(t, createFence(t, ns, machine, first), runtimev1alpha1.FenceEnforcerEnforced)
 		t.Logf("%s: %s", machine, e.Message)
 		waitRoutes(t, run.host, routes.Fabric(want[i+1:]))
 		hostIs(t, hostReport(t, "192.0.2.33"), "True")
 	}
+	releaseGrants(t, ns, grants)
 }
 
 // TestAProviderRestartDisturbsNothing: while the controller is gone, and
@@ -133,17 +143,17 @@ func TestAFenceCutsOffOneMachineOfALostHost(t *testing.T) {
 // committed grant, and the grant's status stays as it was. The next one
 // commits it again with the same binding. Its Fences are not slower.
 func TestAProviderRestartDisturbsNothing(t *testing.T) {
-	c, ctx := central.Client, context.Background()
+	ctx := context.Background()
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
 	run := runController(t, ns, false)
 	readyNetwork(t, ns, "blue")
 	na := ownGrant(t, ns, "restarted")
 	gctx := readyContext(t, na)
 	bind(t, na, "192.0.2.34", gctx.MAC)
-	want := routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.34", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}})
+	want := routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.34", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: first}})
 	waitRoutes(t, run.host, want)
 	eventually(t, "the grant committed", func() bool {
-		return c.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.CommittedEpoch == 1
+		return cell.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.CommittedEpoch == first
 	})
 	undisturbed := func(when string, d time.Duration) {
 		t.Helper()
@@ -153,7 +163,7 @@ func TestAProviderRestartDisturbsNothing(t *testing.T) {
 			}
 		}
 		now := &runtimev1alpha1.NetworkAttachment{}
-		must(t, c.Get(ctx, client.ObjectKeyFromObject(na), now))
+		must(t, cell.Get(ctx, client.ObjectKeyFromObject(na), now))
 		if !reflect.DeepEqual(now.Status, na.Status) {
 			t.Fatalf("%s the grant's status is\n%+v\nwas\n%+v", when, now.Status, na.Status)
 		}
@@ -168,10 +178,10 @@ func TestAProviderRestartDisturbsNothing(t *testing.T) {
 	// The previous one's route is its own now: a Fence need not wait for it to go
 	// (30 s, --bgp-graceful-restart-time).
 	start := time.Now()
-	waitFence(t, createFence(t, ns, "restarted", 1, runtimev1alpha1.FenceReasonHostLost), runtimev1alpha1.FenceEnforcerEnforced)
+	waitFence(t, createFence(t, ns, "restarted", first), runtimev1alpha1.FenceEnforcerEnforced)
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("a Fence took %v after a restart", took)
 	}
 	waitRoutes(t, run.host, nil)
-	deleteGrant(t, na) // while there is a controller
+	releaseGrants(t, ns, []*runtimev1alpha1.NetworkAttachment{na})
 }

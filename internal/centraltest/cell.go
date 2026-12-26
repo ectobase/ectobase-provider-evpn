@@ -25,7 +25,6 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -36,15 +35,14 @@ import (
 // Cell is a running cell-apiserver, core's, with a CA of its own. Another CA, the
 // providers', vouches for the providers there.
 type Cell struct {
-	Server   string
-	CA       []byte        // its own, PEM
-	Broker   client.Client // the cell's broker
-	Provider string        // a directory with the provider's tls.crt and tls.key
+	Server string
+	CA     []byte        // its own, PEM
+	Broker client.Client // the cell's broker
 }
 
-// StartCell boots the API of cell, with a certificate for the provider that is called
-// enforcer on a Fence. It stops with the test.
-func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer string) *Cell {
+// StartCell boots the API of cell, which takes the providers with a certificate of
+// providerCA (PEM). It stops with the test.
+func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, providerCA []byte) *Cell {
 	t.Helper()
 	etcd := &envtest.Etcd{}
 	if err := etcd.Start(); err != nil {
@@ -55,14 +53,13 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 			t.Error(err)
 		}
 	})
-	own, providers := newAuthority(t, "cell-ca"), newAuthority(t, "provider-ca")
+	own := newAuthority(t, "cell-ca")
 	dir := t.TempDir()
-	serving, broker, provider := filepath.Join(dir, "serving"), filepath.Join(dir, "broker"), filepath.Join(dir, "provider")
+	serving, broker := filepath.Join(dir, "serving"), filepath.Join(dir, "broker")
 	own.issue(t, serving, pkix.Name{CommonName: "ectobase-cell-apiserver"}, x509.ExtKeyUsageServerAuth)
 	own.issue(t, broker, pkix.Name{CommonName: "ectobase:cell-broker", Organization: []string{"ectobase:cell-broker"}}, x509.ExtKeyUsageClientAuth)
-	providers.issue(t, provider, providerSubject(enforcer), x509.ExtKeyUsageClientAuth)
-	for name, ca := range map[string]*authority{"ca.crt": own, "provider-ca.crt": providers} {
-		if err := os.WriteFile(filepath.Join(dir, name), ca.pem, 0o600); err != nil {
+	for name, ca := range map[string][]byte{"ca.crt": own.pem, "provider-ca.crt": providerCA} {
+		if err := os.WriteFile(filepath.Join(dir, name), ca, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -107,7 +104,7 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 		}
 	})
 
-	c := &Cell{Server: "https://" + address, CA: own.pem, Provider: provider}
+	c := &Cell{Server: "https://" + address, CA: own.pem}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(own.pem)
 	probe := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}, DisableKeepAlives: true}}
@@ -138,13 +135,6 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 	return c
 }
 
-// Report has the broker deliver the report of the provider p on a host at address.
-func (c *Cell) Report(ctx context.Context, cell types.UID, p runtimev1alpha1.ProviderReference, address string) (*runtimev1alpha1.HostProviderStatus, error) {
-	r := &runtimev1alpha1.HostProviderStatus{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(cell, "h1-uid", p.Kind, p.UID)},
-		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: runtimev1alpha1.HostReference{Name: "h1", UID: "h1-uid", Generation: "h1-uid-1"}, ProviderRef: p, Addresses: []string{address}}}
-	return r, c.Broker.Create(ctx, r)
-}
-
 // authority is a certificate authority.
 type authority struct {
 	cert *x509.Certificate
@@ -169,17 +159,6 @@ func newAuthority(t *testing.T, name string) *authority {
 	}
 	a.pem = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	return a
-}
-
-// ProviderCertificate puts a certificate of the provider enforcer for the cells into dir. It
-// is of a CA that no cell knows.
-func ProviderCertificate(t *testing.T, dir, enforcer string) {
-	t.Helper()
-	newAuthority(t, "providers").issue(t, dir, providerSubject(enforcer), x509.ExtKeyUsageClientAuth)
-}
-
-func providerSubject(enforcer string) pkix.Name {
-	return pkix.Name{CommonName: "system:provider:" + enforcer, Organization: []string{"ectobase:cell-providers"}}
 }
 
 // issue puts a certificate for subject, valid at 127.0.0.1, into dir as a Secret has it.

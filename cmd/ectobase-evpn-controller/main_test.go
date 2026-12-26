@@ -286,11 +286,13 @@ func TestRegisterKeepsThePlugin(t *testing.T) {
 // providers, under core's admission of provider Leases), leader election in --namespace,
 // and a reflector that wants passwords (the originators' for the
 // controller, the clients' for the host) and GTSM: a Network gets its VNI,
-// the NetworkPlugin's status shows subject-fencing; a grant is prepared and,
-// once bound, its route reaches a host through the reflector; the host is
-// reported ready; a Fence is enforced and leaves no route, and the host stays
-// ready; the deleted grant releases its lease. It keeps the cells it knows in its
-// ConfigMap: none at first, and then one that it serves with its certificate of the providers' CA.
+// the NetworkPlugin's status shows subject-fencing; a Machine is delegated to a cell and, once
+// its run there is bound, its route reaches a host through the reflector; the host is
+// reported ready, in central and in the cell; the cell's Fence is enforced and leaves no route,
+// and the host stays ready; central's Fence ends the delegation, and the deleted grant releases its
+// lease. It keeps the cells it knows in its ConfigMap: none at first, then the one that runs the
+// Machine, then another, of core's cell-apiserver, that it serves with its certificate of the
+// providers' CA.
 func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	cen := startCentral(t)
 	c, ctx := cen.Client, context.Background()
@@ -322,16 +324,24 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	probeAddr := probeLis.Addr().String()
 	must(t, probeLis.Close())
 
+	// Two cells: one that runs a Machine, and later one with core's own API.
+	site, err := cen.StartSite(ctx, "192.0.2.0/24")
+	must(t, err)
+	t.Cleanup(func() {
+		if err := site.Stop(); err != nil {
+			t.Errorf("stopping the cell: %v", err)
+		}
+	})
 	direct := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{Name: "cell-direct"}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{"203.0.113.0/24"}}}
 	must(t, c.Create(ctx, direct))
-	inCell := centraltest.StartCell(t, runtimev1alpha1.CellObjectReference{Name: direct.Name, UID: direct.UID}, "evpn.ectobase.dev")
+	inCell := centraltest.StartCell(t, runtimev1alpha1.CellObjectReference{Name: direct.Name, UID: direct.UID}, site.ProviderCA)
 
 	dir := shorttmp.Dir(t, "ctl") // unix socket paths are short
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig(t, cen, "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID), "--namespace=" + ns, "--vni-range=2000-2099",
 		"--router-id=" + local, "--bgp-local-address=" + local, "--rr=" + rrAddr, "--bgp-password-file=" + pw, "--ttl-security-hops=1",
 		"--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"), "--resync-interval=1s", "--collect-interval=1s",
 		"--health-probe-bind-address=" + probeAddr,
-		"--cell-certificate-dir=" + inCell.Provider, "--known-cells=" + t.TempDir(), "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells"})
+		"--cell-certificate-dir=" + site.Provider, "--known-cells=" + t.TempDir(), "--known-cells-configmap=ectobase-providers/ectobase-evpn-known-cells"})
 	must(t, err)
 	runCtx, cancel := context.WithCancel(ctx)
 	// done is closed when run returned; runErr is what it returned.
@@ -386,44 +396,66 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		}
 	}
 
-	instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", centraltest.CellA())
-	must(t, err)
-	plugin, err := cen.PluginRef(ctx)
-	must(t, err)
-	na := &runtimev1alpha1.NetworkAttachment{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1.eth0", Labels: map[string]string{
-			runtimev1alpha1.LabelProvider: "evpn.ectobase.dev", runtimev1alpha1.LabelMachine: "web",
-			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelEpoch: "1",
-		}},
-		Spec: runtimev1alpha1.NetworkAttachmentSpec{
-			ClassName: "evpn", PluginRef: plugin, InstanceName: "web.e1", InstanceUID: instance, Interface: "eth0", Epoch: 1, Mode: runtimev1alpha1.GrantModeActive,
-			BackendRef: &runtimev1alpha1.TypedObjectReference{APIGroup: evpnv1alpha1.Group, Kind: evpnv1alpha1.KindNetwork, Name: "blue"},
-			CellRef:    centraltest.CellA(),
-		},
+	// It read the ComputeCells, and kept what it knows of them: neither says yet where it is.
+	known := &corev1.ConfigMap{}
+	knows := func(what string, cond func(cells string) bool) {
+		t.Helper()
+		eventually(t, "the known cells: "+what, func() bool {
+			running()
+			return c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.ProviderNamespace, Name: "ectobase-evpn-known-cells"}, known) == nil && cond(known.Data[providercell.KnownCellsKey])
+		})
 	}
-	must(t, c.Create(ctx, na))
-	eventually(t, "the grant Ready", func() bool {
+	knows("none", func(cells string) bool { return cells == "cells: []\n" })
+	must(t, site.Publish(ctx))
+	knows("the first", func(cells string) bool { return strings.Contains(cells, string(site.Cell.UID)) })
+
+	// Central delegates a Machine to the cell.
+	web, err := cen.CreateMachine(ctx, ns, "web", "blue")
+	must(t, err)
+	grant, err := site.Delegate(ctx, web, 5)
+	must(t, err)
+	eventually(t, "the grant Delegated", func() bool {
 		running()
-		return c.Get(ctx, client.ObjectKeyFromObject(na), na) == nil && na.Status.Phase == runtimev1alpha1.GrantPhaseReady
+		ok, err := site.Deliver(ctx, grant)
+		must(t, err)
+		return ok
 	})
-	gctx, err := evpncontext.Decode(na.Status.Context)
+	gctx, err := evpncontext.Decode(grant.Status.Context)
 	must(t, err)
 	if gctx.IP != "10.10.0.2" || gctx.VNI < 2000 || gctx.VNI > 2099 || gctx.MTU != 1450 {
 		t.Fatalf("context %+v", gctx)
 	}
+	plugin, err := cen.PluginRef(ctx)
+	must(t, err)
 	eventually(t, "the NetworkPlugin's status to show subject-fencing", func() bool {
 		running()
 		p := &networkingv1alpha1.NetworkPlugin{}
 		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilitySubjectFencing)
 	})
-	report, err := cen.Report(ctx, "h1", "192.0.2.1")
+	// Host h1 is ready in both APIs: in central, by the controller's RBAC there, and in the cell.
+	inCentral, err := cen.Report(ctx, c, site.Cell, "h1", "192.0.2.1")
 	must(t, err)
-	eventually(t, "host h1 ready", func() bool { running(); return cen.Readiness(ctx, report) == "True" })
-	if p := report.Status.ExclusionGuarantee; p != runtimev1alpha1.ExclusionProvided {
-		t.Fatalf("exclusion guarantee %q", p)
+	inSite, err := cen.Report(ctx, site, site.Cell, "h1", "192.0.2.1")
+	must(t, err)
+	hostReady := func(when string) {
+		t.Helper()
+		eventually(t, "host h1 ready "+when, func() bool {
+			running()
+			return centraltest.Readiness(ctx, c, inCentral) == "True" && centraltest.Readiness(ctx, site, inSite) == "True"
+		})
 	}
-	must(t, cen.Bind(ctx, na, "h1", evpncontext.Binding{VTEP: netip.MustParseAddr("192.0.2.1"), MAC: gctx.MAC}.Encode()))
-	want := routes.Sorted(routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.1", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 1}}))
+	hostReady("at first")
+	for _, r := range []*runtimev1alpha1.HostProviderStatus{inCentral, inSite} {
+		if p := r.Status.ExclusionGuarantee; p != runtimev1alpha1.ExclusionProvided {
+			t.Fatalf("exclusion guarantee %q", p)
+		}
+	}
+
+	// The cell runs the Machine there.
+	na, err := site.Run(ctx, grant, 6, runtimev1alpha1.GrantModeActive)
+	must(t, err)
+	must(t, site.Bind(ctx, na, "h1", evpncontext.Binding{VTEP: netip.MustParseAddr("192.0.2.1"), MAC: gctx.MAC}.Encode()))
+	want := routes.Sorted(routes.Fabric([]routes.Route{{Kind: routes.MACIP, VNI: gctx.VNI, Node: "192.0.2.1", MAC: gctx.MAC, IP: gctx.IP, LocalPref: routes.PrefActive, Epoch: 6}}))
 	var got []routes.Route
 	eventually(t, "the grant's routes at the host", func() bool {
 		running()
@@ -431,65 +463,67 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		return reflect.DeepEqual(got, want)
 	})
 
-	// The host is lost: the Fence of epoch 1.
-	f := &runtimev1alpha1.Fence{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web.e1", Labels: map[string]string{
-			runtimev1alpha1.LabelMachineUID: "m-web", runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelEpoch: "1"}},
-		Spec: runtimev1alpha1.FenceSpec{
-			MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: 1, Reason: runtimev1alpha1.FenceReasonHostLost,
-			Network: &runtimev1alpha1.FenceNetwork{MachineUID: "m-web", UpToEpoch: 1, Interfaces: []string{"eth0"},
-				Plugins: []runtimev1alpha1.FenceNetworkPlugin{{Plugin: "evpn.ectobase.dev", Interfaces: []string{"eth0"}}}},
-			Enforcers: []string{"evpn.ectobase.dev"},
-		},
+	enforced := func(at client.Client, f *runtimev1alpha1.Fence) {
+		t.Helper()
+		eventually(t, "the Fence "+f.Name+" Enforced by evpn", func() bool {
+			running()
+			return at.Get(ctx, client.ObjectKeyFromObject(f), f) == nil && runtimev1alpha1.Enforced(f, plugin.Name)
+		})
 	}
-	must(t, c.Create(ctx, f))
-	eventually(t, "the Fence Enforced by evpn", func() bool {
-		running()
-		if c.Get(ctx, client.ObjectKeyFromObject(f), f) != nil {
-			return false
-		}
-		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
-		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
-	})
+	// The host is lost: the cell fences the run.
+	f, err := site.Fence(ctx, grant, 6)
+	must(t, err)
+	enforced(site, f)
 	eventually(t, "no route after the Fence", func() bool {
 		got, err := host.Routes(ctx)
 		return err == nil && len(got) == 0
 	})
 
-	must(t, c.Delete(ctx, na))
+	// The Machine goes, and an operator has central take it from the cell: central's Fence, of
+	// the whole delegation, is enforced with the controller's RBAC there.
+	must(t, c.Delete(ctx, web))
+	whole := &runtimev1alpha1.Fence{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: grant.Spec.InstanceName, Labels: map[string]string{
+			runtimev1alpha1.LabelMachineUID: string(web.UID), runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelEpoch: "5"}},
+		Spec: *f.Spec.DeepCopy(),
+	}
+	whole.Spec.Epoch, whole.Spec.Reason, whole.Spec.HostExclusionRequired = grant.Spec.Epoch, runtimev1alpha1.FenceReasonManual, false
+	whole.Spec.DelegatedUpToEpoch, whole.Spec.Network.UpToEpoch = grant.Spec.Delegation.UpToEpoch, grant.Spec.Delegation.UpToEpoch
+	must(t, c.Create(ctx, whole))
+	enforced(c, whole)
+	must(t, site.Delete(ctx, na))
+	must(t, c.Delete(ctx, grant))
 	eventually(t, "the lease released", func() bool {
 		running()
 		var leases evpnv1alpha1.NetworkLeaseList
 		return c.List(ctx, &leases, client.InNamespace(ns)) == nil && len(leases.Items) == 0
 	})
-	// Its Machine is gone (it never existed) and its attachment withdrawn: the
+	// Its Machine is gone and its delegation over: the
 	// backend deletes its FabricSubject.
 	eventually(t, "the FabricSubject of the gone Machine deleted", func() bool {
 		running()
 		var subjects evpnv1alpha1.FabricSubjectList
 		return c.List(ctx, &subjects, client.InNamespace(ns)) == nil && len(subjects.Items) == 0
 	})
-	eventually(t, "host h1 ready still", func() bool { running(); return cen.Readiness(ctx, report) == "True" })
+	hostReady("still")
 	// The leader held the Lease in --namespace.
 	lease := &coordinationv1.Lease{}
 	must(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: controller.LeaderElectionID}, lease))
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" {
 		t.Fatalf("the leader-election Lease has no holder: %+v", lease.Spec)
 	}
-	// It read the ComputeCells, and kept what it knows of them: none is served.
-	known := &corev1.ConfigMap{}
-	must(t, c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.ProviderNamespace, Name: "ectobase-evpn-known-cells"}, known))
-	if got := known.Data[providercell.KnownCellsKey]; got != "cells: []\n" {
-		t.Errorf("the known cells %q", got)
-	}
-	// A cell comes, and its API takes the provider by its certificate of the providers' CA.
+	// Another cell comes, core's cell-apiserver, which takes the provider by its certificate of
+	// the providers' CA.
 	direct.Status.Endpoint = &computev1alpha1.CellEndpoint{Server: inCell.Server, CABundle: inCell.CA}
 	must(t, c.Status().Update(ctx, direct))
-	there, err := inCell.Report(ctx, direct.UID, runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderNetworkPlugin, Name: plugin.Name, UID: plugin.UID}, "203.0.113.1")
+	knows("both", func(cells string) bool {
+		return strings.Contains(cells, string(site.Cell.UID)) && strings.Contains(cells, string(direct.UID))
+	})
+	there, err := cen.Report(ctx, inCell.Broker, runtimev1alpha1.CellObjectReference{Name: direct.Name, UID: direct.UID}, "h1", "203.0.113.1")
 	must(t, err)
-	eventually(t, "the host of the cell ready", func() bool {
+	eventually(t, "the host of the other cell ready", func() bool {
 		running()
-		return inCell.Broker.Get(ctx, client.ObjectKeyFromObject(there), there) == nil && meta.IsStatusConditionTrue(there.Status.Conditions, runtimev1alpha1.ConditionProviderReady)
+		return centraltest.Readiness(ctx, inCell.Broker, there) == "True"
 	})
 	// The networkprovider renewed its provider Lease in
 	// --provider-lease-namespace, as this replica.

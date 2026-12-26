@@ -147,14 +147,14 @@ Core and its `eri` module come from the Go module proxy at the commit
     and network namespace (`unshare -rn`);
   - the API, controller and backend tests run against envtest (the CRDs,
     plus core's aggregated apiserver for the controller and the
-    integration test);
+    integration test, which have a cell with an API server of its own too);
   - core's NetworkRuntime and NetworkPlugin conformance suites run against
     the backend and the agent.
 - **`make test-vm`** runs the end-to-end test in NixOS VMs. It needs
   `/dev/kvm` with nested virtualization, and the sibling checkouts
   `../ectobase` and `../ectobase-provider-cloud-hypervisor`.
-  - One VM runs the route reflector (as the example unit) and central
-    in-process, with the controller binary running under the example RBAC.
+  - One VM runs the route reflector (as the example unit), central and the
+    API of the hosts' cell in-process, with the controller binary running under the example RBAC.
   - Two hosts run cloud-hypervisor, provider-cloud-hypervisor and the
     agent (as the example unit), with br_netfilter calling iptables for
     every bridge and a masquerade rule for the tenants, as on Kubernetes

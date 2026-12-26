@@ -215,7 +215,7 @@ func (o *outage) controller(t *testing.T, i int, cfg *rest.Config) *logBuffer {
 	t.Helper()
 	log, dir := &logBuffer{stopped: make(chan struct{}, 1)}, t.TempDir()
 	opts := controller.Options{
-		Config: cfg, Cells: noCells(t), VNIs: controller.VNIRange{First: 1000, Last: 1099}, Namespace: o.ns, RuntimeEndpoint: "unix://" + dir + "/rt.sock",
+		Config: cfg, Cells: theCell(t), VNIs: controller.VNIRange{First: 1000, Last: 1099}, Namespace: o.ns, RuntimeEndpoint: "unix://" + dir + "/rt.sock",
 		Speaker:       speaker.Config{RouterID: o.locals[i], LocalAddress: o.locals[i], RRs: o.rrs, GracefulRestartTime: o.kept},
 		LeaseDuration: outageLease, ResyncInterval: time.Second, Log: slog.New(slog.NewTextHandler(log, nil)),
 	}
@@ -260,7 +260,7 @@ func (o *outage) controller(t *testing.T, i int, cfg *rest.Config) *logBuffer {
 // add gives the fabric another VM.
 func (o *outage) add(t *testing.T, name string) {
 	t.Helper()
-	na := grant(t, o.ns, name, 1, runtimev1alpha1.GrantModeActive)
+	na := grant(t, o.ns, name, first, runtimev1alpha1.GrantModeActive)
 	o.grants = append(o.grants, na)
 	x := readyContext(t, na)
 	bind(t, na, "192.0.2.1", x.MAC)
@@ -294,7 +294,7 @@ func (o *outage) keepsUntil(t *testing.T, what string, within time.Duration, don
 	}
 }
 
-// TestAnAPIOutage: the API server with the leader-election Lease is away for much
+// TestAnAPIOutage: the API server under central, with the leader-election Lease, is away for much
 // longer than the Lease and the graceful-restart time, while every reflector, host
 // and controller process is healthy. The hosts lose no entry, and once the API is
 // back the fabric changes again: with one replica, the frozen leader leads again.
@@ -349,7 +349,8 @@ func TestAnAPIOutage(t *testing.T) {
 	}
 }
 
-// TestATakeoverFromAFrozenLeader: only the leader is cut off from the API server.
+// TestATakeoverFromAFrozenLeader: only the leader is cut off from the API server under
+// central. Both reach the cell.
 // It freezes, another replica takes over and fences a VM. While the frozen one's
 // routes are at the reflectors, the Fence is not enforced; the frozen one sees the
 // new leader's routes and lets go. The other VMs' entries stay throughout.
@@ -371,11 +372,10 @@ func TestATakeoverFromAFrozenLeader(t *testing.T) {
 	}
 	fenced := o.macs[0]
 	delete(o.want, fenced)
-	f := createFence(t, o.ns, "over-0", 1, runtimev1alpha1.FenceReasonHostLost, "192.0.2.1")
+	f := createFence(t, o.ns, "over-0", first, "192.0.2.1")
 	started := time.Now()
 	o.keepsUntil(t, "the Fence", 60*time.Second, func() bool {
-		must(t, central.Client.Get(t.Context(), client.ObjectKeyFromObject(f), f))
-		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
+		e := fenceEntry(t, f)
 		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 	})
 	if !old.has("a route reflector has the routes of another controller") {
@@ -492,9 +492,10 @@ func TestALeaderWithoutTheEctobaseAPI(t *testing.T) {
 	}
 }
 
-// TestAFenceWithoutTheEctobaseAPI: a Fence that no networkprovider has seen
-// is enforced once one runs again, and not before. What it withdrew stays withdrawn
-// when the next leader, again without the ectobase API, announces the fabric from
+// TestAFenceWithoutTheEctobaseAPI: a cell's Fence that no networkprovider has seen, as
+// the cell's API is away too when the leader begins, is enforced once the cell is back, and not
+// before. Central's ectobase API is not needed for it. What it withdrew stays withdrawn when the
+// next leader, again without the ectobase API, announces the fabric from
 // its state; the other VMs keep their entries throughout.
 func TestAFenceWithoutTheEctobaseAPI(t *testing.T) {
 	o := newOutage(t, 1)
@@ -507,30 +508,30 @@ func TestAFenceWithoutTheEctobaseAPI(t *testing.T) {
 	o.reaches(t)
 
 	c.stop()
-	f := createFence(t, o.ns, "meanwhile-0", 1, runtimev1alpha1.FenceReasonHostLost, "192.0.2.1")
+	f := createFence(t, o.ns, "meanwhile-0", first, "192.0.2.1")
 	back := ectobaseAPI(t)
+	cell.Link.Cut(true)
+	t.Cleanup(func() { cell.Link.Cut(false) })
 	c.start()
 	led := time.Now()
 	// Nobody has read the Fence: the whole fabric is announced, as it was.
-	o.keepsUntil(t, "a leader without the ectobase API", time.Minute, func() bool { return c.has("leaderToken=2") })
+	o.keepsUntil(t, "a leader without the ectobase API and the cell", time.Minute, func() bool { return c.has("leaderToken=2") })
 	o.keepsUntil(t, "the old copies' end", time.Minute, func() bool { return time.Since(led) > time.Duration(o.kept+5)*time.Second })
 
-	back()
-	must(t, central.Client.Get(t.Context(), client.ObjectKeyFromObject(f), f))
-	if e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev"); e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced && o.have()[o.macs[0]] != "" {
-		t.Fatal("the Fence passes for enforced, and the host has the fenced VM's entry")
+	if e := fenceEntry(t, f); e != nil {
+		t.Fatalf("the Fence has the entry %+v, and nobody could read it", e)
 	}
+
+	cell.Link.Cut(false)
 	fenced := o.macs[0]
 	delete(o.want, fenced)
 	o.keepsUntil(t, "the Fence", time.Minute, func() bool {
-		must(t, central.Client.Get(t.Context(), client.ObjectKeyFromObject(f), f))
-		e := runtimev1alpha1.EnforcerStatus(f, "evpn.ectobase.dev")
+		e := fenceEntry(t, f)
 		return e != nil && e.Phase == runtimev1alpha1.FenceEnforcerEnforced
 	})
 	o.reaches(t)
 
 	c.stop()
-	back = ectobaseAPI(t)
 	c.start()
 	led = time.Now()
 	o.keepsUntil(t, "the next leader, and the old copies' end", 2*time.Minute, func() bool {
