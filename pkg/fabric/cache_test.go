@@ -19,12 +19,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
-
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
-	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
 // subjectCache starts an informer cache of ns's FabricSubjects until the
@@ -78,7 +74,9 @@ func TestResyncReadsTheCache(t *testing.T) {
 	b, err := New(context.Background(), Config{Store: store, Originator: rec})
 	must(t, err)
 	const n = 20
+	scaledHosts(t, b)
 	for i := range n {
+		must(t, scaled(i).give(b))
 		must(t, scaleCommit(b, i))
 	}
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
@@ -99,14 +97,10 @@ func TestResyncReadsTheCache(t *testing.T) {
 	}
 
 	// The deposed leader creates a subject.
-	foreign := &Subject{MachineID: "foreign", Interface: "eth0"}
-	_, err = ow.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: "f1", Subject: &corev1alpha1.NetworkSubject{MachineId: foreign.MachineID, Interface: "eth0"},
-		Epoch: 1, Mode: active, Context: gctxOf("02:ec:00:00:00:99"), Binding: bindingOf(nodeB, "02:ec:00:00:00:99"),
-	})
-	must(t, err)
-	want := route(nodeB, 1, routes.PrefActive)
-	want.MAC = "02:ec:00:00:00:99"
+	foreign := runs("foreign", "99")
+	given(t, ow, foreign)
+	must(t, foreign.commit(ow, 11, hostB, nodeB))
+	want := foreign.route(11, nodeB)
 	for deadline := time.Now().Add(10 * time.Second); !slices.Contains(rec.routes(), want); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the foreign subject was never adopted: %+v", rec.routes())
@@ -114,7 +108,7 @@ func TestResyncReadsTheCache(t *testing.T) {
 		b.resync(context.Background())
 	}
 	obj := &evpnv1alpha1.FabricSubject{}
-	must(t, direct.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: ObjectName(foreign.Key())}, obj))
+	must(t, direct.Get(context.Background(), client.ObjectKey{Namespace: ns, Name: ObjectName("foreign/eth0")}, obj))
 	if obj.Spec.LeaderToken != 2 {
 		t.Fatalf("the adopted subject has token %d, want 2", obj.Spec.LeaderToken)
 	}
@@ -135,12 +129,14 @@ func TestAnUndecodableSubjectStopsNothing(t *testing.T) {
 	rec := &recorder{}
 	b, err := New(context.Background(), Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 1}, Originator: rec})
 	must(t, err)
+	scaledHosts(t, b)
+	must(t, scaled(7).give(b))
 	must(t, scaleCommit(b, 7))
 	b.resync(context.Background())
 	if len(rec.routes()) != 2 {
 		t.Fatalf("routes %+v, want the good subject's and its IMET", rec.routes())
 	}
-	if err := commit(b, "a1", 1, active, nodeA); status.Code(err) != codes.Unavailable {
+	if err := commit(b, 11, active, nodeA); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Commit of the undecodable subject: %v, want Unavailable", err)
 	}
 }

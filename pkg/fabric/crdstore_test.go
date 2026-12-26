@@ -17,8 +17,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
-
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
@@ -53,24 +51,28 @@ func TestCRDStoreAmbiguousWrite(t *testing.T) {
 	must(t, err)
 
 	lose.Store(true)
-	if err := commit(b, "a1", 1, active, nodeA); status.Code(err) != codes.Unavailable {
-		t.Fatalf("Commit whose create was lost: %v, want Unavailable", err)
+	if err := m1InA.give(b); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Delegate whose create was lost: %v, want Unavailable", err)
 	}
 	lose.Store(false)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
-
-	fence := &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"}
+	given(t, b, m1InA)
 	lose.Store(true)
-	if _, err := b.Fence(context.Background(), fence); status.Code(err) != codes.Unavailable {
+	if err := commit(b, 11, active, nodeA); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Commit whose update was lost: %v, want Unavailable", err)
+	}
+	lose.Store(false)
+	must(t, commit(b, 11, active, nodeA))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
+
+	lose.Store(true)
+	if err := m1InA.fence(b, 11); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Fence whose update was lost: %v, want Unavailable", err)
 	}
 	lose.Store(false)
 	expectRoutes(t, rec)
-	_, err = b.Fence(context.Background(), fence)
-	must(t, err)
-	must(t, commit(b, "a3", 3, active, nodeB))
-	expectRoutes(t, rec, route(nodeB, 3, routes.PrefActive))
+	must(t, m1InA.fence(b, 11))
+	must(t, commit(b, 13, active, nodeB))
+	expectRoutes(t, rec, route(nodeB, 13, routes.PrefActive))
 }
 
 // TestADeposedLeaderCannotWrite: once the next leader (a higher leader
@@ -82,22 +84,22 @@ func TestADeposedLeaderCannotWrite(t *testing.T) {
 	oldRec, newRec := &recorder{}, &recorder{}
 	old, err := New(context.Background(), Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 1}, Originator: oldRec})
 	must(t, err)
-	must(t, commit(old, "a1", 1, active, nodeA))
+	given(t, old, m1InA)
+	must(t, commit(old, 11, active, nodeA))
 	next, err := New(context.Background(), Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 2}, Originator: newRec})
 	must(t, err)
-	_, err = next.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
-	must(t, err)
+	must(t, m1InA.fence(next, 11))
 	expectRoutes(t, newRec)
-	if err := commit(old, "a2", 2, target, nodeB); status.Code(err) != codes.Unavailable {
+	if err := commit(old, 12, target, nodeB); status.Code(err) != codes.Unavailable {
 		t.Fatalf("the deposed leader's Commit: %v, want Unavailable", err)
 	}
 	expectRoutes(t, oldRec)
-	if err := commit(old, "a2", 2, target, nodeB); status.Code(err) != codes.Unavailable {
+	if err := commit(old, 12, target, nodeB); status.Code(err) != codes.Unavailable {
 		t.Fatalf("the deposed leader's retried Commit: %v, want Unavailable", err)
 	}
 	stored, err := (&CRDStore{Client: c, Namespace: ns}).Get(context.Background(), "m1/eth0")
 	must(t, err)
-	if _, ok := stored.Attachments["a2"]; ok || stored.Tracker.FencedUpTo != 1 {
+	if _, ok := stored.Attachments[m1InA.id(12)]; ok || stored.Tracker.FencedUpTo != 11 {
 		t.Fatalf("stored %+v: the deposed leader wrote", stored)
 	}
 }
@@ -114,15 +116,16 @@ func TestANewLeaderStampsEverySubjectBeforeItServes(t *testing.T) {
 	oldRec, newRec := &recorder{}, &recorder{}
 	old, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 1}, Originator: oldRec})
 	must(t, err)
-	must(t, commit(old, "a1", 1, active, nodeA))
+	given(t, old, m1InA)
+	must(t, commit(old, 11, active, nodeA))
 	next, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 2}, Originator: newRec})
 	must(t, err)
-	expectRoutes(t, newRec, route(nodeA, 1, routes.PrefActive))
+	expectRoutes(t, newRec, route(nodeA, 11, routes.PrefActive))
 
-	_, fenceErr := old.Fence(ctx, &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	fenceErr := m1InA.fence(old, 11)
 	stored, err := (&CRDStore{Client: c, Namespace: ns}).Get(ctx, "m1/eth0")
 	must(t, err)
-	if fenced := stored.Tracker.FencedUpTo >= 1; fenced && len(next.Routes()) > 0 {
+	if fenced := stored.Tracker.FencedUpTo >= 11; fenced && len(next.Routes()) > 0 {
 		t.Errorf("the store has the subject fenced, the new leader announces %+v", next.Routes())
 	}
 	if status.Code(fenceErr) != codes.Unavailable {
@@ -154,8 +157,9 @@ func TestRunAdoptsAnotherWritersSubjects(t *testing.T) {
 	next, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 2}, Originator: newRec, ResyncInterval: 50 * time.Millisecond})
 	must(t, err)
 	go next.Run(ctx)
-	must(t, commit(old, "a1", 1, active, nodeA))
-	for deadline := time.Now().Add(10 * time.Second); !slices.Equal(newRec.routes(), routes.Fabric([]routes.Route{route(nodeA, 1, routes.PrefActive)})); time.Sleep(20 * time.Millisecond) {
+	given(t, old, m1InA)
+	must(t, commit(old, 11, active, nodeA))
+	for deadline := time.Now().Add(10 * time.Second); !slices.Equal(newRec.routes(), routes.Fabric([]routes.Route{route(nodeA, 11, routes.PrefActive)})); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the new leader never originated the old leader's subject: %+v", newRec.routes())
 		}
@@ -170,7 +174,7 @@ func TestRunAdoptsAnotherWritersSubjects(t *testing.T) {
 			t.Fatalf("the adopted subject has token %d, want 2", obj.Spec.LeaderToken)
 		}
 	}
-	if _, err := old.Fence(ctx, &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"}); status.Code(err) != codes.Unavailable {
+	if err := m1InA.fence(old, 11); status.Code(err) != codes.Unavailable {
 		t.Fatalf("the deposed leader's Fence of the adopted subject: %v, want Unavailable", err)
 	}
 }
@@ -190,7 +194,8 @@ func TestNextLeaderTokenSurvivesADeletedCounter(t *testing.T) {
 	}
 	old, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 5}, Originator: &recorder{}})
 	must(t, err)
-	must(t, commit(old, "a1", 1, active, nodeA))
+	given(t, old, m1InA)
+	must(t, commit(old, 11, active, nodeA))
 
 	must(t, c.Delete(ctx, &evpnv1alpha1.FabricEpoch{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: evpnv1alpha1.FabricEpochName}}))
 	token, err := NextLeaderToken(ctx, c, ns)
@@ -200,8 +205,7 @@ func TestNextLeaderTokenSurvivesADeletedCounter(t *testing.T) {
 	rec := &recorder{}
 	next, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: token}, Originator: rec})
 	must(t, err)
-	_, err = next.Fence(ctx, &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
-	must(t, err)
+	must(t, m1InA.fence(next, 11))
 	expectRoutes(t, rec)
 	if got, err := NextLeaderToken(ctx, c, ns); err != nil || got != 7 {
 		t.Fatalf("the token after that: %d (%v), want 7", got, err)
@@ -223,7 +227,8 @@ func TestNextLeaderTokenSurvivesARestoredCounter(t *testing.T) {
 	}
 	old, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: 5}, Originator: &recorder{}})
 	must(t, err)
-	must(t, commit(old, "a1", 1, active, nodeA))
+	given(t, old, m1InA)
+	must(t, commit(old, 11, active, nodeA))
 
 	// A restore writes the old object again (the epoch never lowers in
 	// place: the CRD refuses it).
@@ -237,7 +242,6 @@ func TestNextLeaderTokenSurvivesARestoredCounter(t *testing.T) {
 	rec := &recorder{}
 	next, err := New(ctx, Config{Store: &CRDStore{Client: c, Namespace: ns, LeaderToken: token}, Originator: rec})
 	must(t, err)
-	_, err = next.Fence(ctx, &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
-	must(t, err)
+	must(t, m1InA.fence(next, 11))
 	expectRoutes(t, rec)
 }

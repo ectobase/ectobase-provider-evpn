@@ -58,13 +58,14 @@ func expectReason(t *testing.T, r *corev1alpha1.HostReadiness, reason string) {
 // ready; the backend stays ready to be asked, and disturbs no route.
 func TestAssessHostsWithoutAReflector(t *testing.T) {
 	b, _, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
 	rec.down = true
 	for _, r := range assess(t, b, targetOf(hostA, nodeA), targetOf(hostB, nodeB)) {
 		expectReason(t, r, runtimev1alpha1.ReasonProviderUnavailable)
 	}
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
-	must(t, commit(b, "a1", 1, active, nodeA))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
+	must(t, commit(b, 11, active, nodeA))
 	rec.down = false
 	expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], "")
 }
@@ -119,37 +120,36 @@ func TestAssessHostsReportsUnreadableFences(t *testing.T) {
 	}
 }
 
-// TestCommitOnlyOnTheHostsOwnVTEP: a Commit that names its host is refused
+// TestCommitOnlyOnTheHostsOwnVTEP: a Commit is refused
 // when the binding's VTEP is none of that host's addresses, and waits
 // while the host is unknown; neither originates a route. An attachment
 // committed before is not checked again: a restarted backend, which has
 // assessed no host yet, takes it as it is.
 func TestCommitOnlyOnTheHostsOwnVTEP(t *testing.T) {
 	b, st, rec := newBackend(t)
+	must(t, m1InA.give(b))
+	puts := st.puts
 	on := func(b *Backend, h *corev1alpha1.HostIncarnation, node string) error {
-		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-			AttachmentId: "a1", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(node, mac), Host: h})
-		return err
+		return m1InA.commit(b, 11, h, node)
 	}
 	if err := on(b, hostA, nodeA); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Commit on a host not assessed: %v, want Unavailable", err)
 	}
-	assess(t, b, targetOf(hostA, "10.0.0.1", nodeA), targetOf(hostB, nodeB))
+	assessFor(t, b, m1InA.cell, targetOf(hostA, "10.0.0.1", nodeA), targetOf(hostB, nodeB))
 	if err := on(b, hostA, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict || !strings.Contains(err.Error(), nodeB) || !strings.Contains(err.Error(), "10.0.0.1, "+nodeA) {
 		t.Fatalf("Commit on another host's VTEP: %v, want CONFLICT naming it and the host's addresses", err)
 	}
 	expectRoutes(t, rec)
-	if st.puts != 0 {
-		t.Fatalf("%d writes for refused Commits", st.puts)
+	if st.puts != puts {
+		t.Fatalf("%d writes for refused Commits", st.puts-puts)
 	}
 	must(t, on(b, hostA, nodeA))
-	want := route(nodeA, 1, routes.PrefActive)
+	want := route(nodeA, 11, routes.PrefActive)
 	expectRoutes(t, rec, want)
 
-	b, err := New(context.Background(), Config{Store: st, Originator: rec})
-	must(t, err)
+	b = restarted(t, st, rec)
 	must(t, on(b, hostA, nodeA))
-	assess(t, b, targetOf(hostB, nodeB))
+	assessFor(t, b, m1InA.cell, targetOf(hostB, nodeB))
 	must(t, on(b, hostA, nodeA))
 	if !slices.Contains(rec.routes(), want) {
 		t.Fatalf("routes %+v", rec.routes())
@@ -161,13 +161,14 @@ func TestCommitOnlyOnTheHostsOwnVTEP(t *testing.T) {
 // routes it withdrew. With a reflector back, it is OK.
 func TestAFenceNeedsAReflector(t *testing.T) {
 	b, _, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
 	rec.down = true
-	if err := lost(b, subj, 1); status.Code(err) != codes.Unavailable {
+	if err := m1InA.fence(b, 11); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Fence without a reflector: %v, want Unavailable", err)
 	}
 	expectRoutes(t, rec)
 	expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], runtimev1alpha1.ReasonProviderUnavailable)
 	rec.down = false
-	must(t, lost(b, subj, 1))
+	must(t, m1InA.fence(b, 11))
 }

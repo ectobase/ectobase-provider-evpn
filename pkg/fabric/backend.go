@@ -128,8 +128,8 @@ type Backend struct {
 	// unreadable are the FabricSubjects the last read of them could not
 	// decode, by object name: what they fence is unknown.
 	unreadable []string
-	// hosts are the hosts of each caller's last AssessHosts, by its cell_uid
-	// ("": central): one's never stand for another's (checkHost).
+	// hosts are the hosts of the last AssessHosts for each cell, by its cell_uid
+	// ("": central's own): one's never stand for another's (checkHost).
 	hosts map[string]hostTable
 
 	// deposed is closed when the store refused a write for a newer
@@ -603,8 +603,8 @@ func attachmentOf(req *networkruntimev1alpha1.CommitRequest) (evpnv1alpha1.Fabri
 
 // Commit originates an attachment: its MAC/IP route from the VTEP its
 // host's agent plumbed it on, with that MAC (the binding), and the context's
-// VNI and IP, at its epoch. A cell's is held against the hosts that were
-// assessed for that cell (checkHost).
+// VNI and IP, at its epoch. It is a cell's (core.DelegationRef), and is held against
+// the hosts that were assessed for that cell (checkHost).
 func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.CommitRequest) (*networkruntimev1alpha1.CommitResponse, error) {
 	machineID, iface, err := subjectKey(req.GetSubject())
 	if err != nil {
@@ -616,8 +616,8 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 	}
 	want, invalid := attachmentOf(req)
 	c, host := caller{req.GetDelegation()}, req.GetHost()
-	if invalid == nil && c.cell() && (host.GetName() == "" || host.GetUid() == "") {
-		invalid = status.Error(codes.InvalidArgument, "a cell's Commit names its host: a name and a UID")
+	if invalid == nil && (host.GetName() == "" || host.GetUid() == "") {
+		invalid = status.Error(codes.InvalidArgument, "Commit names its host: a name and a UID")
 	}
 	err = b.mutate(ctx, c, machineID, iface, maxCellCommit, func(rec *subject.Record, s *Subject) error {
 		// Whose call it is goes before what is wrong with it.
@@ -639,14 +639,13 @@ func (b *Backend) Commit(ctx context.Context, req *networkruntimev1alpha1.Commit
 			}
 			return nil
 		}
-		if err := b.checkHost(c, host, want.Node); err != nil {
+		if err := b.checkHost(c.ref.GetCellUid(), host, want.Node); err != nil {
 			return err
 		}
 		if other := b.macUser(s.Key(), want); other != "" {
-			if c.cell() {
-				return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface", MACInUse, want.MAC, want.VNI)
-			}
-			return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface (subject %s): give this interface another mac", MACInUse, want.MAC, want.VNI, other)
+			// The other may be another cell's, so its name goes to the log alone.
+			b.cfg.Log.Warn("a mac is in use twice on a VNI", "subject", s.Key(), "other", other, "mac", want.MAC, "vni", want.VNI)
+			return eristatus.Conflict("%s: mac %s is in use on VNI %d by another interface: give this interface another mac", MACInUse, want.MAC, want.VNI)
 		}
 		s.Attachments[id] = want
 		return nil

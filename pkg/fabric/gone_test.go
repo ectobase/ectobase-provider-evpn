@@ -54,7 +54,7 @@ var m1InB = delegated{subject: subj, mac: mac, base: 21, end: 30, assignment: "a
 // prepare gives d beside the delegation of from, for a live move.
 func (d delegated) prepare(b *Backend, from delegated) error {
 	_, err := b.Delegate(context.Background(), &networkruntimev1alpha1.DelegateRequest{Subject: d.subject, Delegation: &corev1alpha1.Delegation{
-		AssignmentUid: d.assignment, CellUid: d.cell, BaseEpoch: d.base, UpToEpoch: d.end, BaseAttachmentId: d.grant(), Context: gctxOf(d.mac),
+		AssignmentUid: d.assignment, CellUid: d.cell, BaseEpoch: d.base, UpToEpoch: d.end, BaseAttachmentId: d.grant(), Context: d.context(),
 		HandoverFromAssignmentUid: from.assignment,
 	}})
 	return err
@@ -63,7 +63,7 @@ func (d delegated) prepare(b *Backend, from delegated) error {
 // commitTarget is commit as a live migration's target.
 func (d delegated) commitTarget(b *Backend, epoch int64, h *corev1alpha1.HostIncarnation, node string) error {
 	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: d.id(epoch), Subject: d.subject, Epoch: epoch,
-		Mode: target, Context: gctxOf(d.mac), Binding: bindingOf(node, d.mac), Host: h, Delegation: d.ref()})
+		Mode: target, Context: d.context(), Binding: bindingOf(node, d.mac), Host: h, Delegation: d.ref()})
 	return err
 }
 
@@ -318,7 +318,7 @@ func TestTheRecordIsJudgedAgainAfterCentral(t *testing.T) {
 // previous leader left at a reflector, however often the Fence is repeated. Nobody
 // withdraws the target any more, and its entry goes with the next epoch.
 func TestCentralsFenceEndsAPreparedTarget(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
 	assessFor(t, b, m1InB.cell, targetOf(hostB, nodeB))
 	must(t, m1InA.give(b))

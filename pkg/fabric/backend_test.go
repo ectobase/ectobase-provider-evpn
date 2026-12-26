@@ -180,11 +180,12 @@ func newBackend(t *testing.T) (*Backend, *countingStore, *recorder) {
 	return b, st, rec
 }
 
-func commit(b *Backend, id string, epoch int64, mode corev1alpha1.GrantMode, node string) error {
-	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: id, Subject: subj, Epoch: epoch, Mode: mode, Context: gctx, Binding: bindingOf(node, mac),
-	})
-	return err
+// commit is m1InA's, on the host at node. given comes before it.
+func commit(b *Backend, epoch int64, mode corev1alpha1.GrantMode, node string) error {
+	if mode == target {
+		return m1InA.commitTarget(b, epoch, hostAt(node), node)
+	}
+	return m1InA.commit(b, epoch, hostAt(node), node)
 }
 
 func route(node string, epoch, pref uint32) routes.Route {
@@ -207,73 +208,75 @@ func must(t *testing.T, err error) {
 
 func TestCommitOriginatesAndIsIdempotent(t *testing.T) {
 	b, st, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
 	puts := st.puts
-	must(t, commit(b, "a1", 1, active, nodeA))
+	must(t, commit(b, 11, active, nodeA))
 	if st.puts != puts {
 		t.Fatalf("a repeated Commit stored the subject again (%d puts, then %d)", puts, st.puts)
 	}
-	err := commit(b, "a1", 1, active, nodeB)
+	err := commit(b, 11, active, nodeB)
 	if eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("Commit from another node: %v, want CONFLICT", err)
 	}
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
 }
 
 func TestMigrationTargetThenPromote(t *testing.T) {
 	b, _, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	must(t, commit(b, "a2", 2, target, nodeB))
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive), route(nodeB, 2, routes.PrefTarget))
-	_, err := b.Promote(context.Background(), &networkruntimev1alpha1.PromoteRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
-	must(t, err)
-	expectRoutes(t, rec, route(nodeB, 2, routes.PrefActive))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	must(t, commit(b, 12, target, nodeB))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive), route(nodeB, 12, routes.PrefTarget))
+	must(t, m1InA.promote(b, 12))
+	expectRoutes(t, rec, route(nodeB, 12, routes.PrefActive))
 	// The superseded source is STALE_EPOCH; the promoted target re-commits
 	// in either mode.
-	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+	if err := commit(b, 11, active, nodeA); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
 		t.Fatalf("the source's Commit after Promote: %v, want STALE_EPOCH", err)
 	}
-	must(t, commit(b, "a2", 2, active, nodeB))
-	must(t, commit(b, "a2", 2, target, nodeB))
+	must(t, commit(b, 12, active, nodeB))
+	must(t, commit(b, 12, target, nodeB))
 }
 
 func TestRollbackWithdrawsTheTarget(t *testing.T) {
 	b, _, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	must(t, commit(b, "a2", 2, target, nodeB))
-	_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
-	must(t, err)
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
-	if err := commit(b, "a2", 2, target, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict {
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	must(t, commit(b, 12, target, nodeB))
+	must(t, m1InA.withdraw(b, 12))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
+	if err := commit(b, 12, target, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("a withdrawn target's Commit: %v, want CONFLICT (tombstone)", err)
 	}
 }
 
 func TestFenceWithdrawsAndRefuses(t *testing.T) {
 	b, _, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
-	must(t, err)
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	must(t, m1InA.fence(b, 11))
 	expectRoutes(t, rec)
-	if err := commit(b, "a1", 1, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
+	if err := commit(b, 11, active, nodeA); eristatus.Reason(err) != eristatus.ReasonFenced {
 		t.Fatalf("Commit at a fenced epoch: %v, want FENCED", err)
 	}
-	must(t, commit(b, "a3", 3, active, nodeB))
-	expectRoutes(t, rec, route(nodeB, 3, routes.PrefActive))
+	must(t, commit(b, 13, active, nodeB))
+	expectRoutes(t, rec, route(nodeB, 13, routes.PrefActive))
 }
 
 func TestStoreFailureChangesNothing(t *testing.T) {
 	b, st, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
 	st.Fail = errors.New("apiserver down")
-	err := commit(b, "a2", 2, target, nodeB)
+	err := commit(b, 12, target, nodeB)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("Commit while the store fails: %v, want Unavailable", err)
 	}
 	st.Fail = nil
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
-	must(t, commit(b, "a2", 2, target, nodeB))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
+	must(t, commit(b, 12, target, nodeB))
 }
 
 func TestWithdrawOfAnUnknownSubjectStoresNothing(t *testing.T) {
@@ -291,13 +294,14 @@ func TestWithdrawOfAnUnknownSubjectStoresNothing(t *testing.T) {
 // same routes before it serves.
 func TestRestartReoriginates(t *testing.T) {
 	b, st, _ := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	must(t, commit(b, "a2", 2, target, nodeB))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	must(t, commit(b, 12, target, nodeB))
 	rec := &recorder{}
-	b2, err := New(context.Background(), Config{Store: st, Originator: rec})
-	must(t, err)
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive), route(nodeB, 2, routes.PrefTarget))
-	if err := commit(b2, "a1", 1, active, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict {
+	b2 := restarted(t, st, rec)
+	knowsHosts(t, b2, m1InA.cell)
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive), route(nodeB, 12, routes.PrefTarget))
+	if err := commit(b2, 11, active, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("after the restart a changed Commit: %v, want CONFLICT", err)
 	}
 }
@@ -307,24 +311,29 @@ func TestRestartReoriginates(t *testing.T) {
 // good, stores nothing and originates no route.
 func TestCommitValidates(t *testing.T) {
 	b, st, rec := newBackend(t)
+	given(t, b, m1InA)
+	puts := st.puts
+	id, own := m1InA.id(11), m1InA.ref()
 	for name, req := range map[string]*networkruntimev1alpha1.CommitRequest{
-		"no subject":   {AttachmentId: "a", Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
-		"no id":        {Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
-		"ipv6 node":    {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf("fd00::1", mac)},
-		"bad mac":      {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, "x")},
-		"another mac":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: bindingOf(nodeA, "02:ec:00:00:00:99")},
-		"no binding":   {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx},
-		"no evpn one":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: gctx, Binding: []byte("\x00\xff")},
-		"bad context":  {AttachmentId: "a", Subject: subj, Epoch: 1, Mode: active, Context: []byte("{}"), Binding: bindingOf(nodeA, mac)},
-		"no mode":      {AttachmentId: "a", Subject: subj, Epoch: 1, Context: gctx, Binding: bindingOf(nodeA, mac)},
-		"epoch > 2^32": {AttachmentId: "a", Subject: subj, Epoch: 1 << 33, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
+		"no subject":  {AttachmentId: id, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
+		"no id":       {Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: gctx, Binding: bindingOf(nodeA, mac)},
+		"ipv6 node":   {AttachmentId: id, Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: gctx, Binding: bindingOf("fd00::1", mac)},
+		"bad mac":     {AttachmentId: id, Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: gctx, Binding: bindingOf(nodeA, "x")},
+		"another mac": {AttachmentId: id, Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: gctx, Binding: bindingOf(nodeA, "02:ec:00:00:00:99")},
+		"no binding":  {AttachmentId: id, Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: gctx},
+		"no evpn one": {AttachmentId: id, Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: gctx, Binding: []byte("\x00\xff")},
+		"bad context": {AttachmentId: id, Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Mode: active, Context: []byte("{}"), Binding: bindingOf(nodeA, mac)},
+		"no mode":     {AttachmentId: id, Subject: subj, Epoch: 11, Host: hostA, Delegation: own, Context: gctx, Binding: bindingOf(nodeA, mac)},
 	} {
 		if _, err := b.Commit(context.Background(), req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("%s: %v, want InvalidArgument", name, err)
 		}
 	}
-	if st.puts != 0 {
-		t.Errorf("%d writes for refused Commits", st.puts)
+	// An epoch that no route can carry is in no range.
+	high := delegated{subject: subjectOf("m2"), mac: mac, base: 1 << 32, end: 1 << 33, assignment: "a-m2", cell: m1InA.cell}
+	refused(t, "a range above 2^32", high.give(b), "", codes.InvalidArgument)
+	if st.puts != puts {
+		t.Errorf("%d writes for refused calls", st.puts-puts)
 	}
 	expectRoutes(t, rec)
 }
@@ -335,12 +344,10 @@ func TestCommitValidates(t *testing.T) {
 // never reported done while its route is still announced.
 func TestARetriedVerbChecksTheSpeaker(t *testing.T) {
 	b, _, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	r := route(nodeA, 1, routes.PrefActive)
-	fence := func() error {
-		_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
-		return err
-	}
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	r := route(nodeA, 11, routes.PrefActive)
+	fence := func() error { return m1InA.fence(b, 11) }
 	rec.stick(r.Key())
 	for i := range 2 {
 		if err := fence(); status.Code(err) != codes.Unavailable {
@@ -351,15 +358,15 @@ func TestARetriedVerbChecksTheSpeaker(t *testing.T) {
 	must(t, fence())
 	expectRoutes(t, rec)
 
-	r3 := route(nodeB, 3, routes.PrefActive)
+	r3 := route(nodeB, 13, routes.PrefActive)
 	rec.stick(r3.Key())
 	for i := range 2 {
-		if err := commit(b, "a3", 3, active, nodeB); status.Code(err) != codes.Unavailable {
+		if err := commit(b, 13, active, nodeB); status.Code(err) != codes.Unavailable {
 			t.Fatalf("Commit #%d while the speaker refuses the route: %v, want Unavailable", i+1, err)
 		}
 	}
 	rec.stick()
-	must(t, commit(b, "a3", 3, active, nodeB))
+	must(t, commit(b, 13, active, nodeB))
 	expectRoutes(t, rec, r3)
 }
 
@@ -369,30 +376,32 @@ func TestARetriedVerbChecksTheSpeaker(t *testing.T) {
 // refused as conflicts with the backend's own write.
 func TestAnAmbiguousPutIsReadBack(t *testing.T) {
 	b, st, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
 	st.Lose = errors.New("timeout")
-	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	err := m1InA.fence(b, 11)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("Fence whose write was lost: %v, want Unavailable", err)
 	}
 	st.Lose = nil
 	expectRoutes(t, rec)
-	_, err = b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
-	must(t, err)
-	must(t, commit(b, "a3", 3, active, nodeB))
-	expectRoutes(t, rec, route(nodeB, 3, routes.PrefActive))
+	must(t, m1InA.fence(b, 11))
+	must(t, commit(b, 13, active, nodeB))
+	expectRoutes(t, rec, route(nodeB, 13, routes.PrefActive))
 
-	// A first Commit (a create) whose write was lost.
-	st.Lose = errors.New("timeout")
-	other := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
-	otherCtx := evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
-	otherReq := &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: other, Epoch: 1, Mode: active, Context: otherCtx, Binding: bindingOf(nodeA, "02:ec:00:00:00:02")}
-	if _, err := b.Commit(context.Background(), otherReq); status.Code(err) != codes.Unavailable {
-		t.Fatalf("Commit whose write was lost: %v, want Unavailable", err)
+	// A Delegate (a create) and a first Commit whose writes were lost.
+	m2 := runs("m2", "02")
+	for _, call := range []func() error{
+		func() error { return m2.give(b) },
+		func() error { return m2.commit(b, 11, hostA, nodeA) },
+	} {
+		st.Lose = errors.New("timeout")
+		if err := call(); status.Code(err) != codes.Unavailable {
+			t.Fatalf("a call whose write was lost: %v, want Unavailable", err)
+		}
+		st.Lose = nil
+		must(t, call())
 	}
-	st.Lose = nil
-	_, err = b.Commit(context.Background(), otherReq)
-	must(t, err)
 }
 
 // TestAnotherWriterIsReadAndTheVerbReapplied: a write by someone else (the
@@ -401,16 +410,15 @@ func TestAnAmbiguousPutIsReadBack(t *testing.T) {
 // the subject read again.
 func TestAnotherWriterIsReadAndTheVerbReapplied(t *testing.T) {
 	b, st, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	other, err := New(context.Background(), Config{Store: st, Originator: &recorder{}})
-	must(t, err)
-	must(t, commit(other, "a2", 2, target, nodeB))
-	_, err = b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a1", Subject: subj, Epoch: 1})
-	must(t, err)
-	expectRoutes(t, rec, route(nodeB, 2, routes.PrefTarget))
-	_, err = b.Promote(context.Background(), &networkruntimev1alpha1.PromoteRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
-	must(t, err)
-	expectRoutes(t, rec, route(nodeB, 2, routes.PrefActive))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	other := restarted(t, st, &recorder{})
+	knowsHosts(t, other, m1InA.cell)
+	must(t, commit(other, 12, target, nodeB))
+	must(t, m1InA.withdraw(b, 11))
+	expectRoutes(t, rec, route(nodeB, 12, routes.PrefTarget))
+	must(t, m1InA.promote(b, 12))
+	expectRoutes(t, rec, route(nodeB, 12, routes.PrefActive))
 }
 
 // TestNoVerbWhileNotLeading (re-review I1): a backend whose process may no
@@ -430,28 +438,25 @@ func TestNoVerbWhileNotLeading(t *testing.T) {
 		return nil
 	}})
 	must(t, err)
-	must(t, commit(b, "a1", 1, active, nodeA))
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
 	leading.Store(false)
 	puts := st.puts
-	if err := commit(b, "a2", 2, target, nodeB); status.Code(err) != codes.Unavailable {
+	if err := commit(b, 12, target, nodeB); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Commit while not leading: %v, want Unavailable", err)
 	}
-	if _, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1}); status.Code(err) != codes.Unavailable {
+	if err := m1InA.fence(b, 11); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Fence while not leading: %v, want Unavailable", err)
 	}
 	if st.puts != puts {
 		t.Fatalf("%d writes while not leading", st.puts-puts)
 	}
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
 
 	// Another writer's subject in the store, which a resync would adopt.
-	writer, err := New(context.Background(), Config{Store: st.MemoryStore, Originator: &recorder{}})
-	must(t, err)
-	_, err = writer.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: "o1", Subject: &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}, Epoch: 1, Mode: active, Binding: bindingOf(nodeB, "02:ec:00:00:00:02"),
-		Context: evpncontext.Context{VNI: 10001, MAC: "02:ec:00:00:00:02", IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode(),
-	})
-	must(t, err)
+	writer, m2 := restarted(t, st.MemoryStore, &recorder{}), runs("m2", "02")
+	given(t, writer, m2)
+	must(t, m2.commit(writer, 11, hostB, nodeB))
 	claims := st.claims.Load()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -465,7 +470,7 @@ func TestNoVerbWhileNotLeading(t *testing.T) {
 	if n := st.claims.Load() - claims; n > 0 {
 		t.Errorf("Run claimed the subjects %d times while not leading", n)
 	}
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
 }
 
 // TestCommitRefusesAMACAnotherSubjectUses (re-review m1): two subjects'
@@ -474,21 +479,18 @@ func TestNoVerbWhileNotLeading(t *testing.T) {
 // VNI, or once the first is withdrawn, it is free.
 func TestCommitRefusesAMACAnotherSubjectUses(t *testing.T) {
 	b, _, rec := newBackend(t)
-	must(t, commit(b, "a1", 1, active, nodeA))
-	commitOther := func(machine, id string, vni uint32) error {
-		c := evpncontext.Context{VNI: vni, MAC: mac, IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
-		_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: id, Subject: &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"},
-			Epoch: 1, Mode: active, Context: c, Binding: bindingOf(nodeB, mac)})
-		return err
-	}
-	if err := commitOther("m2", "o1", 10001); eristatus.Reason(err) != eristatus.ReasonConflict || !strings.HasPrefix(status.Convert(err).Message(), MACInUse+": ") {
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	m2, m3 := runs("m2", "01"), runs("m3", "01")
+	m3.vni = 10002
+	given(t, b, m2, m3)
+	if err := m2.commit(b, 11, hostB, nodeB); eristatus.Reason(err) != eristatus.ReasonConflict || !strings.HasPrefix(status.Convert(err).Message(), MACInUse+": ") {
 		t.Fatalf("Commit of a MAC another subject uses on the VNI: %v, want CONFLICT with a message starting %q (core shows it as BindingConflict)", err, MACInUse+": ")
 	}
-	expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
-	must(t, commitOther("m3", "o3", 10002))
-	_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a1", Subject: subj, Epoch: 1})
-	must(t, err)
-	if err := commitOther("m2", "o1", 10001); err != nil {
+	expectRoutes(t, rec, route(nodeA, 11, routes.PrefActive))
+	must(t, m3.commit(b, 11, hostB, nodeB))
+	must(t, m1InA.withdraw(b, 11))
+	if err := m2.commit(b, 11, hostB, nodeB); err != nil {
 		t.Fatalf("Commit of the MAC once the other subject's attachment was withdrawn: %v", err)
 	}
 }

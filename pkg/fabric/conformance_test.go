@@ -16,7 +16,6 @@ import (
 
 	"github.com/ectobase/ectobase/eri/conformance"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
 	"github.com/ectobase/ectobase-provider-evpn/internal/eritest"
@@ -87,23 +86,8 @@ func TestNetworkRuntimeConformance(t *testing.T) {
 }
 
 // endpoint is the backend's address: a client dialled before a restart reaches the
-// new process. Core asks about every host, with its addresses, before central
-// commits there, and the suite about a cell's hosts only; so central's Commit goes
-// after that question, for a host at the VTEP its binding names.
+// new process.
 type endpoint struct{ grpc.ClientConnInterface }
-
-func (e *endpoint) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
-	if req, ok := args.(*networkruntimev1alpha1.CommitRequest); ok && req.GetDelegation() == nil && req.GetHost() != nil {
-		if at, err := evpncontext.DecodeBinding(req.GetBinding()); err == nil {
-			_, err := networkruntimev1alpha1.NewNetworkRuntimeClient(e.ClientConnInterface).AssessHosts(ctx, &networkruntimev1alpha1.AssessHostsRequest{
-				Hosts: []*corev1alpha1.HostTarget{{Host: req.GetHost(), Addresses: []string{at.VTEP.String()}}}})
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return e.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
-}
 
 // contextOf is a grant context of s's own.
 func contextOf(s *corev1alpha1.NetworkSubject) evpncontext.Context {
@@ -120,8 +104,9 @@ func contextOf(s *corev1alpha1.NetworkSubject) evpncontext.Context {
 func TestRoutesReachTheFabricAndSurviveARestart(t *testing.T) {
 	b, store, host := realBackend(t)
 	ctx := context.Background()
-	must(t, commit(b, "a1", 1, active, nodeA))
-	want := routes.Fabric([]routes.Route{route(nodeA, 1, routes.PrefActive)})
+	given(t, b, m1InA)
+	must(t, commit(b, 11, active, nodeA))
+	want := routes.Fabric([]routes.Route{route(nodeA, 11, routes.PrefActive)})
 	waitRoutes(t, host, want)
 
 	rec := &recorder{}
@@ -131,8 +116,7 @@ func TestRoutesReachTheFabricAndSurviveARestart(t *testing.T) {
 	if !reflect.DeepEqual(rec.routes(), want) {
 		t.Fatalf("restored routes %+v, want %+v", rec.routes(), want)
 	}
-	_, err := b.Withdraw(ctx, &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "a1", Subject: subj, Epoch: 1})
-	must(t, err)
+	must(t, m1InA.withdraw(b, 11))
 	waitRoutes(t, host, nil)
 }
 

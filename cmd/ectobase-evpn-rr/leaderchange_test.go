@@ -37,6 +37,9 @@ func TestAFenceOverALeaderChange(t *testing.T) {
 	rr := startRR(t, addrs[0], first, flags...)
 	startRR(t, addrs[1], first, flags...)
 	store := fabric.NewMemoryStore()
+	hostOf := func(node string) *corev1alpha1.HostIncarnation {
+		return &corev1alpha1.HostIncarnation{Name: node, Uid: "uid-" + node}
+	}
 	lead := func(local string) (*fabric.Backend, *speaker.Speaker) {
 		sp, err := speaker.Start(t.Context(), speaker.Config{RouterID: local, LocalAddress: local, RRs: addrs, HoldTime: 9, KeepaliveInterval: 3,
 			GracefulRestartTime: uint32(kept / time.Second), Restarting: true, OriginateOnly: true})
@@ -51,31 +54,52 @@ func TestAFenceOverALeaderChange(t *testing.T) {
 		if err := sp.Connect(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := b.AssessHosts(t.Context(), &networkruntimev1alpha1.AssessHostsRequest{CellUid: "cell-1", Hosts: []*corev1alpha1.HostTarget{
+			{Host: hostOf("192.0.2.1"), Addresses: []string{"192.0.2.1"}}, {Host: hostOf("192.0.2.3"), Addresses: []string{"192.0.2.3"}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
 		return b, sp
 	}
 	subject := func(i int) *corev1alpha1.NetworkSubject {
 		return &corev1alpha1.NetworkSubject{MachineId: fmt.Sprintf("m%d", i), Interface: "eth0"}
 	}
+	// The VMs are delegated to one cell, for the epochs 2 to 9.
+	ref := func(i int) *corev1alpha1.DelegationRef {
+		return &corev1alpha1.DelegationRef{AssignmentUid: fmt.Sprintf("a%d", i), CellUid: "cell-1"}
+	}
+	context := func(i int) []byte {
+		return evpncontext.Context{Network: "net-1", VNI: vni, MAC: mac(i), IP: macAt(i, "192.0.2.1", 1).IP, PrefixLen: 16, MTU: 1450}.Encode()
+	}
+	delegate := func(b *fabric.Backend, i int) {
+		t.Helper()
+		if _, err := b.Delegate(t.Context(), &networkruntimev1alpha1.DelegateRequest{Subject: subject(i), Delegation: &corev1alpha1.Delegation{
+			AssignmentUid: ref(i).GetAssignmentUid(), CellUid: ref(i).GetCellUid(), BaseEpoch: 1, UpToEpoch: 9, BaseAttachmentId: fmt.Sprintf("m%d", i), Context: context(i),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	commit := func(b *fabric.Backend, i int, node string, epoch int64) {
 		t.Helper()
 		if _, err := b.Commit(t.Context(), &networkruntimev1alpha1.CommitRequest{
 			AttachmentId: fmt.Sprintf("m%d.%d", i, epoch), Subject: subject(i), Epoch: epoch, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE,
-			Context: evpncontext.Context{Network: "net-1", VNI: vni, MAC: mac(i), IP: macAt(i, node, 1).IP, PrefixLen: 16, MTU: 1450}.Encode(),
+			Context: context(i), Host: hostOf(node), Delegation: ref(i),
 			Binding: evpncontext.Binding{VTEP: netip.MustParseAddr(node), MAC: mac(i)}.Encode(),
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	fence := func(b *fabric.Backend, i int) error {
-		_, err := b.Fence(t.Context(), &networkruntimev1alpha1.FenceRequest{Subject: subject(i), UpToEpoch: 1, Reason: "HostLost"})
+		_, err := b.Fence(t.Context(), &networkruntimev1alpha1.FenceRequest{Subject: subject(i), UpToEpoch: 2, Reason: "HostLost", Delegation: ref(i)})
 		return err
 	}
 
 	b, sp := lead(first)
 	var rs []routes.Route
 	for i := range vms {
-		commit(b, i, "192.0.2.1", 1)
-		rs = append(rs, macAt(i, "192.0.2.1", 1))
+		delegate(b, i)
+		commit(b, i, "192.0.2.1", 2)
+		rs = append(rs, macAt(i, "192.0.2.1", 2))
 	}
 	h := startHost(t, 10*time.Millisecond, addrs...)
 	h.reaches(t, rs)
@@ -102,13 +126,13 @@ func TestAFenceOverALeaderChange(t *testing.T) {
 			t.Fatalf("Fence of m%d was OK %v after the old leader went, while a reflector had its route for %v", i, took, kept)
 		}
 	}
-	commit(b, 0, "192.0.2.3", 2)
-	h.has(t, append([]routes.Route{macAt(0, "192.0.2.3", 2)}, rs[2:]...))
+	commit(b, 0, "192.0.2.3", 3)
+	h.has(t, append([]routes.Route{macAt(0, "192.0.2.3", 3)}, rs[2:]...))
 	for _, m := range h.removed() {
 		if m != mac(0) && m != mac(1) {
 			t.Fatalf("the host removed %v, want the fenced VMs' at most", h.removed())
 		}
 	}
 	time.Sleep(3 * time.Second)
-	h.reaches(t, append([]routes.Route{macAt(0, "192.0.2.3", 2)}, rs[2:]...))
+	h.reaches(t, append([]routes.Route{macAt(0, "192.0.2.3", 3)}, rs[2:]...))
 }

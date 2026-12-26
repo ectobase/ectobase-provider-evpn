@@ -66,9 +66,7 @@ func over(st *subject.SubjectState, epoch int64) bool {
 //   - The tombstone of a cell's attachment whose epoch is over, committed or not.
 //   - The epoch of a released migration target that is over.
 //
-// The epochs answer every late call of what is dropped as the entry did, but for
-// one: its id at a new epoch is taken, and was CONFLICT. Core does not send that: an
-// id is that of one grant, and core never changes the epoch of a grant.
+// The epochs answer every late call of what is dropped as the entry did.
 //
 // The tombstone of an attachment that was withdrawn before any Commit stays with
 // the subject: nothing here says of which epoch it was.

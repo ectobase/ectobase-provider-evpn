@@ -23,15 +23,9 @@ import (
 
 	evpnv1alpha1 "github.com/ectobase/ectobase-provider-evpn/api/v1alpha1"
 	"github.com/ectobase/ectobase-provider-evpn/internal/kubetest"
+	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
-
-// newDelegating is a backend whose store counts, for what central delegates.
-func newDelegating(t *testing.T) (*Backend, *countingStore, *recorder) {
-	t.Helper()
-	st, rec := &countingStore{MemoryStore: NewMemoryStore()}, &recorder{}
-	return restarted(t, st, rec), st, rec
-}
 
 // restarted is another process's backend on the same store.
 func restarted(t *testing.T, st Store, rec Originator) *Backend {
@@ -48,10 +42,47 @@ type delegated struct {
 	base, end  int64
 	assignment string
 	cell       string
+	vni        uint32 // 0: 10001
 }
 
 // m1InA is subj, given to cell-a for the epochs 11 to 20.
 var m1InA = delegated{subject: subj, mac: mac, base: 10, end: 20, assignment: "assignment-1", cell: "cell-a"}
+
+// runs is machine's interface, given to cell-a for the epochs 11 to 20. Its MAC ends in
+// tail.
+func runs(machine, tail string) delegated {
+	return delegated{subject: subjectOf(machine), mac: "02:ec:00:00:00:" + tail, base: 10, end: 20, assignment: "a-" + machine, cell: m1InA.cell}
+}
+
+// given has central delegate ds, and tells b the hosts of their cells.
+func given(t *testing.T, b *Backend, ds ...delegated) {
+	t.Helper()
+	for _, d := range ds {
+		must(t, d.give(b))
+		knowsHosts(t, b, d.cell)
+	}
+}
+
+// knowsHosts tells b that hostA, at nodeA, and hostB, at nodeB, are cell's.
+func knowsHosts(t *testing.T, b *Backend, cell string) {
+	t.Helper()
+	assessFor(t, b, cell, targetOf(hostA, nodeA), targetOf(hostB, nodeB))
+}
+
+// hostAt is the host at node.
+func hostAt(node string) *corev1alpha1.HostIncarnation {
+	if node == nodeB {
+		return hostB
+	}
+	return hostA
+}
+
+func (d delegated) context() []byte {
+	if d.vni == 0 {
+		return gctxOf(d.mac)
+	}
+	return evpncontext.Context{VNI: d.vni, MAC: d.mac, IP: "10.10.0.2", PrefixLen: 24, MTU: 1450}.Encode()
+}
 
 func (d delegated) grant() string { return "grant-" + d.assignment }
 
@@ -67,14 +98,14 @@ func (d delegated) ends() *corev1alpha1.EndedDelegation {
 
 func (d delegated) give(b *Backend) error {
 	_, err := b.Delegate(context.Background(), &networkruntimev1alpha1.DelegateRequest{Subject: d.subject, Delegation: &corev1alpha1.Delegation{
-		AssignmentUid: d.assignment, CellUid: d.cell, BaseEpoch: d.base, UpToEpoch: d.end, BaseAttachmentId: d.grant(), Context: gctxOf(d.mac),
+		AssignmentUid: d.assignment, CellUid: d.cell, BaseEpoch: d.base, UpToEpoch: d.end, BaseAttachmentId: d.grant(), Context: d.context(),
 	}})
 	return err
 }
 
 func (d delegated) commit(b *Backend, epoch int64, h *corev1alpha1.HostIncarnation, node string) error {
 	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: d.id(epoch), Subject: d.subject, Epoch: epoch, Mode: active,
-		Context: gctxOf(d.mac), Binding: bindingOf(node, d.mac), Host: h, Delegation: d.ref()})
+		Context: d.context(), Binding: bindingOf(node, d.mac), Host: h, Delegation: d.ref()})
 	return err
 }
 
@@ -118,8 +149,11 @@ func refused(t *testing.T, what string, err error, reason string, code codes.Cod
 // done about another subject touches it.
 func bystander(t *testing.T, b *Backend, node string) routes.Route {
 	t.Helper()
-	must(t, commitOf(b, "bystander", "b0f", node))
-	return routes.Route{Kind: routes.MACIP, VNI: 10001, Node: node, MAC: "02:ec:00:00:00:0f", IP: "10.10.0.2", LocalPref: routes.PrefActive, Epoch: 1}
+	d := runs("bystander", "0f")
+	d.cell = "cell-of-others"
+	given(t, b, d)
+	must(t, d.commit(b, 11, hostAt(node), node))
+	return d.route(11, node)
 }
 
 func stored(t *testing.T, st Store) *Subject {
@@ -133,7 +167,7 @@ func stored(t *testing.T, st Store) *Subject {
 // write each, before their answer; a write that failed leaves nothing, and a
 // repeated call writes nothing.
 func TestADelegationIsStoredWithTheSubject(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	st.Fail = errors.New("apiserver down")
 	refused(t, "Delegate while the store fails", m1InA.give(b), "", codes.Unavailable)
 	st.Fail = nil
@@ -155,7 +189,8 @@ func TestADelegationIsStoredWithTheSubject(t *testing.T) {
 	}
 	b = restarted(t, st, rec)
 	must(t, m1InA.commit(b, 11, hostA, nodeA))
-	refused(t, "central's Commit after a restart", commit(b, "a12", 12, active, nodeB), eristatus.ReasonDelegatedToAnother, 0)
+	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{AttachmentId: "a12", Subject: subj, Epoch: 12, Mode: active, Context: gctx, Binding: bindingOf(nodeB, mac)})
+	refused(t, "a Commit that names no delegation, after a restart", err, eristatus.ReasonDelegatedToAnother, 0)
 	expectRoutes(t, rec, m1InA.route(11, nodeA))
 }
 
@@ -163,7 +198,7 @@ func TestADelegationIsStoredWithTheSubject(t *testing.T) {
 // operator deleted it, or the state API lost it) every call of the cell is
 // refused: it does not pass for a subject nobody ever held.
 func TestASubjectWithoutARecordIsNotDelegated(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	must(t, m1InA.give(b))
 	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
 	must(t, m1InA.commit(b, 11, hostA, nodeA))
@@ -185,7 +220,7 @@ func TestASubjectWithoutARecordIsNotDelegated(t *testing.T) {
 // or central said of hosts changes nothing, and neither does their later
 // list. No refused Commit stores or originates anything.
 func TestACellsCommitIsHeldAgainstItsOwnHosts(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	must(t, m1InA.give(b))
 	puts := st.puts
 	for _, h := range []*corev1alpha1.HostIncarnation{nil, {Name: "a"}, {Uid: "uid-a"}} {
@@ -221,7 +256,7 @@ func TestACellsCommitIsHeldAgainstItsOwnHosts(t *testing.T) {
 // central: the lost host's epoch is fenced, the next one committed elsewhere, and
 // the late Commit of the first stays refused, by another process too.
 func TestAnEpochMovesToAnotherHostOfTheCell(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	must(t, m1InA.give(b))
 	hosts := []*corev1alpha1.HostTarget{targetOf(hostA, nodeA), targetOf(hostB, nodeB)}
 	assessFor(t, b, m1InA.cell, hosts...)
@@ -246,7 +281,7 @@ func TestAnEpochMovesToAnotherHostOfTheCell(t *testing.T) {
 // TestAFenceThatFencesNothing: a Fence that is refused, or that is a cell's below
 // its delegation, writes nothing and withdraws nothing.
 func TestAFenceThatFencesNothing(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	refused(t, "a cell's Fence without a delegation", m1InA.fence(b, 11), eristatus.ReasonNotDelegated, 0)
 	must(t, m1InA.give(b))
 	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
@@ -268,7 +303,7 @@ func TestAFenceThatFencesNothing(t *testing.T) {
 // a Fence of it: the cell's route goes before the answer, which waits for a
 // reflector, and the cell's late calls are refused by a restarted backend too.
 func TestCentralsReleaseCutsTheCellOff(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	must(t, m1InA.give(b))
 	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
 	must(t, m1InA.commit(b, 11, hostA, nodeA))
@@ -304,8 +339,11 @@ func TestCentralsReleaseCutsTheCellOff(t *testing.T) {
 // TestACellLearnsNothingOfOthers: no answer to a cell names another subject,
 // its host, or an object of the provider's.
 func TestACellLearnsNothingOfOthers(t *testing.T) {
-	b, st, rec := newDelegating(t)
-	must(t, commitOf(b, "secret", "s01", nodeB)) // with m1's MAC
+	b, st, rec := newBackend(t)
+	secret := runs("secret", "01") // with m1's MAC
+	secret.cell = "cell-of-others"
+	given(t, b, secret)
+	must(t, secret.commit(b, 11, hostB, nodeB))
 	must(t, m1InA.give(b))
 	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
 	check := func(what string, err error, reason string, code codes.Code) {
@@ -322,7 +360,7 @@ func TestACellLearnsNothingOfOthers(t *testing.T) {
 	if !strings.Contains(err.Error(), MACInUse) {
 		t.Errorf("%v does not say %s", err, MACInUse)
 	}
-	must(t, withdrawOf(b, "secret", "s01"))
+	must(t, secret.withdraw(b, 11))
 	must(t, m1InA.commit(b, 11, hostA, nodeA))
 
 	// Another Machine on its host is not the cell's to know of, nor what the
@@ -372,7 +410,7 @@ func TestALateCallAtTheLastLeader(t *testing.T) {
 // cell leaves go with its later epochs, so the subject stays small; the
 // record alone refuses what they refused.
 func TestWhatACellLeavesIsDropped(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	long := m1InA
 	long.end = 1000
 	must(t, long.give(b))
@@ -395,7 +433,7 @@ func TestWhatACellLeavesIsDropped(t *testing.T) {
 // the speaker let go of its route, whatever other call comes between: until
 // then its Withdraw is not OK.
 func TestARepeatedWithdrawLooksForTheRoute(t *testing.T) {
-	b, _, rec := newDelegating(t)
+	b, _, rec := newBackend(t)
 	must(t, m1InA.give(b))
 	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA))
 	must(t, m1InA.commit(b, 11, hostA, nodeA))
@@ -485,8 +523,11 @@ func TestCentralCanFenceWhateverACellSent(t *testing.T) {
 	t.Logf("the subject at its largest: %d bytes in the API server, %d of them the spec", len(raw), stored(t, st).size())
 	must(t, long.release(b))
 	refused(t, "the cell's Commit", long.commit(b, n+2, hostA, nodeA), eristatus.ReasonDelegationEnded, 0)
-	must(t, commit(b, "central", long.end+1, active, nodeB))
-	must(t, commit(b, "central2", long.end+2, active, nodeB))
+	next := delegated{subject: subj, mac: mac, base: long.end + 1, end: long.end + 10, assignment: "assignment-2", cell: long.cell}
+	given(t, b, next)
+	must(t, next.commit(b, next.base+1, hostB, nodeB))
+	must(t, next.withdraw(b, next.base+1))
+	must(t, next.commit(b, next.base+2, hostB, nodeB))
 	if s := stored(t, st); len(s.Attachments) > 2 || len(s.Tracker.Holders) > 2 || len(s.Tracker.ReleasedIDs) > 2 {
 		t.Fatalf("after the end the subject still has %d attachments, %d holders and %d tombstones", len(s.Attachments), len(s.Tracker.Holders), len(s.Tracker.ReleasedIDs))
 	}

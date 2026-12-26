@@ -100,24 +100,19 @@ type hostTable struct {
 // address the host's computelet does not report (--storage-address) may be
 // another host's. That holds only as far as the host's own word does, which its
 // addresses are. The host is
-// looked for among those assessed for the caller: of a cell those are its
+// looked for among those assessed for the caller's cell: those are its
 // own, and their addresses in its ranges (core), so a cell originates no
-// route from another's host. Central's Commit that names no host is not
-// checked. Called with mu held.
-func (b *Backend) checkHost(c caller, h *corev1alpha1.HostIncarnation, vtep string) error {
-	if h.GetUid() == "" && !c.cell() {
-		return nil
-	}
-	table := b.hosts[c.ref.GetCellUid()]
-	if uid, ok := table.uids[h.GetName()]; ok && c.cell() && uid != h.GetUid() {
-		return eristatus.New(codes.FailedPrecondition, eristatus.ReasonStaleHostIncarnation, "host %s is incarnation %s now, not %s", h.GetName(), uid, h.GetUid())
-	} else if !ok && c.cell() {
-		return status.Errorf(codes.Unavailable, "host %s was not assessed yet: its addresses are unknown", h.GetName())
-	}
-	addrs, ok := table.addresses[h.GetUid()]
+// route from another's host. Called with mu held.
+func (b *Backend) checkHost(cell string, h *corev1alpha1.HostIncarnation, vtep string) error {
+	table := b.hosts[cell]
+	uid, ok := table.uids[h.GetName()]
 	if !ok {
 		return status.Errorf(codes.Unavailable, "host %s was not assessed yet: its addresses are unknown", h.GetName())
 	}
+	if uid != h.GetUid() {
+		return eristatus.New(codes.FailedPrecondition, eristatus.ReasonStaleHostIncarnation, "host %s is incarnation %s now, not %s", h.GetName(), uid, h.GetUid())
+	}
+	addrs := table.addresses[uid]
 	if !slices.Contains(addrs, vtep) {
 		return eristatus.Conflict("the binding's VTEP %s is none of the addresses of host %s (%s): the computelet's --storage-address must list the VTEP address", vtep, h.GetName(), strings.Join(addrs, ", "))
 	}

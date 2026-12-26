@@ -57,10 +57,12 @@ func TestAFenceWaitsForThePreviousLeadersRoute(t *testing.T) {
 			hostAddr := bgptest.Loopback(t)
 			host := bgptest.Speaker(t, speaker.Config{RouterID: hostAddr, LocalAddress: hostAddr, RRs: []string{addr}, HoldTime: 9, KeepaliveInterval: 3})
 			old, oldSpeaker := lead(tt.from)
-			must(t, commitAt(old, "m1", "01", 1, nodeA))
-			must(t, commitAt(old, "m2", "02", 1, nodeB))
-			holds(t, host, routeAt("01", 1, nodeA))
-			holds(t, host, routeAt("02", 1, nodeB))
+			m1, m2 := runs("m1", "01"), runs("m2", "02")
+			given(t, old, m1, m2)
+			must(t, m1.commit(old, 11, hostA, nodeA))
+			must(t, m2.commit(old, 11, hostB, nodeB))
+			holds(t, host, m1.route(11, nodeA))
+			holds(t, host, m2.route(11, nodeB))
 			oldSpeaker.Abandon()
 			gone := time.Now()
 
@@ -74,7 +76,7 @@ func TestAFenceWaitsForThePreviousLeadersRoute(t *testing.T) {
 			}
 			refusals := 0
 			for {
-				err := lost(b, subjectOf("m1"), 1)
+				err := m1.fence(b, 11)
 				if err == nil {
 					break
 				}
@@ -93,7 +95,7 @@ func TestAFenceWaitsForThePreviousLeadersRoute(t *testing.T) {
 			}
 			// The hosts take the withdrawal from the reflector, as the leader did.
 			time.Sleep(500 * time.Millisecond)
-			waitRoutes(t, host, routes.Sorted([]routes.Route{routeAt("02", 1, nodeB), {Kind: routes.IMET, VNI: 10001, Node: nodeB}}))
+			waitRoutes(t, host, routes.Sorted([]routes.Route{m2.route(11, nodeB), {Kind: routes.IMET, VNI: 10001, Node: nodeB}}))
 		})
 	}
 }
@@ -103,34 +105,37 @@ func TestAFenceWaitsForThePreviousLeadersRoute(t *testing.T) {
 // recorded all the same, and repeated it writes nothing.
 func TestWhichRouteAFenceWaitsFor(t *testing.T) {
 	imet := routes.Route{Kind: routes.IMET, VNI: 10001, Node: nodeA}
+	m1, m2 := runs("m1", "01"), runs("m2", "02")
 	for name, tt := range map[string]struct {
 		others  []routes.Route
 		unknown error
 		waits   bool
 	}{
-		"its route":                      {others: []routes.Route{routeAt("02", 1, nodeA), routeAt("01", 2, nodeA)}, waits: true},
-		"its route at an older epoch":    {others: []routes.Route{routeAt("01", 1, nodeB)}, waits: true},
-		"its route at a newer epoch":     {others: []routes.Route{routeAt("01", 3, nodeA)}},
-		"another subject's, the flood's": {others: []routes.Route{routeAt("02", 1, nodeA), imet}},
+		"its route":                      {others: []routes.Route{m2.route(11, nodeA), m1.route(12, nodeA)}, waits: true},
+		"its route at an older epoch":    {others: []routes.Route{m1.route(11, nodeB)}, waits: true},
+		"its route at a newer epoch":     {others: []routes.Route{m1.route(13, nodeA)}},
+		"another subject's, the flood's": {others: []routes.Route{m2.route(11, nodeA), imet}},
 		"a reflector that cannot say":    {unknown: errors.New("no End-of-RIB"), waits: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b, st, rec := newBackend(t)
-			must(t, commitAt(b, "m1", "01", 1, nodeB))
-			must(t, commitAt(b, "m1", "01", 2, nodeA))
+			given(t, b, m1)
+			must(t, m1.commit(b, 11, hostB, nodeB))
+			must(t, m1.fence(b, 11)) // and never withdrawn: the entry stays
+			must(t, m1.commit(b, 12, hostA, nodeA))
 			puts := st.puts
 			rec.others, rec.unknown = tt.others, tt.unknown
 			for range 2 {
-				if err := lost(b, subjectOf("m1"), 2); tt.waits {
+				if err := m1.fence(b, 12); tt.waits {
 					refused(t, "Fence", err, "", codes.Unavailable)
 				} else {
 					must(t, err)
 				}
 				expectRoutes(t, rec)
 			}
-			refused(t, "the fenced epoch's Commit", commitAt(b, "m1", "01", 2, nodeA), eristatus.ReasonFenced, 0)
+			refused(t, "the fenced epoch's Commit", m1.commit(b, 12, hostA, nodeA), eristatus.ReasonFenced, 0)
 			rec.others, rec.unknown = nil, nil
-			must(t, lost(b, subjectOf("m1"), 2))
+			must(t, m1.fence(b, 12))
 			if st.puts != puts+1 {
 				t.Errorf("%d writes, want one", st.puts-puts)
 			}
@@ -143,7 +148,7 @@ func TestWhichRouteAFenceWaitsFor(t *testing.T) {
 // withdrawn: its attachment stays on record until the reflectors let go of the
 // route. The cell is told nothing of the reflectors.
 func TestADelegationEndsWithoutThePreviousLeadersRoutes(t *testing.T) {
-	b, st, rec := newDelegating(t)
+	b, st, rec := newBackend(t)
 	must(t, m1InA.give(b))
 	assessFor(t, b, m1InA.cell, targetOf(hostA, nodeA), targetOf(hostB, nodeB))
 	must(t, m1InA.commit(b, 11, hostA, nodeA))

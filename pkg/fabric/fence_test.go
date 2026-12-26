@@ -13,11 +13,9 @@ import (
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
-
-	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 )
 
-// lost fences s up to upTo, as the subject of a lost host.
+// lost is central's Fence of s up to upTo.
 func lost(b *Backend, s *corev1alpha1.NetworkSubject, upTo int64) error {
 	_, err := b.Fence(context.Background(), &networkruntimev1alpha1.FenceRequest{Subject: s, UpToEpoch: upTo, Reason: "HostLost"})
 	return err
@@ -25,20 +23,6 @@ func lost(b *Backend, s *corev1alpha1.NetworkSubject, upTo int64) error {
 
 func subjectOf(machine string) *corev1alpha1.NetworkSubject {
 	return &corev1alpha1.NetworkSubject{MachineId: machine, Interface: "eth0"}
-}
-
-// commitAt commits machine's epoch on node. Its MAC ends in tail.
-func commitAt(b *Backend, machine, tail string, epoch int64, node string) error {
-	m := "02:ec:00:00:00:" + tail
-	_, err := b.Commit(context.Background(), &networkruntimev1alpha1.CommitRequest{
-		AttachmentId: fmt.Sprintf("%s.%d", machine, epoch), Subject: subjectOf(machine), Epoch: epoch, Mode: active, Context: gctxOf(m), Binding: bindingOf(node, m)})
-	return err
-}
-
-func routeAt(tail string, epoch uint32, node string) routes.Route {
-	r := route(node, epoch, routes.PrefActive)
-	r.MAC = "02:ec:00:00:00:" + tail
-	return r
 }
 
 // TestTheBackendsCapabilities: it takes delegations, and says that its Fence needs no
@@ -64,19 +48,21 @@ func TestTheBackendsCapabilities(t *testing.T) {
 // does the same.
 func TestAFenceCutsOffItsSubjectAlone(t *testing.T) {
 	b, st, rec := newBackend(t)
-	must(t, commitAt(b, "m1", "01", 1, nodeA))
-	must(t, commitAt(b, "m2", "02", 1, nodeA))
+	m1, m2, m3 := runs("m1", "01"), runs("m2", "02"), runs("m3", "03")
+	given(t, b, m1, m2, m3)
+	must(t, m1.commit(b, 11, hostA, nodeA))
+	must(t, m2.commit(b, 11, hostA, nodeA))
 	for range 2 {
-		must(t, lost(b, subjectOf("m1"), 1))
-		expectRoutes(t, rec, routeAt("02", 1, nodeA))
+		must(t, m1.fence(b, 11))
+		expectRoutes(t, rec, m2.route(11, nodeA))
 		b = restarted(t, st, rec)
 	}
-	expectReason(t, assess(t, b, targetOf(hostA, nodeA))[0], "")
-	must(t, commitAt(b, "m2", "02", 1, nodeA))
-	must(t, commitAt(b, "m3", "03", 1, nodeA))
-	expectRoutes(t, rec, routeAt("02", 1, nodeA), routeAt("03", 1, nodeA))
-	must(t, lost(b, subjectOf("m2"), 1))
-	must(t, lost(b, subjectOf("m3"), 1))
+	expectReason(t, assessFor(t, b, m1.cell, targetOf(hostA, nodeA))[0], "")
+	must(t, m2.commit(b, 11, hostA, nodeA))
+	must(t, m3.commit(b, 11, hostA, nodeA))
+	expectRoutes(t, rec, m2.route(11, nodeA), m3.route(11, nodeA))
+	must(t, m2.fence(b, 11))
+	must(t, m3.fence(b, 11))
 	expectRoutes(t, rec)
 }
 
@@ -89,21 +75,24 @@ func TestALostHostIsBack(t *testing.T) {
 	for name, next := range map[string]string{"recovered on the host itself": nodeA, "recovered elsewhere": nodeB} {
 		t.Run(name, func(t *testing.T) {
 			b, st, rec := newBackend(t)
-			must(t, commitAt(b, "m1", "01", 7, nodeA))
-			must(t, lost(b, subjectOf("m1"), 7))
-			must(t, commitAt(b, "m1", "01", 8, next))
-			want := routeAt("01", 8, next)
+			m1, m9 := runs("m1", "01"), runs("m9", "01")
+			given(t, b, m1, m9)
+			must(t, m1.commit(b, 17, hostA, nodeA))
+			must(t, m1.fence(b, 17))
+			must(t, m1.commit(b, 18, hostAt(next), next))
+			want := m1.route(18, next)
 			for range 2 {
-				refused(t, "the old epoch's late Commit", commitAt(b, "m1", "01", 7, nodeA), eristatus.ReasonFenced, 0)
-				must(t, lost(b, subjectOf("m1"), 7))
+				refused(t, "the old epoch's late Commit", m1.commit(b, 17, hostA, nodeA), eristatus.ReasonFenced, 0)
+				must(t, m1.fence(b, 17))
 				expectRoutes(t, rec, want)
 				b = restarted(t, st, rec)
+				knowsHosts(t, b, m1.cell)
 			}
 
-			must(t, lost(b, subjectOf("m1"), 8))
-			must(t, commitAt(b, "m9", "01", 1, nodeB))
-			refused(t, "a late Commit beside the MAC's next user", commitAt(b, "m1", "01", 8, next), eristatus.ReasonFenced, 0)
-			expectRoutes(t, rec, routeAt("01", 1, nodeB))
+			must(t, m1.fence(b, 18))
+			must(t, m9.commit(b, 11, hostB, nodeB))
+			refused(t, "a late Commit beside the MAC's next user", m1.commit(b, 18, hostAt(next), next), eristatus.ReasonFenced, 0)
+			expectRoutes(t, rec, m9.route(11, nodeB))
 		})
 	}
 }
@@ -113,14 +102,15 @@ func TestALostHostIsBack(t *testing.T) {
 func TestAHostLossCostsOneWritePerFence(t *testing.T) {
 	const n = 100
 	b, st, rec := newBackend(t)
-	machine := func(i int) string { return fmt.Sprintf("m%d", i) }
+	machine := func(i int) delegated { return runs(fmt.Sprintf("m%d", i), fmt.Sprintf("%02x", i)) }
 	for i := range n {
-		must(t, commitAt(b, machine(i), fmt.Sprintf("%02x", i), 1, nodeA))
+		given(t, b, machine(i))
+		must(t, machine(i).commit(b, 11, hostA, nodeA))
 	}
 	puts := st.puts
 	for range 2 {
 		for i := range n {
-			must(t, lost(b, subjectOf(machine(i)), 1))
+			must(t, machine(i).fence(b, 11))
 		}
 		if st.puts != puts+n {
 			t.Fatalf("fencing %d interfaces of a lost host, repeated too, took %d writes", n, st.puts-puts)

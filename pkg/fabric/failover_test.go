@@ -12,11 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	networkruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/networkruntime/v1alpha1"
-
 	"github.com/ectobase/ectobase-provider-evpn/internal/bgptest"
-	"github.com/ectobase/ectobase-provider-evpn/pkg/evpncontext"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/routes"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/speaker"
 )
@@ -60,9 +56,10 @@ func TestNewSurvivesAFailoverDuringAMigration(t *testing.T) {
 	store := NewMemoryStore()
 	old, err := New(ctx, Config{Store: store, Originator: bgptest.Speaker(t, oldCfg)})
 	must(t, err)
-	must(t, commit(old, "a1", 1, active, nodeA))
-	must(t, commit(old, "a2", 2, target, nodeB))
-	src, dst := route(nodeA, 1, routes.PrefActive), route(nodeB, 2, routes.PrefTarget)
+	given(t, old, m1InA)
+	must(t, commit(old, 11, active, nodeA))
+	must(t, commit(old, 12, target, nodeB))
+	src, dst := route(nodeA, 11, routes.PrefActive), route(nodeB, 12, routes.PrefTarget)
 	waitRoutes(t, host, routes.Fabric([]routes.Route{src, dst}))
 
 	// A speaker that imports, as the backend's did: its RIB has the old
@@ -79,7 +76,7 @@ func TestNewSurvivesAFailoverDuringAMigration(t *testing.T) {
 		t.Fatalf("announced %+v: want the source and the target refused", got)
 	}
 	// The source's route is not held: its Commit says so.
-	if err := commit(b, "a1", 1, active, nodeA); status.Code(err) != codes.Unavailable {
+	if err := commit(b, 11, active, nodeA); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Commit of the refused source: %v, want Unavailable", err)
 	}
 	importing.Abandon()
@@ -96,9 +93,8 @@ func TestNewSurvivesAFailoverDuringAMigration(t *testing.T) {
 	if got, want := sp.Announced(), routes.Fabric([]routes.Route{src, dst}); !slices.Equal(got, want) {
 		t.Fatalf("announced %+v, want %+v", got, want)
 	}
-	_, err = b.Promote(ctx, &networkruntimev1alpha1.PromoteRequest{AttachmentId: "a2", Subject: subj, Epoch: 2})
-	must(t, err)
-	if got, want := sp.Announced(), routes.Fabric([]routes.Route{route(nodeB, 2, routes.PrefActive)}); !slices.Equal(got, want) {
+	must(t, m1InA.promote(b, 12))
+	if got, want := sp.Announced(), routes.Fabric([]routes.Route{route(nodeB, 12, routes.PrefActive)}); !slices.Equal(got, want) {
 		t.Fatalf("after Promote announced %+v, want %+v", got, want)
 	}
 }
@@ -111,26 +107,25 @@ func TestNewSurvivesAFailoverDuringAMigration(t *testing.T) {
 func TestFenceIsEnforcedWhileAnAddIsRefused(t *testing.T) {
 	injectorCfg, backendCfg, host := fabricSpeakers(t)
 	ctx := context.Background()
-	mac2 := "02:ec:00:00:00:02"
-	injected := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: "192.0.2.9", MAC: mac2, IP: "10.10.0.3", LocalPref: routes.PrefActive, Epoch: 1000}
+	injected := routes.Route{Kind: routes.MACIP, VNI: 10001, Node: "192.0.2.9", MAC: "02:ec:00:00:00:02", IP: "10.10.0.2", LocalPref: routes.PrefActive, Epoch: 1000}
 	bgptest.Speaker(t, injectorCfg, injected)
 	sp := bgptest.Speaker(t, backendCfg)
 	holds(t, sp, injected)
 	b, err := New(ctx, Config{Store: NewMemoryStore(), Originator: sp})
 	must(t, err)
 
-	must(t, commit(b, "a1", 1, active, nodeA))
-	r1 := route(nodeA, 1, routes.PrefActive)
+	m2 := runs("m2", "02")
+	given(t, b, m1InA, m2)
+	must(t, commit(b, 11, active, nodeA))
+	r1 := route(nodeA, 11, routes.PrefActive)
 	holds(t, host, r1)
-	m2 := &corev1alpha1.NetworkSubject{MachineId: "m2", Interface: "eth0"}
-	ctx2 := evpncontext.Context{VNI: 10001, MAC: mac2, IP: "10.10.0.3", PrefixLen: 24, MTU: 1450}.Encode()
 	for i := range 2 {
-		_, err := b.Commit(ctx, &networkruntimev1alpha1.CommitRequest{AttachmentId: "o1", Subject: m2, Epoch: 1, Mode: active, Context: ctx2, Binding: bindingOf(nodeB, mac2)})
+		err := m2.commit(b, 11, hostB, nodeB)
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("Commit #%d of the refused route: %v, want Unavailable", i+1, err)
 		}
 	}
-	_, err = b.Fence(ctx, &networkruntimev1alpha1.FenceRequest{Subject: subj, UpToEpoch: 1, Reason: "HostLost"})
+	err = m1InA.fence(b, 11)
 	if err != nil {
 		t.Fatalf("Fence of m1 while m2's add is refused: %v", err)
 	}
