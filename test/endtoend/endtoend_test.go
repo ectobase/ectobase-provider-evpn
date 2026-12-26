@@ -479,9 +479,9 @@ func TestFabric(t *testing.T) {
 		// guard (the same ifindex, its cls_bpf filters) instead of making
 		// them again, so the traffic goes on.
 		before := a.taps(t)
-		tp, ok := before[node.TapName(string(m1.grant.UID))]
-		if !ok || tp.guards == 0 {
-			t.Fatalf("hostA's taps %v: no guarded tap of m1", before)
+		name := m1.attached.GetDevice().GetTap().GetName() // the one its VM was created with
+		if tp, ok := before[name]; !ok || tp.guards == 0 {
+			t.Fatalf("hostA's taps %v: no guarded tap %s of m1", before, name)
 		}
 		wait := m2.con.pingInBackground(t, m1.ip, 100)
 		begin := time.Now()
