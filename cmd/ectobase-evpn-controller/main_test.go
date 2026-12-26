@@ -483,7 +483,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	// the whole delegation, is enforced with the controller's RBAC there.
 	must(t, c.Delete(ctx, web))
 	whole := &runtimev1alpha1.Fence{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: grant.Spec.InstanceName, Labels: map[string]string{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: runtimev1alpha1.FenceName(f.Spec.MachineRef, grant.Spec.Epoch), Labels: map[string]string{
 			runtimev1alpha1.LabelMachineUID: string(web.UID), runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelEpoch: "5"}},
 		Spec: *f.Spec.DeepCopy(),
 	}

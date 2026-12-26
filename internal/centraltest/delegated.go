@@ -135,7 +135,7 @@ func (s *Site) Bind(ctx context.Context, na *runtimev1alpha1.NetworkAttachment, 
 func (s *Site) Fence(ctx context.Context, grant *runtimev1alpha1.NetworkAttachment, epoch int64, addresses ...string) (*runtimev1alpha1.Fence, error) {
 	machine, uid := grant.Labels[runtimev1alpha1.LabelMachine], types.UID(grant.Labels[runtimev1alpha1.LabelMachineUID])
 	f := &runtimev1alpha1.Fence{
-		ObjectMeta: metav1.ObjectMeta{Namespace: grant.Namespace, Name: runName(machine, epoch), Labels: machineLabels(machine, uid, epoch)},
+		ObjectMeta: metav1.ObjectMeta{Namespace: grant.Namespace, Name: runtimev1alpha1.FenceName(runtimev1alpha1.MachineReference{Name: machine, UID: uid}, epoch), Labels: machineLabels(machine, uid, epoch)},
 		Spec: runtimev1alpha1.FenceSpec{
 			MachineRef: runtimev1alpha1.MachineReference{Name: machine, UID: uid}, Epoch: epoch, Reason: runtimev1alpha1.FenceReasonHostLost,
 			AssignmentRef: &runtimev1alpha1.AssignmentReference{Name: grant.Spec.InstanceName, UID: grant.Spec.InstanceUID},
