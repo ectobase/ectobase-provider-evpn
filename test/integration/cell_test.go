@@ -193,7 +193,16 @@ func (f roundTripper) RoundTrip(req *http.Request) (*http.Response, error) { ret
 // noCells is for a controller of a central without cells: nothing is read of it.
 func noCells(t *testing.T) providercell.Config {
 	t.Helper()
-	return providercell.Config{CertificateDir: t.TempDir(), KnownCells: t.TempDir(), ConfigMap: types.NamespacedName{Namespace: runtimev1alpha1.ProviderNamespace, Name: "none"}}
+	return cellsConfig(t, "none")
+}
+
+// cellsConfig is a configuration with the known cells in the ConfigMap of that name, and
+// the default rate of --cell-api-qps and --cell-api-burst.
+func cellsConfig(t *testing.T, configMap string) providercell.Config {
+	t.Helper()
+	c := providercell.Config{CertificateDir: t.TempDir(), KnownCells: t.TempDir(), ConfigMap: types.NamespacedName{Namespace: runtimev1alpha1.ProviderNamespace, Name: configMap}}
+	c.API.QPS, c.API.Burst = 50, 100
+	return c
 }
 
 // knownCells is what the chart gives the controller to serve the cells: the ConfigMap, which
@@ -201,7 +210,7 @@ func noCells(t *testing.T) providercell.Config {
 // certificate, here the one of cfg.
 func knownCells(t *testing.T, cfg *rest.Config) providercell.Config {
 	t.Helper()
-	c := providercell.Config{CertificateDir: t.TempDir(), KnownCells: t.TempDir(), ConfigMap: types.NamespacedName{Namespace: runtimev1alpha1.ProviderNamespace, Name: "ectobase-evpn-known-cells"}}
+	c := cellsConfig(t, "ectobase-evpn-known-cells")
 	must(t, os.WriteFile(filepath.Join(c.CertificateDir, "tls.crt"), cfg.CertData, 0o600))
 	must(t, os.WriteFile(filepath.Join(c.CertificateDir, "tls.key"), cfg.KeyData, 0o600))
 	return c

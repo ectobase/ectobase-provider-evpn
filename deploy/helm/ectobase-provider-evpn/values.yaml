@@ -79,6 +79,9 @@ controller:
     bgp-keepalive: 3
     bgp-local-address: ""
     bgp-password-file: ""
+    # Requests a second to the API of each cell (cell-api-burst at once).
+    cell-api-burst: 100
+    cell-api-qps: 50
     collect-interval: 1m
     fabric: default
     fabric-mtu: 1500

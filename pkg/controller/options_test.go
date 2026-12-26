@@ -16,11 +16,13 @@ import (
 )
 
 func validOptions() Options {
-	return Options{
+	o := Options{
 		Config: &rest.Config{}, VNIs: VNIRange{First: 100, Last: 199},
 		Speaker: speaker.Config{RouterID: "10.255.0.2", LocalAddress: "10.0.0.21", RRs: []string{"10.0.0.1"}},
 		Cells:   providercell.Config{CertificateDir: "/certs", KnownCells: "/known", ConfigMap: types.NamespacedName{Namespace: "ns", Name: "known"}},
 	}
+	o.Cells.API.QPS, o.Cells.API.Burst = 50, 100
+	return o
 }
 
 // TestOptionsSpeaker: the backend's speaker restarts (its reflectors keep

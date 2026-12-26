@@ -553,6 +553,7 @@ The binaries default to none; the Helm chart sets both by default
 | `--graceful-restart-time` | reflector, agent | 120 s | How long peers keep a dead reflector's routes. The agents and reflectors must agree. |
 | `--deferral-time` | reflector | 30 s | The longest the reflector waits for its originators after a start. |
 | `--resync-interval` | controller | 10 s | How often grants are committed again, the subjects looked at again (through the informer) and the routes synced. The hosts are assessed at least every 10 s too. |
+| `--cell-api-qps` / `--cell-api-burst` | controller | 50 / 100 | Requests a second to the API of each cell, and how many at once. Every cell has a budget of its own. |
 | `--collect-interval` | controller | 1 min | How often leases without grants are checked against their Machines, and the FabricSubjects of gone Machines deleted. |
 
 The leader-election timings are controller-runtime's defaults, set
