@@ -431,7 +431,8 @@ func fenceHost(t *testing.T, ns, machine string, epoch int64, addr string, host 
 	}
 }
 
-// waitFence waits until evpn's entry of f, the cell's, has phase, and returns it.
+// waitFence waits until evpn's entry of f, the cell's, has phase, and returns it. One that
+// is Enforced says in the same write that nothing stands: the Fence waits no more for evpn.
 func waitFence(t *testing.T, f *runtimev1alpha1.Fence, phase runtimev1alpha1.FenceEnforcerPhase) *runtimev1alpha1.FenceEnforcerStatus {
 	t.Helper()
 	var e *runtimev1alpha1.FenceEnforcerStatus
@@ -439,6 +440,9 @@ func waitFence(t *testing.T, f *runtimev1alpha1.Fence, phase runtimev1alpha1.Fen
 		e = fenceEntry(t, f)
 		return e != nil && e.Phase == phase
 	})
+	if phase == runtimev1alpha1.FenceEnforcerEnforced && e.Block != runtimev1alpha1.FenceBlockLifted {
+		t.Fatalf("evpn enforced the Fence and says %q of what stands, want %s", e.Block, runtimev1alpha1.FenceBlockLifted)
+	}
 	return e
 }
 

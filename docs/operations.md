@@ -795,8 +795,15 @@ MAC's route like any other.
 
 **A host that is back needs no cleanup in the fabric.** It is ready, new epochs
 are committed there at once, and an attachment that was fenced stays fenced: its
-late Commit is refused (`FENCED`). There is no Unfence to wait for and no time
-to run out.
+late Commit is refused (`FENCED`). There is no time to run out.
+
+**When the Fence object goes**, it does not wait for evpn. What stays is the record that
+the epoch is over, which blocks no host. So evpn's entry on the Fence
+(`status.enforcers`) says `Lifted` as soon as it says `Enforced`, also while the host is
+still lost. A late call, for a Machine that is gone too, announces nothing. If an operator
+forces the end of a Fence (`runtime.ectobase.dev/force-lift`), evpn still withdraws the
+routes first. While no reflector is connected, or one still has a previous leader's route
+of the holder, that end waits as well.
 
 **The computelet's `--storage-address` must list the host's
 `--vtep-address`.** The default does (every global unicast address of the
