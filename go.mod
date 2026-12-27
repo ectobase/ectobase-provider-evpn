@@ -3,8 +3,8 @@ module github.com/ectobase/ectobase-provider-evpn
 go 1.27.4
 
 require (
-	github.com/ectobase/ectobase v0.0.0-20261227211157-759b039112af
-	github.com/ectobase/ectobase/eri v0.0.0-20261227211157-759b039112af
+	github.com/ectobase/ectobase v0.0.0-20261228005124-85a16dc6cc27
+	github.com/ectobase/ectobase/eri v0.0.0-20261228005124-85a16dc6cc27
 	github.com/go-logr/logr v1.4.4
 	github.com/google/nftables v0.3.0
 	github.com/google/uuid v1.6.0
@@ -72,6 +72,7 @@ require (
 	github.com/google/cel-go v0.30.0 // indirect
 	github.com/google/gnostic-models v0.7.1 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
+	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus v1.1.0 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 // indirect

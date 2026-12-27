@@ -179,9 +179,9 @@ func containsAny(lines []string, s string) bool {
 	return false
 }
 
-// console collects an Exec session's output (the guest's serial console).
+// console collects a Console session's output (the guest's serial console).
 type console struct {
-	stream machinev1alpha1.MachineRuntime_ExecClient
+	stream machinev1alpha1.MachineRuntime_ConsoleClient
 	mu     sync.Mutex
 	out    strings.Builder
 }
@@ -190,11 +190,11 @@ func (h *host) exec(t *testing.T, ref *machinev1alpha1.MachineRef) *console {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	atEnd(cancel)
-	stream, err := h.mr.Exec(ctx)
+	stream, err := h.mr.Console(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Start{Start: &machinev1alpha1.ExecStart{Ref: ref}}}); err != nil {
+	if err := stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Start{Start: &machinev1alpha1.ConsoleStart{Ref: ref}}}); err != nil {
 		t.Fatal(err)
 	}
 	c := &console{stream: stream}
@@ -220,7 +220,7 @@ func (c *console) output() string {
 
 func (c *console) send(t *testing.T, line string) {
 	t.Helper()
-	if err := c.stream.Send(&machinev1alpha1.ExecRequest{Input: &machinev1alpha1.ExecRequest_Stdin{Stdin: []byte(line + "\n")}}); err != nil {
+	if err := c.stream.Send(&machinev1alpha1.ConsoleRequest{Input: &machinev1alpha1.ConsoleRequest_Stdin{Stdin: []byte(line + "\n")}}); err != nil {
 		t.Fatal(err)
 	}
 }
