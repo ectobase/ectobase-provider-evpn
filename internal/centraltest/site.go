@@ -139,7 +139,7 @@ func (s *Site) Stop() error {
 	return s.env.Stop()
 }
 
-// Publish has central say where the cell's API is, as the cell's broker reports it.
+// Publish has central say where the cell's API is, as the cell's agent reports it.
 func (s *Site) Publish(ctx context.Context) error {
 	cc := &computev1alpha1.ComputeCell{}
 	if err := s.central.Client.Get(ctx, client.ObjectKey{Name: s.Cell.Name}, cc); err != nil {

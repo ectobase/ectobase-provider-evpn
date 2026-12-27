@@ -39,7 +39,7 @@ func hostRef(host string) runtimev1alpha1.HostReference {
 
 // Report returns evpn's report on host of cell (HostProviderStatus), whose computelet
 // gives addresses, in the API at: central's, where the hosts' controller makes one, or the
-// cell's, where its broker does. It is created if there is none. The
+// cell's, where its agent does. It is created if there is none. The
 // controller's host reporter writes its status, in each.
 func (c *Central) Report(ctx context.Context, at client.Client, cell runtimev1alpha1.CellObjectReference, host string, addresses ...string) (*runtimev1alpha1.HostProviderStatus, error) {
 	ref, err := c.PluginRef(ctx)

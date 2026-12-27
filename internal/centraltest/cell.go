@@ -35,9 +35,9 @@ import (
 // Cell is a running cell-apiserver, core's, with a CA of its own. Another CA, the
 // providers', vouches for the providers there.
 type Cell struct {
-	Server string
-	CA     []byte        // its own, PEM
-	Broker client.Client // the cell's broker
+	Server    string
+	CA        []byte        // its own, PEM
+	CellAgent client.Client // the cell's agent
 }
 
 // StartCell boots the API of cell, which takes the providers with a certificate of
@@ -55,9 +55,9 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, providerC
 	})
 	own := newAuthority(t, "cell-ca")
 	dir := t.TempDir()
-	serving, broker := filepath.Join(dir, "serving"), filepath.Join(dir, "broker")
+	serving, agent := filepath.Join(dir, "serving"), filepath.Join(dir, "cell-agent")
 	own.issue(t, serving, pkix.Name{CommonName: "ectobase-cell-apiserver"}, x509.ExtKeyUsageServerAuth)
-	own.issue(t, broker, pkix.Name{CommonName: "ectobase:cell-broker", Organization: []string{"ectobase:cell-broker"}}, x509.ExtKeyUsageClientAuth)
+	own.issue(t, agent, pkix.Name{CommonName: "ectobase:cell-agent", Organization: []string{"ectobase:cell-agent"}}, x509.ExtKeyUsageClientAuth)
 	for name, ca := range map[string][]byte{"ca.crt": own.pem, "provider-ca.crt": providerCA} {
 		if err := os.WriteFile(filepath.Join(dir, name), ca, 0o600); err != nil {
 			t.Fatal(err)
@@ -121,12 +121,12 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, providerC
 			t.Fatalf("the cell-apiserver is not ready: %v", err)
 		}
 	}
-	if c.Broker, err = client.New(&rest.Config{Host: c.Server, TLSClientConfig: rest.TLSClientConfig{CAData: own.pem,
-		CertFile: filepath.Join(broker, "tls.crt"), KeyFile: filepath.Join(broker, "tls.key")}}, client.Options{Scheme: Scheme()}); err != nil {
+	if c.CellAgent, err = client.New(&rest.Config{Host: c.Server, TLSClientConfig: rest.TLSClientConfig{CAData: own.pem,
+		CertFile: filepath.Join(agent, "tls.crt"), KeyFile: filepath.Join(agent, "tls.key")}}, client.Options{Scheme: Scheme()}); err != nil {
 		t.Fatal(err)
 	}
 	// What a provider asks a cell's API first: whose it is.
-	if err := c.Broker.Create(context.Background(), &runtimev1alpha1.CellIdentity{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.CellIdentityName},
+	if err := c.CellAgent.Create(context.Background(), &runtimev1alpha1.CellIdentity{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.CellIdentityName},
 		Spec: runtimev1alpha1.CellIdentitySpec{ComputeCellRef: cell,
 			Central: runtimev1alpha1.CentralEndpoint{Server: "https://central.example:6443", TrustAnchors: []string{strings.Repeat("a", 64)}}},
 		Status: runtimev1alpha1.CellIdentityStatus{Registration: runtimev1alpha1.CellRegistrationPending}}); err != nil {

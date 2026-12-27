@@ -81,7 +81,7 @@ func (s *Site) Delegate(ctx context.Context, m *computev1alpha1.Machine, epoch i
 }
 
 // Deliver reads grant, of Delegate, and once evpn took the delegation puts the copy of it
-// into the cell, as the broker does, and reports true.
+// into the cell, as the cell agent does, and reports true.
 func (s *Site) Deliver(ctx context.Context, grant *runtimev1alpha1.NetworkAttachment) (bool, error) {
 	if err := s.central.Client.Get(ctx, client.ObjectKeyFromObject(grant), grant); err != nil {
 		return false, err

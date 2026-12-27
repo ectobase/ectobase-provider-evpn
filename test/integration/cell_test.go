@@ -172,7 +172,7 @@ func TestACellRecoversWithoutCentral(t *testing.T) {
 	}
 	stopOne, oneFailed := replica(t, options(one))
 
-	// The cell comes while the controller runs: its broker says where it is.
+	// The cell comes while the controller runs: its agent says where it is.
 	must(t, s.Publish(ctx))
 	network := func(name string) {
 		t.Helper()

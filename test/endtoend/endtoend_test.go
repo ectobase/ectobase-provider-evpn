@@ -143,7 +143,7 @@ func (h *host) wait(t *testing.T, id, what string, cond func(*machinev1alpha1.Ma
 }
 
 // hostIs waits until evpn's report on h in the cell (created, with h's VTEP as its
-// address, as the cell's broker does) has the readiness want.
+// address, as the cell's agent does) has the readiness want.
 func hostIs(t *testing.T, h *host, want string) {
 	t.Helper()
 	r, err := central.Report(context.Background(), cell, cell.Cell, h.name, h.vtep)

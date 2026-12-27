@@ -521,11 +521,11 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	knows("both", func(cells string) bool {
 		return strings.Contains(cells, string(site.Cell.UID)) && strings.Contains(cells, string(direct.UID))
 	})
-	there, err := cen.Report(ctx, inCell.Broker, runtimev1alpha1.CellObjectReference{Name: direct.Name, UID: direct.UID}, "h1", "203.0.113.1")
+	there, err := cen.Report(ctx, inCell.CellAgent, runtimev1alpha1.CellObjectReference{Name: direct.Name, UID: direct.UID}, "h1", "203.0.113.1")
 	must(t, err)
 	eventually(t, "the host of the other cell ready", func() bool {
 		running()
-		return centraltest.Readiness(ctx, inCell.Broker, there) == "True"
+		return centraltest.Readiness(ctx, inCell.CellAgent, there) == "True"
 	})
 	// The networkprovider renewed its provider Lease in
 	// --provider-lease-namespace, as this replica.
