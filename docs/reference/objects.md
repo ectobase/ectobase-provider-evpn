@@ -54,4 +54,4 @@ It runs as the ServiceAccount `<release>-controller` in `ectobase-providers`, an
 The job that registers the provider runs as `<release>-register` in the release's namespace. It may get and update the NetworkPlugin
 `evpn.ectobase.dev`, create one, and read the controller's ServiceAccount.
 
-The reflector and the agent have no rights in Kubernetes.
+The reflector and the agent have no rights in Kubernetes, and their pods get no token for its API.

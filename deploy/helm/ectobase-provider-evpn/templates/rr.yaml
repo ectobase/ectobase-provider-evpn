@@ -29,6 +29,8 @@ spec:
       labels:
         {{- include "ectobase.labels" (list . "rr") | nindent 8 }}
     spec:
+      # It does not use the Kubernetes API.
+      automountServiceAccountToken: false
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       securityContext:

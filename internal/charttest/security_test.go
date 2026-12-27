@@ -115,3 +115,15 @@ func TestUpdatesStartNoSecondPodOnANode(t *testing.T) {
 		}
 	}
 }
+
+// The reflector and the agent do not use the Kubernetes API, so their pods get
+// no token for it. The controller does.
+func TestOnlyTheControllerHasAToken(t *testing.T) {
+	objs := charttest.Render(t, chart, charttest.Required...)
+	for component := range components {
+		mount, set, _ := unstructured.NestedBool(workload(t, objs, component).Object, "spec", "template", "spec", "automountServiceAccountToken")
+		if token := mount || !set; token != (component == "controller") {
+			t.Errorf("%s: gets a ServiceAccount token: %v", component, token)
+		}
+	}
+}

@@ -32,6 +32,8 @@ spec:
       labels:
         {{- include "ectobase.labels" (list . "node") | nindent 8 }}
     spec:
+      # It does not use the Kubernetes API.
+      automountServiceAccountToken: false
       # The taps, bridges and VXLAN devices are the host's; the BGP session
       # leaves from the VTEP address.
       hostNetwork: true
