@@ -255,12 +255,10 @@ address, and they cannot be moved later. There are two places:
      deviceKinds: [TAP]
    ```
 
-   The class needs nothing said about fencing: central requires of a
-   class's plugin, by default, that its Fence cuts off a lost host, and evpn
-   declares that it does. The backend's Identity has the capability
-   `eri.ectobase.dev/subject-fencing`, and the NetworkPlugin's
-   `status.capabilities` shows `subject-fencing` (see
-   [Fencing a lost host](#fencing-a-lost-host) for what it covers).
+   Nothing has to be said about fencing. Every network provider must be able
+   to cut off a lost host, and central makes the NetworkPlugin `Ready` only if
+   its backend declares that (`eri.ectobase.dev/subject-fencing`). evpn does:
+   see [Fencing a lost host](#fencing-a-lost-host) for what it covers.
 
    Every agent advertises the plugin `evpn.ectobase.dev` through its
    Identity, with the attribute `evpn.ectobase.dev/fabric=<its --fabric>`

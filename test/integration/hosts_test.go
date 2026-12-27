@@ -6,10 +6,10 @@ package integration
 import (
 	"context"
 	"reflect"
-	"slices"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -114,9 +114,9 @@ func TestAFenceCutsOffOneMachineOfALostHost(t *testing.T) {
 	ns := newNamespace(t, &metav1.ObjectMeta{GenerateName: "evpn-"})
 	run := runController(t, ns, false)
 	readyNetwork(t, ns, "blue")
-	eventually(t, "subject-fencing in the NetworkPlugin's status", func() bool {
+	eventually(t, "the NetworkPlugin to be Ready, which it is only if it can cut off a lost host", func() bool {
 		p := &networkingv1alpha1.NetworkPlugin{}
-		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilitySubjectFencing)
+		return c.Get(ctx, client.ObjectKey{Name: "evpn.ectobase.dev"}, p) == nil && meta.IsStatusConditionTrue(p.Status.Conditions, networkingv1alpha1.ConditionNetworkPluginReady)
 	})
 	var want []routes.Route
 	var grants []*runtimev1alpha1.NetworkAttachment

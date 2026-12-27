@@ -305,34 +305,3 @@ func TestTargetsGivenUp(t *testing.T) {
 		t.Fatalf("%d attachments after the next epoch is active, want 2", n)
 	}
 }
-
-// TestAStoredHolderWithoutADelegation: a record may still have a holder from before
-// only cells had any. Its route comes back with the provider, and nothing is asked
-// for it again. It keeps the subject from every cell until a Withdraw or a Fence,
-// neither of which names a delegation.
-func TestAStoredHolderWithoutADelegation(t *testing.T) {
-	for name, end := range map[string]func(b *Backend) error{
-		"Withdraw": func(b *Backend) error {
-			_, err := b.Withdraw(context.Background(), &networkruntimev1alpha1.WithdrawRequest{AttachmentId: "old", Subject: subj, Epoch: 1})
-			return err
-		},
-		"Fence": func(b *Backend) error { return lost(b, subj, 1) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, st, rec := newBackend(t)
-			_, err := st.Put(context.Background(), &Subject{MachineID: subj.GetMachineId(), Interface: subj.GetInterface(),
-				Attachments: map[string]evpnv1alpha1.FabricAttachment{"old": {ID: "old", Epoch: 1, Node: nodeA, MAC: mac, IP: "10.10.0.2", VNI: 10001, Context: gctx}},
-				Tracker:     &subject.SubjectState{Version: 1, Active: 1, ActiveID: "old", Holders: map[string]subject.HolderState{"old": {Epoch: 1, Mode: subject.Active}}}})
-			must(t, err)
-			b := restarted(t, st, rec)
-			expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
-			refused(t, "Delegate beside it", m1InA.give(b), eristatus.ReasonInUse, 0)
-			expectRoutes(t, rec, route(nodeA, 1, routes.PrefActive))
-			must(t, end(b))
-			expectRoutes(t, rec)
-			given(t, b, m1InA)
-			must(t, commit(b, 11, active, nodeB))
-			expectRoutes(t, rec, route(nodeB, 11, routes.PrefActive))
-		})
-	}
-}

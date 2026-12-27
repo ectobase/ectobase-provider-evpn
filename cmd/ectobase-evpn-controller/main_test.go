@@ -427,10 +427,10 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 	}
 	plugin, err := cen.PluginRef(ctx)
 	must(t, err)
-	eventually(t, "the NetworkPlugin's status to show subject-fencing", func() bool {
+	eventually(t, "the NetworkPlugin to be Ready, which it is only if it can cut off a lost host", func() bool {
 		running()
 		p := &networkingv1alpha1.NetworkPlugin{}
-		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && slices.Contains(p.Status.Capabilities, networkingv1alpha1.NetworkPluginCapabilitySubjectFencing)
+		return c.Get(ctx, client.ObjectKey{Name: plugin.Name}, p) == nil && meta.IsStatusConditionTrue(p.Status.Conditions, networkingv1alpha1.ConditionNetworkPluginReady)
 	})
 	// Host h1 is ready in both APIs: in central, by the controller's RBAC there, and in the cell.
 	inCentral, err := cen.Report(ctx, c, site.Cell, "h1", "192.0.2.1")
