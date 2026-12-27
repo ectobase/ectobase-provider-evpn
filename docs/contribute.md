@@ -43,13 +43,13 @@ It runs once a week in CI, as the group `vm`. It has two hosts with real guests,
 controller in a third one. The hosts have `br_netfilter` and a NAT rule for the VMs, as Kubernetes nodes do. It checks DHCP,
 separate networks with the same addresses, a restart of the reflector, a live migration and a lost host.
 
-On your machine the three are NixOS VMs. On GitHub they are containers with a systemd and a network of their own, and the
-script is the same. A runner of GitHub is a VM itself: with VMs as hosts the guests would be three levels deep, and with an
-AMD processor they are too slow there.
+It is a [test with several machines](https://ectobase.dev/contribute/vm-tests/), which also says how to write one. On your
+machine the three are NixOS VMs, and on GitHub they are containers. `VMTEST_MACHINES=containers make ci GROUP=vm` runs it as
+GitHub does, in a VM.
 
-Containers share the kernel of the runner. So CI does not test a move between two kernels, each with its own KVM and clock,
-or that the kernel of NixOS has what the agent needs: it is Ubuntu's, with the modules loaded before. Every check of the
-test runs in both. **Run it on your own machine before a release, and before you change what a host does with packets.**
+[Containers share one kernel](https://ectobase.dev/contribute/vm-tests/#containers). So CI does not test a move between two
+kernels, each with its own KVM and clock, or that the kernel of NixOS has what the agent needs. Every check of the test runs
+in both. **Run it with VMs before a release, and before you change what a host does with packets.**
 
 It needs `/dev/kvm` with nested virtualization, about 10 GiB of memory, and checkouts of
 [core](https://github.com/ectobase/ectobase) and of the

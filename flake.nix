@@ -21,7 +21,6 @@
         pkgs = import nixpkgs { inherit system; };
         lib = pkgs.lib;
         testGuest = pkgs.callPackage ./nix/test-guest.nix { };
-        vmtest = import ./nix/vmtest { inherit pkgs testGuest; };
         k8sSchemas = pkgs.callPackage ./nix/k8s-schemas.nix { };
       in
       {
@@ -53,12 +52,8 @@
           program = lib.getExe (ectobase.lib.docs.serve { inherit pkgs; });
         };
 
-        # The NixOS VM test (nix/vmtest): make test-vm runs its driver
-        # outside the sandbox, with the binaries it builds in the dev shell.
-        checks.vm-e2e = vmtest.mkTest {
-          name = "e2e";
-          testScript = builtins.readFile ./nix/vmtest/e2e.py;
-        };
+        # The test with several machines: make test-vm builds what it needs and runs it with vmtest.
+        checks.vm-e2e = import ./nix/vmtest { inherit pkgs testGuest; inherit (ectobase.lib) vmtest; };
         # hack/test-chart.sh, offline (make test-chart runs it in the dev shell).
         checks.chart = pkgs.callPackage ./nix/chart-check.nix {
           inherit k8sSchemas;
@@ -85,7 +80,7 @@
             kubectl
             # ectoctl of the core above, built when it is first called.
             (writeShellScriptBin "ectoctl" ''exec nix run "path:${ectobase}#ectoctl" -- "$@"'')
-          ];
+          ] ++ lib.optional stdenv.hostPlatform.isLinux (ectobase.lib.vmtest.program { inherit pkgs; }); # make test-vm
           # hack/test-chart.sh validates against these.
           ECTOBASE_K8S_SCHEMAS = k8sSchemas;
         };
