@@ -39,6 +39,7 @@ import (
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/cliflag"
+	"github.com/ectobase/ectobase-provider-evpn/internal/flaghelp"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/controller"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
 )
@@ -116,7 +117,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 
 func parseFlags(args []string) (*config, error) {
 	fs, v := newFlagSet()
-	if err := fs.Parse(args); err != nil {
+	if err := flaghelp.Parse(fs, args); err != nil {
 		return nil, err
 	}
 	c, o := v.c, &v.c.options
@@ -185,6 +186,7 @@ func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-controller --router-id=IP --bgp-local-address=IP --rr=IP[:port] [--rr=…] --cell-certificate-dir=DIR --known-cells=DIR --known-cells-configmap=NS/NAME [--vni-range=10000-65535] [--fabric=default] [--fabric-mtu=1500] [--namespace=ectobase-evpn-system] [--provider-lease-namespace=ectobase-system] [--kubeconfig=PATH] [--state-kubeconfig=PATH] [--bgp-graceful-restart-time=30] [--bgp-hold-time=9] [--bgp-keepalive=3] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--leader-elect=false] …\n       ectobase-evpn-controller --register=SERVICEACCOUNT [--kubeconfig=PATH]")
+		fmt.Fprintln(os.Stderr, err)
 		return 0
 	}
 	if err != nil {

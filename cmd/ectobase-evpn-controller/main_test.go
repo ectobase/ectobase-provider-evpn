@@ -6,6 +6,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -587,5 +589,16 @@ func TestHealthProbeBindAddressOfAnIPv6Node(t *testing.T) {
 		if err != nil || c.options.HealthProbeBindAddress != want {
 			t.Errorf("--health-probe-bind-address=%s: %v (%v), want %s", in, c.options.HealthProbeBindAddress, err, want)
 		}
+	}
+}
+
+// --help lists the flags with what they mean, and is no failure.
+func TestHelpListsTheFlags(t *testing.T) {
+	_, err := parseFlags([]string{"--help"})
+	if !errors.Is(err, flag.ErrHelp) || !strings.Contains(err.Error(), "The fabric's AS. (default 65000)") {
+		t.Errorf("--help: %v", err)
+	}
+	if code := runMain([]string{"--help"}); code != 0 {
+		t.Errorf("--help: exit %d", code)
 	}
 }

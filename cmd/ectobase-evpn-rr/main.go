@@ -21,6 +21,7 @@ import (
 	"syscall"
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/cliflag"
+	"github.com/ectobase/ectobase-provider-evpn/internal/flaghelp"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
 )
 
@@ -61,7 +62,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 
 func parseFlags(args []string) (rr.Config, slog.Level, error) {
 	fs, v := newFlagSet()
-	if err := fs.Parse(args); err != nil {
+	if err := flaghelp.Parse(fs, args); err != nil {
 		return rr.Config{}, 0, err
 	}
 	c, listen, clients, originators := v.c, v.listen, v.clients, v.originators
@@ -121,6 +122,7 @@ func runMain(args []string) int {
 	c, level, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-rr --router-id=IP --clients=CIDR [--clients=CIDR…] --originator=IP [--originator=IP…] [--listen-address=IP…] [--port=179] [--asn=65000] [--graceful-restart-time=120] [--deferral-time=30] [--hold-time=90] [--keepalive=30] [--bgp-password-file=PATH --originator-password-file=PATH] [--ttl-security-hops=N]")
+		fmt.Fprintln(os.Stderr, err)
 		return 0
 	}
 	if err != nil {

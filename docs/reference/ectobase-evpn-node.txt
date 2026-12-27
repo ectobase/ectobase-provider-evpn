@@ -1,37 +1,43 @@
-  --asn uint
+usage: ectobase-evpn-node --vtep-address=IP --rr=IP[:port] [--rr=…]
+[--endpoint=unix:///...] [--state-dir=DIR] [--tap-queues=1] [--fabric=default]
+[--asn=65000] [--graceful-restart-time=120] [--bgp-password-file=PATH]
+[--ttl-security-hops=N] [--log-level=info]
+
+Flags:
+  -asn uint
         The fabric's AS. (default 65000)
-  --bgp-password-file string
+  -bgp-password-file string
         File with the TCP-MD5 password of the sessions (one line): the clients'
         password, the reflectors' --bgp-password-file, the same on every agent. The
         controllers' (the originators') password is another, which no agent gets.
         Default: none.
-  --endpoint string
+  -endpoint string
         Unix socket the NetworkPlugin listens on, in the directory where the
         computelet finds its plugins. (default
         "unix:///run/ectobase/plugins/evpn-node.sock")
-  --fabric string
+  -fabric string
         The fabric this host is on: the evpn.ectobase.dev/fabric attribute the
         plugin advertises, which network classes select by; the controller's
         --fabric and the evpn.ectobase.dev/fabric label of the ComputeCells.
         (default "default")
-  --graceful-restart-time uint
+  -graceful-restart-time uint
         Graceful-restart time in seconds (1..4095). (default 120)
-  --log-level value
+  -log-level value
         Log level: debug, info, warn or error. (default INFO)
-  --rr value
+  -rr value
         Route reflector, IP or IP:port; repeatable. Required.
-  --state-dir string
+  -state-dir string
         Agent state (node.json). (default "/var/lib/ectobase-evpn")
-  --sysctl-dir string
+  -sysctl-dir string
         The host's network sysctls, where the agent sets its devices'; in a
         container, the host's /proc/sys/net mounted elsewhere (a container cannot
         have it writable at /proc/sys/net). (default "/proc/sys/net")
-  --tap-queues int
+  -tap-queues int
         Queue pairs of every tap (multi-queue above 1). (default 1)
-  --ttl-security-hops uint
+  -ttl-security-hops uint
         GTSM: take packets only from peers at most this many hops away (1: directly
         connected); the reflectors must use it too. 0: off.
-  --vtep-address string
+  -vtep-address string
         The host's VTEP address (IPv4): VXLAN source, BGP identifier and session
         source, and the host's part of every binding. The computelet's
         --storage-address must list it. Required.

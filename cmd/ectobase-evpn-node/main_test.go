@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -13,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,5 +197,16 @@ func TestRunServesAndProgramsTheFabric(t *testing.T) {
 	}
 	if got, err := (dataplane.Netlink{}).ReadFDB(7); err != nil || !got.Equal(want) {
 		t.Fatalf("the FDB after the agent stopped: %+v (%v)", got, err)
+	}
+}
+
+// --help lists the flags with what they mean, and is no failure.
+func TestHelpListsTheFlags(t *testing.T) {
+	_, err := parseFlags([]string{"--help"})
+	if !errors.Is(err, flag.ErrHelp) || !strings.Contains(err.Error(), "The fabric's AS. (default 65000)") {
+		t.Errorf("--help: %v", err)
+	}
+	if code := runMain([]string{"--help"}); code != 0 {
+		t.Errorf("--help: exit %d", code)
 	}
 }

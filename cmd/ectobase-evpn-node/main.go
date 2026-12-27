@@ -28,6 +28,7 @@ import (
 
 	"github.com/ectobase/ectobase-provider-evpn/internal/cliflag"
 	"github.com/ectobase/ectobase-provider-evpn/internal/ctlsock"
+	"github.com/ectobase/ectobase-provider-evpn/internal/flaghelp"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/dataplane"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/node"
 	"github.com/ectobase/ectobase-provider-evpn/pkg/rr"
@@ -81,7 +82,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 
 func parseFlags(args []string) (*config, error) {
 	fs, v := newFlagSet()
-	if err := fs.Parse(args); err != nil {
+	if err := flaghelp.Parse(fs, args); err != nil {
 		return nil, err
 	}
 	c, vtep, passwordFile, rrs := v.c, v.vtep, v.passwordFile, v.rrs
@@ -129,6 +130,7 @@ func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-evpn-node --vtep-address=IP --rr=IP[:port] [--rr=…] [--endpoint=unix:///...] [--state-dir=DIR] [--tap-queues=1] [--fabric=default] [--asn=65000] [--graceful-restart-time=120] [--bgp-password-file=PATH] [--ttl-security-hops=N] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, err)
 		return 0
 	}
 	if err != nil {

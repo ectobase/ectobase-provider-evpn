@@ -5,12 +5,15 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -169,4 +172,15 @@ func TestRestartKeepsTheFabric(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait("a new route after the restart", func(got []routes.Route) bool { return len(got) == 3 })
+}
+
+// --help lists the flags with what they mean, and is no failure.
+func TestHelpListsTheFlags(t *testing.T) {
+	_, _, err := parseFlags([]string{"--help"})
+	if !errors.Is(err, flag.ErrHelp) || !strings.Contains(err.Error(), "The fabric's AS. (default 65000)") {
+		t.Errorf("--help: %v", err)
+	}
+	if code := runMain([]string{"--help"}); code != 0 {
+		t.Errorf("--help: exit %d", code)
+	}
 }
