@@ -12,19 +12,41 @@
 # its `.driver`, run outside the Nix sandbox (make test-vm), lets
 # copy_from_host hand the VMs the binaries built in the dev shell: the VMs
 # share the host's /nix/store.
+#
+# mkTest(...).inContainers is the same test with containers as its machines, for a runner that is a VM
+# itself: they share its kernel, and the guests are one level less deep (hack/ci-groups.sh).
 { pkgs, testGuest }:
 let
+  inherit (pkgs) lib;
   common = {
     networking.firewall.enable = false;
-    virtualisation.cores = 2;
     documentation.enable = false;
+  };
+  vm = memory: disk: { virtualisation = { cores = 2; memorySize = memory; diskSize = disk; }; };
+  # A host that is a container: root on the kernel of the machine that runs the test, with its devices.
+  container = {
+    # A scope for each container. With --keep-unit they share the cgroups of the driver: the systemd of
+    # one host then finds the processes of the other in its units.
+    options.virtualisation.systemd-nspawn.options = lib.mkOption { apply = lib.remove "--keep-unit"; };
+    config.virtualisation.systemd-nspawn.options = [
+      "--capability=all"
+      # The scope allows a few devices only.
+      "--property=DeviceAllow="
+      "--property=DevicePolicy=auto"
+      "--bind=/dev/kvm"
+      "--bind=/dev/net/tun"
+      # The agent's unit runs modprobe.
+      "--bind-ro=/lib/modules"
+    ];
+    # A VM has a default route over its eth0. kube-apiserver takes its address from there.
+    config.networking.defaultGateway = { address = "192.168.1.254"; interface = "eth1"; };
+    # The devices and the modules belong to the machine.
+    config.services.udev.enable = false;
   };
   # Modules, not attribute sets merged with //: a node's own `networking`
   # would replace common's whole, firewall setting included.
   hostNode = { ... }: {
     imports = [ common ];
-    virtualisation.memorySize = 3072;
-    virtualisation.diskSize = 2048;
     # Nested KVM for cloud-hypervisor; the agent's VXLAN devices, bridges
     # and taps; its guards and host drop (tc clsact, cls_bpf, gact); its
     # nftables table (nf_tables, nft_ct, nft_meta_bridge). The agent loads
@@ -44,17 +66,22 @@ let
   };
   rrNode = { ... }: {
     imports = [ common ];
-    virtualisation.memorySize = 3072;
-    virtualisation.diskSize = 4096;
     environment.systemPackages = with pkgs; [ socat iproute2 openssl ];
     environment.variables.ECTOBASE_EVPN_TEST_GUEST = "${testGuest}";
   };
+  mkHosts = { name, testScript, inContainers }:
+    let
+      machine = memory: disk: module: { imports = [ module (if inContainers then container else vm memory disk) ]; };
+      machines = { rr = machine 3072 4096 rrNode; hostA = machine 3072 2048 hostNode; hostB = machine 3072 2048 hostNode; };
+    in
+    pkgs.testers.runNixOSTest ({
+      inherit name;
+      testScript = builtins.readFile ./prelude.py + "\n" + testScript;
+    } // (if inContainers then { containers = machines; } else { nodes = machines; }));
 in
 {
   mkTest = { name, testScript }:
-    pkgs.testers.runNixOSTest {
-      inherit name;
-      nodes = { rr = rrNode; hostA = hostNode; hostB = hostNode; };
-      testScript = builtins.readFile ./prelude.py + "\n" + testScript;
+    mkHosts { inherit name testScript; inContainers = false; } // {
+      inContainers = mkHosts { inherit name testScript; inContainers = true; };
     };
 }

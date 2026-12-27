@@ -6,8 +6,9 @@
 # runs those with draft. A ready one and main run those with ready too. Once a week main runs all,
 # those with weekly too. After the minutes the job is stopped.
 #
-# vm is weekly because it runs VMs in VMs on a runner that is a VM itself, and with the newest
-# commit of the Cloud Hypervisor provider, so it can fail without a change here.
+# vm is weekly because it is slow, and runs with the newest commit of the Cloud Hypervisor provider, so
+# it can fail without a change here. Its machines are VMs, and containers on a hosted runner
+# (machines_in_containers).
 # shellcheck disable=SC2034 # hack/ci.sh reads it
 groups='
 lint         draft  30  linters, workflows, scripts
@@ -40,7 +41,7 @@ can_nest() {
 
 # It builds binaries of core, at the commit of go.mod, and of the Cloud Hypervisor provider.
 run_vm() {
-  can_nest
+  machines_in_containers
   local version core
   version=$(go list -m -f '{{.Version}}' github.com/ectobase/ectobase)
   # Outside of the module, as go.sum has no entry for what is asked here.
@@ -48,6 +49,21 @@ run_vm() {
   checkout ectobase "$core"
   checkout ectobase-provider-cloud-hypervisor HEAD
   make test-vm CORE_DIR="$TMPDIR/ectobase" CH_DIR="$TMPDIR/ectobase-provider-cloud-hypervisor"
+}
+
+# machines_in_containers makes the machines of the VM test containers on a hosted runner, and only
+# there. The runner is a VM itself: with VMs as hosts their guests are VMs in VMs in a VM, which is too
+# slow with an AMD processor. The machines share the kernel of the runner then.
+machines_in_containers() {
+  if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then return; fi
+  say "$(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo), Linux $(uname -r), the machines are containers"
+  prepare_runner
+  # Each machine has a systemd, and the default is 128.
+  sudo sysctl --quiet fs.inotify.max_user_instances=8192
+  # The bridge between the machines is the runner's, and Docker drops what the runner forwards. The hosts
+  # have a setting of their own, which stays on.
+  sudo sysctl --quiet net.bridge.bridge-nf-call-iptables=0 net.bridge.bridge-nf-call-ip6tables=0
+  export VMTEST_HOSTS=containers
 }
 
 # checkout REPOSITORY COMMIT

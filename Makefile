@@ -81,6 +81,16 @@ test: ## Run every test, rootless: namespaced ones under unshare (failing where 
 VMTEST_BIN ?= $(CURDIR)/bin/vmtest
 # Recursive: evaluated only by the recipes that use it.
 SYSTEM = $(shell nix eval --raw --impure --expr builtins.currentSystem 2>/dev/null)
+# What the machines of this test are: vms, or containers. A container is root on the kernel of this
+# machine and leaves modules, devices and files there: only a runner that GitHub throws away may have
+# them (machines_in_containers in hack/ci-groups.sh).
+VMTEST_HOSTS ?= vms
+vmtest_refuse = $(error VMTEST_HOSTS=containers is for the runners of GitHub only)
+vmtest_containers = $(if $(filter github-hosted,$(RUNNER_ENVIRONMENT)),.inContainers,$(vmtest_refuse))
+vmtest_kind = $(if $(filter containers,$(VMTEST_HOSTS)),$(vmtest_containers))
+vmtest_as = $(if $(vmtest_kind),sudo env)
+# What containers leave belongs to root, and goes with the runner.
+vmtest_state = $(if $(vmtest_kind),$$(mktemp -d /tmp/vmt.XXXX),$$rt)
 
 .PHONY: test-vm
 test-vm: ## Run the end-to-end test with cloud-hypervisor in NixOS VMs (needs /dev/kvm, no root)
@@ -93,8 +103,8 @@ test-vm: ## Run the end-to-end test with cloud-hypervisor in NixOS VMs (needs /d
 	cp $(CORE_DIR)/deploy/helm/testdata/ectobase-central.golden.yaml $(VMTEST_BIN)/
 	assets="$$($(MAKE) -s envtest-assets)" && cp "$$assets/kube-apiserver" "$$assets/etcd" $(VMTEST_BIN)/k8s/
 	rt="$$(mktemp -d /tmp/vmt.XXXX)" && trap 'rm -rf "$$rt"' EXIT && \
-		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e.driver)" && \
-		cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) \
+		driver="$$(nix build --no-link --print-out-paths .#checks.$(SYSTEM).vm-e2e$(vmtest_kind).driver)" && \
+		cd $(VMTEST_BIN) && $(vmtest_as) XDG_RUNTIME_DIR="$(vmtest_state)" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) \
 		"$$driver/bin/nixos-test-driver"
 
 # The package whose vendor directory nix/vendor-hash pins.
