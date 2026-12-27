@@ -72,7 +72,7 @@ func newFlagSet() (*flag.FlagSet, *flagValues) {
 	fs.StringVar(&v.passwordFile, "bgp-password-file", "", "File with the TCP-MD5 password of the sessions (one line): the clients' password, the reflectors' --bgp-password-file, the same on every agent. The controllers' (the originators') password is another, which no agent gets. Default: none.")
 	fs.UintVar(&v.ttlHops, "ttl-security-hops", 0, "GTSM: take packets only from peers at most this many hops away (1: directly connected); the reflectors must use it too. 0: off.")
 	fs.StringVar(&c.node.StateDir, "state-dir", defaultStateDir, "Agent state (node.json).")
-	fs.StringVar(&c.node.Fabric, "fabric", node.DefaultFabric, "The fabric this host is on: the evpn.ectobase.dev/fabric attribute the plugin advertises, which network classes select by; the controller's --fabric and the pools' evpn.ectobase.dev/fabric label.")
+	fs.StringVar(&c.node.Fabric, "fabric", node.DefaultFabric, "The fabric this host is on: the evpn.ectobase.dev/fabric attribute the plugin advertises, which network classes select by; the controller's --fabric and the evpn.ectobase.dev/fabric label of the ComputeCells.")
 	fs.IntVar(&c.node.TapQueues, "tap-queues", 1, "Queue pairs of every tap (multi-queue above 1).")
 	fs.StringVar(&c.dataplane.SysctlDir, "sysctl-dir", dataplane.DefaultSysctlDir, "The host's network sysctls, where the agent sets its devices'; in a container, the host's /proc/sys/net mounted elsewhere (a container cannot have it writable at /proc/sys/net).")
 	fs.TextVar(&c.level, "log-level", slog.LevelInfo, "Log level: debug, info, warn or error.")

@@ -107,7 +107,7 @@ type Options struct {
 	// manager's --provider-lease-namespace. Default
 	// runtimev1alpha1.DefaultProviderLeaseNamespace.
 	ProviderLeaseNamespace string
-	// Fabric is the evpn.ectobase.dev/fabric label value of the pools
+	// Fabric is the evpn.ectobase.dev/fabric label value of the ComputeCells
 	// whose hosts run the agent. Default DefaultFabric.
 	Fabric string
 	// VNIs is the range Networks get their VNI from. Required, within

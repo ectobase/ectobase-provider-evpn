@@ -46,7 +46,7 @@ import (
 // The node's Identity as a network plugin (core's network plugins): its
 // typed attributes and device kinds.
 const (
-	// AttributeFabric is the attribute naming the host's fabric: the pools'
+	// AttributeFabric is the attribute naming the host's fabric: the ComputeCells'
 	// label evpn.ectobase.dev/fabric (api/v1alpha1.LabelFabric, not imported
 	// here to keep the agent free of Kubernetes packages).
 	AttributeFabric = "evpn.ectobase.dev/fabric"

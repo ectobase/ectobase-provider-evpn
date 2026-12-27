@@ -12,7 +12,8 @@
   --fabric string
         The fabric this host is on: the evpn.ectobase.dev/fabric attribute the
         plugin advertises, which network classes select by; the controller's
-        --fabric and the pools' evpn.ectobase.dev/fabric label. (default "default")
+        --fabric and the evpn.ectobase.dev/fabric label of the ComputeCells.
+        (default "default")
   --graceful-restart-time uint
         Graceful-restart time in seconds (1..4095). (default 120)
   --log-level value
