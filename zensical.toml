@@ -1,0 +1,83 @@
+# The documentation site of this provider, built with Zensical and core's theme. nix build .#docs builds
+# it, and nix run .#docs-serve serves it while you edit.
+[project]
+site_name = "ectobase-provider-evpn"
+site_description = "Networks for ectobase's VMs across hosts, with BGP EVPN and VXLAN. A simple demonstration dataplane."
+site_url = "https://evpn.ectobase.dev/"
+repo_url = "https://github.com/ectobase/ectobase-provider-evpn"
+repo_name = "provider-evpn"
+docs_dir = "docs"
+site_dir = "site"
+nav = [
+  { "Home" = "index.md" },
+  { "Install" = [
+    { "Install the provider" = "install/index.md" },
+    { "What the fabric and the hosts need" = "install/requirements.md" },
+    { "Settings to choose" = "install/settings.md" },
+    { "Without the chart" = "install/without-the-chart.md" },
+  ] },
+  { "Use" = [
+    { "Networks and interfaces" = "use/index.md" },
+    { "Live migration" = "use/live-migration.md" },
+  ] },
+  { "How it works" = [
+    { "Overview" = "how-it-works/index.md" },
+    { "Addresses" = "how-it-works/addresses.md" },
+    { "What the agent does on a host" = "how-it-works/host.md" },
+    { "The controller and its leader" = "how-it-works/controller.md" },
+    { "Trust and security" = "how-it-works/security.md" },
+    { "Limits" = "how-it-works/limits.md" },
+  ] },
+  { "Operate" = [
+    { "Updates and changes" = "operate/index.md" },
+    { "When a host is lost" = "operate/lost-host.md" },
+    { "Outages" = "operate/outages.md" },
+    { "What stays, and who removes it" = "operate/cleanup.md" },
+    { "When something is wrong" = "operate/troubleshoot.md" },
+  ] },
+  { "Reference" = [
+    { "Chart values" = "reference/chart.md" },
+    { "Commands" = "reference/commands.md" },
+    { "Objects and rights" = "reference/objects.md" },
+  ] },
+  { "Contribute" = "contribute.md" },
+]
+
+# The theme of every ectobase site, from the flake input ectobase. site_name marks this site in the
+# switcher of its header.
+[project.theme]
+custom_dir = "ectobase-theme"
+
+# Zensical's default Markdown extensions must be listed here, because setting any extension replaces
+# them.
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.arithmatex.generic = true
+pymdownx.betterem = {}
+pymdownx.caret = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.magiclink = {}
+pymdownx.mark = {}
+pymdownx.smartsymbols = {}
+# docs/reference shows files with it.
+pymdownx.snippets.check_paths = true
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+pymdownx.tasklist.custom_checkbox = true
+pymdownx.tilde = {}

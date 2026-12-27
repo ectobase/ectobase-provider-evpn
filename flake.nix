@@ -6,9 +6,15 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
+    ectobase = {
+      url = "github:ectobase/ectobase/57ae35e5f03ece7585efe43a0472d81544206f1a";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "flake-utils";
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils, ectobase, ... }:
     # The agent is Linux only (netlink); the VM tests and the guest are x86_64.
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
@@ -25,7 +31,27 @@
         packages = import ./nix/packages.nix {
           inherit pkgs;
           rev = self.shortRev or self.dirtyShortRev or "unknown";
-        } // { test-guest = testGuest; };
+        } // {
+          test-guest = testGuest;
+          # The documentation site, with core's theme.
+          docs = ectobase.lib.docs.mkSite {
+            inherit pkgs;
+            name = "ectobase-provider-evpn-docs";
+            src = lib.fileset.toSource {
+              root = ./.;
+              # docs/reference shows the chart's values.
+              fileset = lib.fileset.unions [ ./zensical.toml ./docs ./deploy/helm/ectobase-provider-evpn/values.yaml ];
+            };
+          };
+        };
+
+        checks.docs = self.packages.${system}.docs;
+
+        # Serves the site while you edit it.
+        apps.docs-serve = {
+          type = "app";
+          program = lib.getExe (ectobase.lib.docs.serve { inherit pkgs; });
+        };
 
         # The NixOS VM test (nix/vmtest): make test-vm runs its driver
         # outside the sandbox, with the binaries it builds in the dev shell.

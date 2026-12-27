@@ -300,7 +300,7 @@ func (l *link) cut() {
 // while one of them restarts, its session with one ends, both restart in turn, or
 // the controller restarts.
 //
-// Not covered, as it does lose entries (docs/operations.md, Known gaps): every
+// Not covered, as it does lose entries (docs/how-it-works/limits.md, Known gaps): every
 // reflector has started again since a controller last sent its routes. So "both
 // restart in turn" is there with a controller only.
 func TestTwoReflectorsLoseNothing(t *testing.T) {

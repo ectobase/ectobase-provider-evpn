@@ -96,7 +96,7 @@ func startRR(t *testing.T, addr string, originator string, flags ...string) *exe
 // new process) while a backend originates and an agent's speaker receives;
 // the backend is cut off too and comes back 8 s after the new reflector, long
 // after the agent reconnected: the reflector waits for it. (For a backend that
-// restarts itself it does not: docs/operations.md, Known gaps.) Whenever the agent's speaker says it is
+// restarts itself it does not: docs/how-it-works/limits.md, Known gaps.) Whenever the agent's speaker says it is
 // synced (View: the condition on which the agent programs the FDB), it
 // holds every route: the agent never removes an entry because of the
 // restart. Afterwards new routes flow.

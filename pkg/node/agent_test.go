@@ -265,7 +265,7 @@ func TestDetachLetsGoOfTheMAC(t *testing.T) {
 	a := &Agent{Node: n, Fabric: f, Dataplane: dp, VTEP: vtep}
 	must(t, a.Reconcile(ctx))
 	if got, _ := dp.ReadFDB(7); got.Ports[gctx.MAC] != TapName("old") || got.Unicast[gctx.MAC] != "" {
-		t.Fatalf("before the Detach: %+v; did the known gap close? Say so in docs/operations.md", got)
+		t.Fatalf("before the Detach: %+v; did the known gap close? Say so in docs/how-it-works/limits.md", got)
 	}
 
 	_, err = n.Detach(ctx, &networkpluginv1alpha1.DetachRequest{AttachmentId: "old", Subject: subj, Epoch: 5})

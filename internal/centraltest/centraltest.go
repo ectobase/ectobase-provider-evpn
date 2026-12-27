@@ -104,7 +104,7 @@ func Start(out io.Writer) (*Central, error) {
 	env := &envtest.Environment{CRDs: crds}
 	// kube-apiserver forwards the user's UID to central, which admits a
 	// provider's facts only from its registered identity by name and UID
-	// (core's docs/deployment.md).
+	// (https://ectobase.dev/operate/central/#central-requirements).
 	env.ControlPlane.GetAPIServer().Configure().Set("requestheader-uid-headers", "X-Remote-Uid")
 	ext := &utilsenvtest.EnvironmentExtensions{APIServiceDirectoryPaths: []string{dir}, ErrorIfAPIServicePathIsMissing: true}
 	cfg, err := utilsenvtest.StartWithExtensions(env, ext)

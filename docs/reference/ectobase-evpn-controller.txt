@@ -1,0 +1,87 @@
+  --asn uint
+        The fabric's AS. (default 65000)
+  --bgp-graceful-restart-time uint
+        Graceful-restart time in seconds (1..4095): how long the reflectors keep a
+        lost leader's routes. (default 30)
+  --bgp-hold-time uint
+        BGP hold time in seconds, at least 3. (default 9)
+  --bgp-keepalive uint
+        BGP keepalive interval in seconds, 1 to a third of the hold time. (default
+        3)
+  --bgp-local-address string
+        Source address of the backend's BGP sessions: an --originator of every
+        reflector. Required.
+  --bgp-password-file string
+        File with the TCP-MD5 password of the sessions (one line): the reflectors'
+        --originator-password-file, never the agents' password. Default: none.
+  --cell-api-burst int
+        Requests this process's clients of each cell may send in a burst above
+        --cell-api-qps. (default 100)
+  --cell-api-qps float
+        Requests per second this process's clients of each cell sustain (client-side
+        rate limit). (default 50)
+  --cell-certificate-dir string
+        Directory with the provider's client certificate for the cells (tls.crt,
+        tls.key), of the CA for providers; it is read again while the provider runs.
+        With it the provider serves every cell that central knows also directly, and
+        goes on, or starts, while central is unreachable. Empty: it connects to no
+        cell.
+  --collect-interval duration
+        How often leases without grants and the backend's subjects are checked
+        against the Machines, and those of gone Machines deleted. (default 1m0s)
+  --fabric string
+        The evpn.ectobase.dev/fabric label value of the ComputeCells whose hosts run
+        the agent. (default "default")
+  --fabric-mtu int
+        The underlay's MTU; a Network's MTU is at most 50 less. (default 1500)
+  --health-probe-bind-address string
+        Address of the liveness (/healthz) and readiness (/readyz) probes; 0
+        disables them. (default ":8091")
+  --known-cells string
+        Directory in which the ConfigMap of --known-cells-configmap is mounted: the
+        cells the provider knows when it starts.
+  --known-cells-configmap value
+        ConfigMap in central's Kubernetes, <namespace>/<name>, in which the provider
+        keeps the cells it knows. It has to exist.
+  --kubeconfig string
+        Central's kubeconfig; empty uses the in-cluster config or $KUBECONFIG.
+  --leader-elect
+        Elect a leader: only it runs the speaker, the backend and the
+        networkprovider. (default true)
+  --log-level value
+        Log level: debug, info, warn or error. (default INFO)
+  --metrics-bind-address string
+        Metrics address; 0 disables them. (default "0")
+  --namespace string
+        Namespace of the FabricSubjects, the FabricEpoch and the leader-election
+        Lease, in the API server of --state-kubeconfig. (default
+        "ectobase-evpn-system")
+  --provider-lease-namespace string
+        Central namespace of the networkprovider's provider Lease
+        (network-plugin.evpn.ectobase.dev): the core controller manager's
+        --provider-lease-namespace, where central looks for it. (default
+        "ectobase-system")
+  --register string
+        Register this ServiceAccount of central's namespace ectobase-providers as
+        the provider's identity, on the NetworkPlugin evpn.ectobase.dev, and exit.
+        Needs no other flag but --kubeconfig.
+  --resync-interval duration
+        How often grants are committed again and the routes synced. (default 10s)
+  --router-id string
+        The backend speaker's BGP identifier (an IPv4 address). Required.
+  --rr value
+        Route reflector, IP or IP:port; repeatable. Required.
+  --runtime-endpoint string
+        Unix socket of the in-process NetworkRuntime backend. (default
+        "unix:///run/ectobase/evpn-runtime.sock")
+  --state-kubeconfig string
+        Kubeconfig of the API server that holds the FabricSubjects, the FabricEpoch
+        and the leader-election Lease, in --namespace; empty: that of the Kubernetes
+        cluster under central. A cell recovers its Machines only while this one
+        answers, whether central's ectobase apiserver does or not. Never change it
+        on a running fabric: the state is not moved.
+  --ttl-security-hops uint
+        GTSM: take packets only from peers at most this many hops away (1: directly
+        connected); the reflectors must use it too. 0: off.
+  --vni-range string
+        VNIs the Networks get, FIRST-LAST, within 1-65535. (default "10000-65535")

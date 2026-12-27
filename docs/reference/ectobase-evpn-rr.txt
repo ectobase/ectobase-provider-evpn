@@ -1,0 +1,36 @@
+  --asn uint
+        The fabric's AS. (default 65000)
+  --bgp-password-file string
+        File with the TCP-MD5 password of the clients' sessions (one line); every
+        agent needs the same. Requires --originator-password-file. Default: none.
+  --clients value
+        CIDR prefix the agents connect from; repeatable. Required.
+  --deferral-time uint
+        Seconds to wait at most, after a start, for the originators' End-of-RIB.
+        (default 30)
+  --graceful-restart-time uint
+        Graceful-restart time in seconds. (default 120)
+  --hold-time uint
+        BGP hold time in seconds: 0 (GoBGP's 90) or at least 3.
+  --keepalive uint
+        BGP keepalive interval in seconds, at most a third of the hold time; 0: a
+        third of it.
+  --listen-address value
+        Address to accept sessions on; repeatable. Default: all.
+  --log-level value
+        Log level: debug, info, warn or error. (default INFO)
+  --originator value
+        Address a backend (each controller replica's --bgp-local-address) connects
+        from; repeatable. Required: after a start the reflector waits for their
+        End-of-RIB.
+  --originator-password-file string
+        File with the TCP-MD5 password of the originators' sessions (one line),
+        another than the clients': the controller replicas need it, the agents never
+        get it. Default: none.
+  --port int
+        BGP port. (default 179)
+  --router-id string
+        BGP identifier and cluster id (an IPv4 address). Required.
+  --ttl-security-hops uint
+        GTSM: accept sessions only from peers at most this many hops away (1:
+        directly connected), which must use it too; 0: off.
