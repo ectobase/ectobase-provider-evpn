@@ -44,7 +44,7 @@ grep -q "tun" <<<"$out" || fail "the failure does not name tun: $out"
 grep -q "modprobe" <<<"$out" || fail "tun did not reach modprobe: $out"
 if grep -q "vxlan\|bridge" <<<"$out"; then fail "modprobe got loaded modules: $out"; fi
 out=$(run $bin/kmod --version) || fail "kmod --version: $out"
-grep -q "+ZSTD" <<<"$out" && grep -q "+XZ" <<<"$out" || fail "kmod lacks ZSTD or XZ: $out"
+{ grep -q "+ZSTD" <<<"$out" && grep -q "+XZ" <<<"$out"; } || fail "kmod lacks ZSTD or XZ: $out"
 echo "ok load-modules (fake /sys/module, no image store)"
 
 nixos=/run/booted-system/kernel-modules/lib/modules
@@ -62,7 +62,7 @@ if [ -d "$nixos" ]; then
   [ "$out" = vxlan ] || fail "NixOS: modinfo -F name vxlan: $out"
   mounts+=(-e "MODPROBE_OPTIONS=--dry-run --verbose")
   out=$(run $bin/ectobase-evpn-load-modules vxlan sch-ingress) || fail "NixOS: load-modules --dry-run: $out"
-  grep -q "insmod .*vxlan.ko" <<<"$out" && grep -q "insmod .*sch_ingress.ko" <<<"$out" ||
+  { grep -q "insmod .*vxlan.ko" <<<"$out" && grep -q "insmod .*sch_ingress.ko" <<<"$out"; } ||
     fail "NixOS: load-modules --dry-run did not load vxlan and sch_ingress: $out"
   echo "ok load-modules through the NixOS module directory (${#paths[@]} store paths only)"
 fi

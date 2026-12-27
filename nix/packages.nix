@@ -28,6 +28,11 @@ let
     config = {
       Entrypoint = [ "${bin name}/bin/${name}" ];
       User = user;
+      # The registry shows them, and links the image to its repository.
+      Labels = {
+        "org.opencontainers.image.source" = "https://github.com/ectobase/ectobase-provider-evpn";
+        "org.opencontainers.image.revision" = rev;
+      };
       Env = [ "PATH=${path}" ];
     };
   };
