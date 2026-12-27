@@ -8,7 +8,7 @@
     flake-utils.url = "github:numtide/flake-utils";
     # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
     ectobase = {
-      url = "github:ectobase/ectobase/b01020969d9eaf7f12b470a1c67f40188440ab85";
+      url = "github:ectobase/ectobase/90ea9f3415baad1c86c3d52997718e7b6d92a3b7";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-utils.follows = "flake-utils";
     };
@@ -83,6 +83,8 @@
             kubeconform
             kind # make kind-smoke
             kubectl
+            # ectoctl of the core above, built when it is first called.
+            (writeShellScriptBin "ectoctl" ''exec nix run "path:${ectobase}#ectoctl" -- "$@"'')
           ];
           # hack/test-chart.sh validates against these.
           ECTOBASE_K8S_SCHEMAS = k8sSchemas;

@@ -3,8 +3,8 @@ module github.com/ectobase/ectobase-provider-evpn
 go 1.27.4
 
 require (
-	github.com/ectobase/ectobase v0.0.0-20261227144930-b01020969d9e
-	github.com/ectobase/ectobase/eri v0.0.0-20261227144930-b01020969d9e
+	github.com/ectobase/ectobase v0.0.0-20261227182545-90ea9f3415ba
+	github.com/ectobase/ectobase/eri v0.0.0-20261227182545-90ea9f3415ba
 	github.com/go-logr/logr v1.4.4
 	github.com/google/nftables v0.3.0
 	github.com/google/uuid v1.6.0

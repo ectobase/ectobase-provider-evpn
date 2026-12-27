@@ -33,10 +33,10 @@ github.com/eapache/channels v1.1.0 h1:F1taHcn7/F0i8DYqKXJnyhJcVpp2kgFcNePxXtnyu4
 github.com/eapache/channels v1.1.0/go.mod h1:jMm2qB5Ubtg9zLd+inMZd2/NUvXgzmWXsDaLyQIGfH0=
 github.com/eapache/queue v1.1.0 h1:YOEu7KNc61ntiQlcEeUIoDTJ2o8mQznoNvUhiigpIqc=
 github.com/eapache/queue v1.1.0/go.mod h1:6eCeP0CKFpHLu8blIFXhExK/dRa7WDZfr6jVFPTqq+I=
-github.com/ectobase/ectobase v0.0.0-20261227144930-b01020969d9e h1:jPhUZcN3aoJmc0kJ2xwpsnHUdzURp7gnBEbKtIxiCC0=
-github.com/ectobase/ectobase v0.0.0-20261227144930-b01020969d9e/go.mod h1:3MYapkaD87YqWIUZOfYYnFyQVZxh5O5Y7jx2YwjGx70=
-github.com/ectobase/ectobase/eri v0.0.0-20261227144930-b01020969d9e h1:IgZXT8wguvCzVd5uZdmDl187dTetpcs8bzQyuvS1U2k=
-github.com/ectobase/ectobase/eri v0.0.0-20261227144930-b01020969d9e/go.mod h1:rocYYLAGlrqIr+CnRy1ZNp7rF3hM46RbjuMTWd8LnFU=
+github.com/ectobase/ectobase v0.0.0-20261227182545-90ea9f3415ba h1:ozvQGOAsT1AKuYX4e2s1myS5dakfk1XaOtI+oTJUV9w=
+github.com/ectobase/ectobase v0.0.0-20261227182545-90ea9f3415ba/go.mod h1:AKL12OUE934bwg0I1BlrH6P2RthhqhD6KaAeGnugtBk=
+github.com/ectobase/ectobase/eri v0.0.0-20261227182545-90ea9f3415ba h1:eraW60S3I6Vask/s+H3qoB+rrOdq2fnIwO5zlhRz0IY=
+github.com/ectobase/ectobase/eri v0.0.0-20261227182545-90ea9f3415ba/go.mod h1:rocYYLAGlrqIr+CnRy1ZNp7rF3hM46RbjuMTWd8LnFU=
 github.com/emicklei/go-restful/v3 v3.13.0 h1:C4Bl2xDndpU6nJ4bc1jXd+uTmYPVUwkD6bFY/oTyCes=
 github.com/emicklei/go-restful/v3 v3.13.0/go.mod h1:6n3XBCmQQb25CM2LCACGz8ukIrRry+4bhvbpWn3mrbc=
 github.com/evanphx/json-patch v5.6.0+incompatible h1:jBYDEEiFBPxA0v50tFdvOzQQTCvpL6mnFh5mB2/l16U=
