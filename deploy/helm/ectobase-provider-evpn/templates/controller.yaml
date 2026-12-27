@@ -57,6 +57,13 @@ metadata:
     {{- include "ectobase.labels" (list . "controller") | nindent 4 }}
 spec:
   replicas: {{ $v.replicas }}
+  # With hostNetwork a new pod cannot start beside the old one of its node: both
+  # bind the probes' port.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       {{- include "ectobase.selectorLabels" (list . "controller") | nindent 6 }}

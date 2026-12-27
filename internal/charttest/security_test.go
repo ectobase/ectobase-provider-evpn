@@ -99,3 +99,19 @@ func TestControllerProbesListenOnTheNodeIP(t *testing.T) {
 		}
 	}
 }
+
+// No update starts a second pod of a component on a node beside the first: with
+// hostNetwork both bind the same port, and the new one would stay Pending.
+func TestUpdatesStartNoSecondPodOnANode(t *testing.T) {
+	objs := charttest.Render(t, chart, charttest.Required...)
+	for component, field := range map[string]string{"controller": "strategy", "rr": "strategy", "node": "updateStrategy"} {
+		got, _, _ := unstructured.NestedMap(workload(t, objs, component).Object, "spec", field)
+		want := map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 0, "maxUnavailable": 1}}
+		if component == "rr" {
+			want = map[string]any{"type": "Recreate"}
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) { // the numbers as YAML decodes them
+			t.Errorf("%s: %s %v, want %v", component, field, got, want)
+		}
+	}
+}

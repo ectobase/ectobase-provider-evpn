@@ -101,7 +101,6 @@ A guest without an address on the right network: look whether its DHCP client ru
 | `helm` fails and names the Issuer or the Secret with the certificate | the controller could not reach the cells | [install central](https://ectobase.dev/operate/central/#install-it) with `certManager.enabled`, or fill the Secret |
 | `helm` fails and says that a value is required | `controller.flags.rr`, `node.flags.rr`, `rr.flags.clients` and `rr.flags.originator` have no default | set it |
 | `helm` ends with `forbidden` | you may not read what the chart looks up | [Who installs](../install/settings.md#who-installs) |
-| a new pod stays `Pending` during an update, "didn't have free ports" | the old one has the port of the node | step 4 of [the installation](../install/index.md#controller) |
 | "the certificate with which the controller reaches the cells" | it is not issued yet, or missing | look at the Certificate `<release>-controller-cells` in `ectobase-providers` |
 | `not serving yet` | with [records elsewhere](../install/settings.md#own-state): their API server has none, and the Kubernetes under central does not say whether it has | bring that back, or give the controller the right to read there |
 | "the state API is empty, and the Kubernetes cluster under central holds this fabric's state" | the place of the records was changed | set the old one again. They cannot be moved |

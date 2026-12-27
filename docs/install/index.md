@@ -128,17 +128,7 @@ For a test one is enough. In production you want two: then one can restart or fa
     If the Issuer or the Secret with the certificate is missing, the installation fails and says so. If it ends with
     `forbidden`, you may not read what it [looks up](settings.md#who-installs).
 
-4. Let an update replace the controllers one after the other. Each takes a port of its node, so Kubernetes could not start
-   a new one beside it:
-
-    ```sh
-    kubectl --context central -n ectobase-providers patch deployment evpn-controller --type=merge \
-      -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":0,"maxUnavailable":1}}}}'
-    ```
-
-    You do this once. It stays through later updates.
-
-5. See that central takes it for ready:
+4. See that central takes it for ready:
 
     ```sh
     kubectl --context central wait networkplugin/evpn.ectobase.dev --for=condition=Ready --timeout=5m

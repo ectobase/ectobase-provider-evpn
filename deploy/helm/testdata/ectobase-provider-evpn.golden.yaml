@@ -461,6 +461,13 @@ metadata:
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
+  # With hostNetwork a new pod cannot start beside the old one of its node: both
+  # bind the probes' port.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/instance: ectobase-provider-evpn

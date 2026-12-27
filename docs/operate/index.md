@@ -48,8 +48,7 @@ Running VMs keep their network through all steps, if you do them in this order a
     kubectl --context central -n ectobase-providers rollout status deployment/evpn-controller
     ```
 
-    If the new pod stays `Pending` for want of free ports, step 4 of
-    [the controller's installation](../install/index.md#controller) was left out. Do it now.
+    They restart one after the other.
 
 5. **The agents.** They restart one host after the other, and the VMs do not notice:
 
