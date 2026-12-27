@@ -35,7 +35,7 @@ run_kind_smoke() { prepare_runner; make kind-smoke; }
 can_nest() {
   [ -n "${GITHUB_ACTIONS:-}" ] && [ -d /sys/module/kvm_amd ] || return 0
   # shellcheck disable=SC2154 # hack/ci.sh sets group
-  did_not_run "This runner has an AMD processor ($(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo)), on which guests three levels deep are too slow for these tests. Start the group again to get another runner, or run it on your own machine: make ci GROUP=$group"
+  did_not_run "This runner has an AMD processor ($(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo)), on which guests three levels deep are too slow for these tests. On main it starts again by itself, five times at most, to get another runner. Or run it on your own machine: make ci GROUP=$group"
 }
 
 # It builds binaries of core, at the commit of go.mod, and of the Cloud Hypervisor provider.

@@ -44,9 +44,9 @@ controller in a third one. The hosts have `br_netfilter` and a NAT rule for the 
 separate networks with the same addresses, a restart of the reflector, a live migration and a lost host.
 
 On a runner with an AMD processor its guests are too slow: they are VMs in VMs in a VM. The group then ends at once, green,
-and reports that it **did not run**: in a warning, in the summary of the run and, on `main`, in an issue with the label
-`did-not-run`. Start it again (**Actions → ci → Run workflow**, with `vm`), as it may get another runner, or run it on
-your own machine.
+and reports that it **did not run**, in a warning and in the summary of the run. On `main` the workflow then starts it
+again by itself, as it may get another runner. After five runs it gives up and says so in an issue with the label
+`did-not-run`. Then start it by hand (**Actions → ci → Run workflow**, with `vm`), or run it on your own machine.
 
 It needs `/dev/kvm` with nested virtualization, about 10 GiB of memory, and checkouts of
 [core](https://github.com/ectobase/ectobase) and of the
