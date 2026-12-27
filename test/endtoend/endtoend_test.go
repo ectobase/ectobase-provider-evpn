@@ -198,9 +198,10 @@ func start(t *testing.T, ns, name, network string, h *host) *vm {
 // REQUEST to the server identifier (RENEWING, which needs the server's
 // ARP answer); with no answer to it, it broadcasts the REQUEST
 // (REBINDING: SIGUSR1 leaves it 30 s of the lease, and it rebinds in the
-// last 30 s).
-func renew(t *testing.T, m *vm) string {
+// last 30 s). It also returns what the guest's kernel counted meanwhile.
+func renew(t *testing.T, m *vm) (string, received) {
 	t.Helper()
+	before := receivedBy(t, m)
 	mark := m.con.run(t, "echo $t-LINES $(wc -l < /tmp/udhcpc.log) $t-END", `LINES (\d+) \S+-END`, time.Minute)[1]
 	from := len(m.con.output())
 	m.con.send(t, "kill -USR1 $(cat /tmp/udhcpc.pid)")
@@ -212,18 +213,57 @@ func renew(t *testing.T, m *vm) string {
 	if got[1] != m.ip || got[2] != "24" || got[3] != "1450" || got[4] != "10.10.0.1" {
 		t.Fatalf("%s's renewed lease: %v, want %s/24 with MTU 1450 from 10.10.0.1", m.name, got, m.ip)
 	}
-	t.Logf("%s renewed %s/%s from %s on %s; udhcpc: %s", m.name, got[1], got[2], got[4], m.host.name, log)
-	return log
+	after := receivedBy(t, m)
+	n := received{after.delivered - before.delivered, after.read - before.read, after.noPort - before.noPort}
+	t.Logf("%s renewed %s/%s from %s on %s; udhcpc: %s; its kernel: %+v", m.name, got[1], got[2], got[4], m.host.name, log, n)
+	return log, n
+}
+
+// received is what a guest's kernel counted (/proc/net/snmp): the packets
+// it delivered to a protocol, the UDP datagrams a program read, and those
+// that found no socket.
+type received struct{ delivered, read, noPort int }
+
+func receivedBy(t *testing.T, m *vm) received {
+	t.Helper()
+	got := m.con.run(t, "echo $t-SNMP $(awk '/^Ip: [0-9]/{d=$10} /^Udp: [0-9]/{r=$2; n=$3} END{print d, r, n}' /proc/net/snmp) $t-END", `SNMP (\d+) (\d+) (\d+) \S+-END`, time.Minute)
+	var n [3]int
+	for i := range n {
+		n[i], _ = strconv.Atoi(got[i+1])
+	}
+	return received{n[0], n[1], n[2]}
 }
 
 // renewByUnicast renews m's lease and checks the unicast REQUEST was
-// answered (RENEWING): udhcpc never broadcast.
+// answered (RENEWING).
+//
+// udhcpc can miss that answer though the guest got it: it sends the
+// REQUEST from a second UDP socket, connected to the server, and closes it
+// after the write. An answer that comes before the close goes to that
+// socket (the kernel prefers a connected one) and is lost with it, so
+// udhcpc broadcasts 2 s later. The counters tell this from an answer that
+// did not come, or came late: one datagram had a socket and was never
+// read. (The answer to the broadcast has no socket: udhcpc reads that one
+// from a packet socket. A late answer has none either.) Only then does the
+// guest renew again.
 func renewByUnicast(t *testing.T, m *vm) {
 	t.Helper()
-	log := renew(t, m)
-	if !strings.Contains(log, "sending renew to server 10.10.0.1") || strings.Contains(log, "broadcasting renew") {
-		t.Fatalf("%s's renewal was not a unicast RENEWING request answered: %s", m.name, log)
+	const tries = 3
+	for range tries {
+		log, n := renew(t, m)
+		if !strings.Contains(log, "sending renew to server 10.10.0.1") {
+			t.Fatalf("%s sent no unicast RENEWING request: %s", m.name, log)
+		}
+		if !strings.Contains(log, "broadcasting renew") {
+			return
+		}
+		if n.read != 0 || n.delivered-n.noPort != 1 {
+			neigh := m.con.run(t, "echo $t-NEIGH $(ip neigh show 10.10.0.1 dev eth0) $t-END", `NEIGH (.*) \S+-END`, time.Minute)[1]
+			t.Fatalf("%s's unicast RENEWING request was not answered in time: %s; its kernel: %+v; its neighbour 10.10.0.1: %q (the hosts' dhcp-capture units logged the packets)", m.name, log, n, neigh)
+		}
+		t.Logf("%s got the answer to its unicast request, but udhcpc's sending socket took it; renewing again", m.name)
 	}
+	t.Fatalf("udhcpc on %s missed the answers to %d unicast requests in a row", m.name, tries)
 }
 
 // rebind renews m's lease while the answer to its unicast REQUEST cannot
@@ -238,7 +278,7 @@ func rebind(t *testing.T, m *vm) {
 	t.Helper()
 	m.con.run(t, fmt.Sprintf("(sleep 60 | nc -u -p 68 -s %s 10.10.0.1 67 >/dev/null 2>&1 &) ; sleep 1; echo $t-HELD", m.ip), "HELD", time.Minute)
 	defer m.con.run(t, "pkill -f 'nc -u -p 68'; echo $t-FREED", "FREED", time.Minute)
-	log := renew(t, m)
+	log, _ := renew(t, m)
 	if !strings.Contains(log, "sending renew to server 10.10.0.1") || !strings.Contains(log, "broadcasting renew") {
 		t.Fatalf("%s's renewal was no broadcast REBINDING request after an unanswered RENEWING one: %s", m.name, log)
 	}

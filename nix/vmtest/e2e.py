@@ -137,6 +137,9 @@ for h in hosts:
     # /run/current-system/sw/bin) and succeed.
     pre = h.succeed("systemctl show -p ExecStartPre ectobase-evpn-node")
     assert pre.count("argv[]=modprobe ") == 9 and pre.count("code=exited ; status=0 }") == 9, f"the agent's ExecStartPre: {pre}"
+    # The guests' DHCP and their ARP for the server identifier, on every
+    # device: what the agent's DHCP server got on a tap (In) and sent (Out).
+    h.succeed(f"{run} --unit=dhcp-capture tcpdump -i any -nn -e -l 'udp port 67 or udp port 68 or (arp and host 10.10.0.1)'")
     h.succeed(f"{run} --unit=fdb-probe socat TCP-LISTEN:7104,fork,reuseaddr EXEC:/usr/local/bin/ectobase-fdb")
     h.succeed(f"{run} --unit=bridges-probe socat TCP-LISTEN:7105,fork,reuseaddr EXEC:/usr/local/bin/ectobase-bridges")
     h.succeed(f"{run} --unit=taps-probe socat TCP-LISTEN:7106,fork,reuseaddr EXEC:/usr/local/bin/ectobase-taps")
@@ -182,6 +185,8 @@ rr.log(f"=== endtoend.test (exit {status}) ===\n{out}")
 rr.log("=== rr ===\n" + rr.execute("journalctl -u ectobase-evpn-rr --no-pager | tail -40")[1])
 for h in hosts:
     h.log(f"=== {h.name} ===\n" + h.execute("journalctl -u ectobase-evpn-node -u machineruntime --no-pager | tail -80; bridge fdb show; ip -br link")[1])
+    if status != 0:
+        h.log(f"=== {h.name}: DHCP and ARP packets ===\n" + h.execute("journalctl -u dhcp-capture -o cat --no-pager | tail -200")[1])
 assert status == 0, "endtoend.test failed"
 # Nothing of the test's machines and attachments is left on either host.
 for h in hosts:

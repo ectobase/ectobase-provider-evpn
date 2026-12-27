@@ -36,7 +36,7 @@ let
     boot.kernel.sysctl."net.bridge.bridge-nf-call-iptables" = 1;
     # The agent's devices are no business of the host's DHCP client.
     networking.dhcpcd.denyInterfaces = [ "ecto*" "br-*" "vx-*" ];
-    environment.systemPackages = with pkgs; [ cloud-hypervisor socat curl iproute2 jq openssl dosfstools mtools util-linux kmod iptables nftables ];
+    environment.systemPackages = with pkgs; [ cloud-hypervisor socat tcpdump curl iproute2 jq openssl dosfstools mtools util-linux kmod iptables nftables ];
     environment.variables = {
       ECTOBASE_CH_FIRMWARE = pkgs.OVMF-cloud-hypervisor.firmware;
       ECTOBASE_EVPN_TEST_GUEST = "${testGuest}";
