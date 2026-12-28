@@ -121,7 +121,7 @@ for h in hosts:
               "--firmware=$ECTOBASE_CH_FIRMWARE --cloud-hypervisor=/run/current-system/sw/bin/cloud-hypervisor "
               "--relay=/usr/local/bin/ectobase-ch-relay "
               # Live migration is off by default until qualified; the
-              # LiveMigration stage opts in, with the min-uptime mitigation.
+              # LiveMigration stage opts in.
               "--disable-live-migration=false "
               f"--migration-listen=0.0.0.0:7461 --migration-advertise={ip[h.name]}:7461 "
               f"--migration-ca=/etc/ectobase/migration/ca.pem --migration-cert=/etc/ectobase/migration/{h.name}.pem "
