@@ -8,7 +8,7 @@
     flake-utils.url = "github:numtide/flake-utils";
     # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
     ectobase = {
-      url = "github:ectobase/ectobase/85a16dc6cc2781fab9cc6805c11bb97209eaa84a";
+      url = "github:ectobase/ectobase/cbb5c47545aa30176b050b4fe64b6392ed44b1a4";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-utils.follows = "flake-utils";
     };
