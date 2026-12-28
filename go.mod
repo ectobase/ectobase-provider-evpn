@@ -9,11 +9,11 @@ require (
 	github.com/google/nftables v0.3.0
 	github.com/google/uuid v1.6.0
 	github.com/insomniacslk/dhcp v0.0.0-20261014062924-c6bb46ad3f3a
-	github.com/ironcore-dev/ironcore v0.9.0
 	github.com/mdlayher/packet v1.2.0
 	github.com/osrg/gobgp/v4 v4.12.0
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
+	go.opendefense.cloud/kit v0.6.1-0.20261209113650-2d2d399a721e
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.86.0
@@ -44,6 +44,7 @@ require (
 	github.com/eapache/channels v1.1.0 // indirect
 	github.com/eapache/queue v1.1.0 // indirect
 	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
+	github.com/evanphx/json-patch v5.6.0+incompatible // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/fatih/color v1.19.0 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
@@ -77,7 +78,6 @@ require (
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/ironcore-dev/controller-utils v0.15.1 // indirect
 	github.com/josharian/native v1.1.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/k-sone/critbitgo v1.4.0 // indirect
@@ -112,7 +112,6 @@ require (
 	go.etcd.io/etcd/api/v3 v3.7.0 // indirect
 	go.etcd.io/etcd/client/pkg/v3 v3.7.1 // indirect
 	go.etcd.io/etcd/client/v3 v3.7.0 // indirect
-	go.opendefense.cloud/kit v0.6.1-0.20261209113650-2d2d399a721e // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.68.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0 // indirect
@@ -169,4 +168,4 @@ tool (
 // Core requires apiserver-kit's standalone builder (branch
 // feat/standalone-server on the trevex fork); a replace in a dependency
 // does not apply here, so this module repeats core's. Drop it with core's.
-replace go.opendefense.cloud/kit => github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91
+replace go.opendefense.cloud/kit => github.com/trevex/apiserver-kit v0.0.0-20261228181021-773512250330

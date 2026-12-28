@@ -242,8 +242,8 @@ github.com/subosito/gotenv v1.6.0 h1:9NlTDc1FTs4qu0DDq7AEtTPNw6SVm7uBMsUCUjABIf8
 github.com/subosito/gotenv v1.6.0/go.mod h1:Dk4QP5c2W3ibzajGcXpNraDfq2IrhjMIvMSWPKKo0FU=
 github.com/tmc/grpc-websocket-proxy v0.0.0-20220101234140-673ab2c3ae75 h1:6fotK7otjonDflCTK0BCfls4SPy3NcCVb5dqqmbRknE=
 github.com/tmc/grpc-websocket-proxy v0.0.0-20220101234140-673ab2c3ae75/go.mod h1:KO6IkyS8Y3j8OdNO85qEYBsRPuteD+YciPomcXdrMnk=
-github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91 h1:BGdNYgd95F2djcMNOcM4ekJKTZxsALmNfdkzBRQ0F6U=
-github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91/go.mod h1:cNqoiT18rHaXDPBeY55Y4Dcevmk8RSCNQEgIyo9MwjE=
+github.com/trevex/apiserver-kit v0.0.0-20261228181021-773512250330 h1:hAN3HXhn7iTq9+vCbSZUhm38nYz3ABn7vITvD2OzgTI=
+github.com/trevex/apiserver-kit v0.0.0-20261228181021-773512250330/go.mod h1:qgPjx5Lm8tUba2DSEVejD0VaDSxjedBZOMg061jXaq0=
 github.com/u-root/uio v0.0.0-20230220225925-ffce2a382923 h1:tHNk7XK9GkmKUR6Gh8gVBKXc2MVSZ4G/NnWLtzw4gNA=
 github.com/u-root/uio v0.0.0-20230220225925-ffce2a382923/go.mod h1:eLL9Nub3yfAho7qB0MzZizFhTU2QkLeoVsWdHtDW264=
 github.com/vishvananda/netlink v1.3.1 h1:3AEMt62VKqz90r0tmNhog0r/PpWKmrEShJU0wJW6bV0=
