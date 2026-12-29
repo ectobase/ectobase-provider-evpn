@@ -490,7 +490,7 @@ func TestRunDrivesTheFabricWithItsRBAC(t *testing.T) {
 		Spec: *f.Spec.DeepCopy(),
 	}
 	whole.Spec.Epoch, whole.Spec.Reason, whole.Spec.HostExclusionRequired = grant.Spec.Epoch, runtimev1alpha1.FenceReasonManual, false
-	whole.Spec.DelegatedUpToEpoch, whole.Spec.Network.UpToEpoch = grant.Spec.Delegation.UpToEpoch, grant.Spec.Delegation.UpToEpoch
+	whole.Spec.DelegatedUpToEpoch, whole.Spec.Network.Plugins[0].Interfaces[0].UpToEpoch = grant.Spec.Delegation.UpToEpoch, grant.Spec.Delegation.UpToEpoch
 	must(t, c.Create(ctx, whole))
 	enforced(c, whole)
 	must(t, site.Delete(ctx, na))

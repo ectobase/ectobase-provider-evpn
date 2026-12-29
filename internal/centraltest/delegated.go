@@ -61,7 +61,7 @@ func (s *Site) Delegate(ctx context.Context, m *computev1alpha1.Machine, epoch i
 	if err := c.Create(ctx, asg); err != nil {
 		return nil, fmt.Errorf("the assignment %s: %w", asg.Name, err)
 	}
-	asg.Status.Delegation = &runtimev1alpha1.InstanceDelegationStatus{Phase: runtimev1alpha1.DelegationPhaseActive, Subjects: &runtimev1alpha1.DelegatedSubjects{Plugins: plugins()}}
+	asg.Status.Delegation = &runtimev1alpha1.InstanceDelegationStatus{Phase: runtimev1alpha1.DelegationPhaseActive, Subjects: &runtimev1alpha1.DelegatedSubjects{Plugins: plugins(upTo.UpToEpoch)}}
 	if err := c.Status().Update(ctx, asg); err != nil {
 		return nil, fmt.Errorf("the subjects of the assignment %s: %w", asg.Name, err)
 	}
@@ -139,7 +139,7 @@ func (s *Site) Fence(ctx context.Context, grant *runtimev1alpha1.NetworkAttachme
 		Spec: runtimev1alpha1.FenceSpec{
 			MachineRef: runtimev1alpha1.MachineReference{Name: machine, UID: uid}, Epoch: epoch, Reason: runtimev1alpha1.FenceReasonHostLost,
 			AssignmentRef: &runtimev1alpha1.AssignmentReference{Name: grant.Spec.InstanceName, UID: grant.Spec.InstanceUID},
-			Network:       &runtimev1alpha1.FenceNetwork{MachineUID: uid, UpToEpoch: epoch, Interfaces: []string{Iface}, Plugins: plugins()},
+			Network:       &runtimev1alpha1.FenceNetwork{MachineUID: uid, Plugins: plugins(epoch)},
 			Enforcers:     []string{version.Provider}, HostAddresses: addresses,
 			HostExclusionRequired: true,
 		},
@@ -152,8 +152,8 @@ func (s *Site) Fence(ctx context.Context, grant *runtimev1alpha1.NetworkAttachme
 
 func runName(machine string, epoch int64) string { return fmt.Sprintf("%s.e%d", machine, epoch) }
 
-func plugins() []runtimev1alpha1.FenceNetworkPlugin {
-	return []runtimev1alpha1.FenceNetworkPlugin{{Plugin: version.Provider, Interfaces: []string{Iface}}}
+func plugins(upToEpoch int64) []runtimev1alpha1.FenceNetworkPlugin {
+	return []runtimev1alpha1.FenceNetworkPlugin{{Plugin: version.Provider, Interfaces: []runtimev1alpha1.FenceInterface{{Name: Iface, UpToEpoch: upToEpoch}}}}
 }
 
 func machineLabels(machine string, uid types.UID, epoch int64) map[string]string {
